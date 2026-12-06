@@ -32,8 +32,9 @@ use crate::state::{
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::primitives::{
-    ButtonSize, ButtonVariant, SegmentOption, TabularNumsExt, badge, button, empty_state,
-    field_label, modal_shell, range_slider, segmented_control, setting_row, toggle_switch,
+    ButtonSize, ButtonVariant, FontFallbacksExt, SegmentOption, TabularNumsExt, badge, button,
+    empty_state, field_label, modal_shell, range_slider, segmented_control, setting_row,
+    toggle_switch,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::{UiAction, UiCallback, UiCallback2};
@@ -525,6 +526,7 @@ pub fn render_pairing_mode_modal(
                     .child(
                         div()
                             .font_family(theme.fonts.mono_family.clone())
+                            .font_fallbacks(theme.fonts.mono_font_fallbacks())
                             .tabular_nums()
                             .text_size(px(24.0))
                             .font_weight(FontWeight::BOLD)
@@ -1382,7 +1384,7 @@ pub fn render_proxies_modal(
                                     .child(
                                         div()
                                             .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.text_primary)
                                             .child(SharedString::from(p.name.clone())),
                                     )
@@ -1404,6 +1406,7 @@ pub fn render_proxies_modal(
                             .child(
                                 div()
                                     .font_family(theme.fonts.mono_family.clone())
+                                    .font_fallbacks(theme.fonts.mono_font_fallbacks())
                                     .tabular_nums()
                                     .text_size(px(11.0))
                                     .text_color(theme.text_muted)
@@ -2188,7 +2191,7 @@ pub fn render_appearance_modal(
                                                     .child(
                                                         div()
                                                             .text_size(px(13.0))
-                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .font_weight(FontWeight::MEDIUM)
                                                             .text_color(theme.text_primary)
                                                             .child(SharedString::from(
                                                                 skin.name.clone(),
@@ -2695,6 +2698,7 @@ pub fn render_backups_modal(
                             .child(
                                 div()
                                     .font_family(theme.fonts.mono_family.clone())
+                                    .font_fallbacks(theme.fonts.mono_font_fallbacks())
                                     .text_size(px(12.0))
                                     .text_color(theme.text_primary)
                                     .child(SharedString::from(snap.file_name.clone())),
@@ -2702,6 +2706,7 @@ pub fn render_backups_modal(
                             .child(
                                 div()
                                     .font_family(theme.fonts.mono_family.clone())
+                                    .font_fallbacks(theme.fonts.mono_font_fallbacks())
                                     .tabular_nums()
                                     .text_size(px(10.5))
                                     .text_color(theme.text_muted)
@@ -3395,6 +3400,7 @@ pub fn render_logs_modal(
                         div()
                             .flex_shrink_0()
                             .font_family(theme.fonts.mono_family.clone())
+                            .font_fallbacks(theme.fonts.mono_font_fallbacks())
                             .tabular_nums()
                             .text_size(px(10.5))
                             .text_color(theme.text_muted)
@@ -3406,6 +3412,7 @@ pub fn render_logs_modal(
                             .flex_1()
                             .min_w_0()
                             .font_family(theme.fonts.mono_family.clone())
+                            .font_fallbacks(theme.fonts.mono_font_fallbacks())
                             .text_size(px(11.0))
                             .text_color(theme.text_primary)
                             .child(SharedString::from(item.message.clone())),
@@ -3520,7 +3527,7 @@ pub fn render_sync_conflict_modal(
                         .child(
                             div()
                                 .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_primary)
                                 .child(SharedString::from(format!("{:?} · {}", c.item_type, c.id))),
                         )

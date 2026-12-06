@@ -29,9 +29,9 @@ use crate::layout::{GridWallPreset, compute_grid_wall_dims};
 use crate::state::{DesktopState, PasswordPromptState, SessionTabMeta, TofuCertPromptState};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::primitives::{
-    ButtonSize, ButtonVariant, SegmentOption, SurfacePadding, SurfaceTone, TabularNumsExt, badge,
-    button, empty_state, field_label, glass_floating_shadow, modal_shell, segmented_control,
-    surface_card, toggle_switch,
+    ButtonSize, ButtonVariant, FontFallbacksExt, SegmentOption, SurfacePadding, SurfaceTone,
+    TabularNumsExt, badge, button, empty_state, field_label, glass_floating_shadow, modal_shell,
+    segmented_control, surface_card, toggle_switch,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::{
@@ -204,9 +204,9 @@ pub fn render_sessions_view(
                         div()
                             .text_size(px(12.0))
                             .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
                                 FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
                             })
                             .text_color(theme.text_primary)
                             .child(SharedString::from(sess.display_name.clone())),
@@ -602,7 +602,7 @@ pub fn render_sessions_view(
                         .child(
                             div()
                                 .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_primary)
                                 .child("协议层多机群控广播控制器"),
                         )
@@ -1371,7 +1371,7 @@ fn render_grid_wall_workspace(
                                         .child(
                                             div()
                                                 .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.text_primary)
                                                 .child(SharedString::from(
                                                     sess.display_name.clone(),
@@ -1380,6 +1380,7 @@ fn render_grid_wall_workspace(
                                         .child(
                                             div()
                                                 .font_family(theme.fonts.mono_family.clone())
+                                                .font_fallbacks(theme.fonts.mono_font_fallbacks())
                                                 .tabular_nums()
                                                 .text_size(px(10.5))
                                                 .text_color(theme.text_muted)
@@ -1520,7 +1521,7 @@ fn render_popout_workspace(
                         .child(
                             div()
                                 .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_primary)
                                 .child(SharedString::from(sess.display_name.clone())),
                         )
@@ -1585,7 +1586,7 @@ fn render_popout_workspace(
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
                         .child("多显示器独立窗口排列（按住 Shift 点击可跨全部显示器平铺）"),
                 )
@@ -1633,7 +1634,7 @@ pub fn render_tofu_cert_modal(
             .child(
                 div()
                     .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(if prompt.is_mismatch {
                         theme.rose.fg
                     } else {
@@ -1675,6 +1676,7 @@ pub fn render_tofu_cert_modal(
                         .rounded(px(8.0))
                         .bg(theme.inset_bg)
                         .font_family(theme.fonts.mono_family.clone())
+                        .font_fallbacks(theme.fonts.mono_font_fallbacks())
                         .text_size(px(11.0))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(expected.clone())),
@@ -1696,6 +1698,7 @@ pub fn render_tofu_cert_modal(
                     .border_1()
                     .border_color(theme.border_strong)
                     .font_family(theme.fonts.mono_family.clone())
+                    .font_fallbacks(theme.fonts.mono_font_fallbacks())
                     .text_size(px(11.0))
                     .text_color(theme.text_primary)
                     .child(SharedString::from(prompt.actual.formatted_colon_hex())),

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::state::{DesktopState, SecondaryModal};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::primitives::{TabularNumsExt, badge, glass_floating_shadow};
+use crate::ui::primitives::{FontFallbacksExt, TabularNumsExt, badge, glass_floating_shadow};
 use crate::ui::text_input::TextInput;
 
 /// 命令面板可执行命令项。
@@ -331,7 +331,7 @@ pub fn render_command_palette(
                         .pt(px(6.0))
                         .pb(px(3.0))
                         .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_muted)
                         .child(item.group),
                 );
@@ -454,6 +454,7 @@ pub fn render_command_palette(
                                 .rounded(px(5.0))
                                 .bg(theme.inset_bg)
                                 .font_family(theme.fonts.mono_family.clone())
+                                .font_fallbacks(theme.fonts.mono_font_fallbacks())
                                 .tabular_nums()
                                 .text_size(px(10.5))
                                 .text_color(theme.text_muted)

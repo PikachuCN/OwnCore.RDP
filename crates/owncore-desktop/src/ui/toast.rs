@@ -73,7 +73,7 @@ pub fn render_toast_stack(
                                 .child(
                                     div()
                                         .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.text_primary)
                                         .child(SharedString::from(item.title.clone())),
                                 )

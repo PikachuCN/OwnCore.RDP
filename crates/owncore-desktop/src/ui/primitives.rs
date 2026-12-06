@@ -17,8 +17,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, BoxShadow, Div, ElementId, FontFeatures, FontWeight, Hsla, MouseButton,
-    MouseDownEvent, Pixels, SharedString, Stateful, Styled, Window, div, point, prelude::*, px,
+    AnyElement, App, BoxShadow, Div, ElementId, FontFallbacks, FontFeatures, FontWeight, Hsla,
+    MouseButton, MouseDownEvent, Pixels, SharedString, Stateful, Styled, Window, div, point,
+    prelude::*, px,
 };
 use owncore_protocol::HostMark;
 use owncore_skin::{ResolvedTheme, SemanticColorSet, SemanticTone, rgba_u8};
@@ -36,6 +37,18 @@ pub trait TabularNumsExt: Styled + Sized {
 }
 
 impl<T: Styled + Sized> TabularNumsExt for T {}
+
+/// 为任意 GPUI `Styled` 元素挂载显式回退字体栈（确保 DirectWrite 按序命中原生中文字体而非宋体）。
+pub trait FontFallbacksExt: Styled + Sized {
+    fn font_fallbacks(mut self, fallbacks: FontFallbacks) -> Self {
+        self.text_style()
+            .get_or_insert_with(Default::default)
+            .font_fallbacks = Some(fallbacks);
+        self
+    }
+}
+
+impl<T: Styled + Sized> FontFallbacksExt for T {}
 
 /// 5 档主机彩色视觉标记颜色映射（对齐 ClashTest 语义微彩）。
 #[must_use]
@@ -245,9 +258,10 @@ pub fn page_header(
                                     .border_1()
                                     .border_color(theme.border_hairline)
                                     .font_family(theme.fonts.mono_family.clone())
+                                    .font_fallbacks(theme.fonts.mono_font_fallbacks())
                                     .tabular_nums()
                                     .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_muted)
                                     .child(step_text),
                             )
@@ -435,7 +449,15 @@ pub fn button(
         .border_1()
         .border_color(border)
         .text_size(text_px)
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(
+            if matches!(variant, ButtonVariant::Primary | ButtonVariant::Accent)
+                && !matches!(size, ButtonSize::Xs)
+            {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            },
+        )
         .text_color(fg)
         .flex()
         .items_center()
@@ -548,9 +570,9 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
             .gap(px(5.0))
             .text_size(px(12.0))
             .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
                 FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
             })
             .text_color(fg)
             .when(active, |el| {
@@ -631,6 +653,7 @@ pub fn kpi_tile(
         .child(
             div()
                 .font_family(theme.fonts.mono_family.clone())
+                .font_fallbacks(theme.fonts.mono_font_fallbacks())
                 .tabular_nums()
                 .text_size(px(24.0))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -897,9 +920,10 @@ pub fn range_slider(
                 .child(
                     div()
                         .font_family(theme.fonts.mono_family.clone())
+                        .font_fallbacks(theme.fonts.mono_font_fallbacks())
                         .tabular_nums()
                         .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
                         .child(format!("{value}{unit}")),
                 ),
@@ -1123,9 +1147,9 @@ pub fn dropdown_item(
                     div()
                         .text_size(px(12.5))
                         .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
                             FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
                         })
                         .text_color(fg)
                         .child(label.into()),

@@ -3,7 +3,9 @@
 //! 严格遵循 ClashTest 克制中性色板、5 档语义微彩、1px Hairline 描边、
 //! 顶部 1px 镜面高光（失焦自动调暗）与 Windows 原生字体栈（零内嵌大字体、零 Emoji）。
 
-use gpui::{Global, Hsla, Rgba, SharedString, rgba};
+use std::sync::OnceLock;
+
+use gpui::{FontFallbacks, Global, Hsla, Rgba, SharedString, rgba};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{MAX_CARD_RADIUS_PX, MIN_CARD_RADIUS_PX, SkinThemeTokens};
@@ -23,15 +25,15 @@ pub const DEFAULT_CARD_RADIUS_PX: f32 = 14.0;
 /// 默认控件圆角半径（像素）。
 pub const DEFAULT_CONTROL_RADIUS_PX: f32 = 8.0;
 
-/// Windows 原生界面主字体。
-pub const UI_FONT_FAMILY: &str = "Segoe UI Variable Text";
-/// Windows 原生界面回退字体栈。
+/// Windows 原生界面主字体（GPUI DirectWrite 内置特殊字体族名，通过 Win32 `SystemParametersInfoW` 自动读取系统原生 UI 字体，中文 Windows 即 `Microsoft YaHei UI`）。
+pub const UI_FONT_FAMILY: &str = ".SystemUIFont";
+/// Windows 原生界面回退字体栈（中文 Windows 原生优先）。
 pub const UI_FONT_FALLBACKS: &[&str] =
-    &["Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI"];
+    &["Microsoft YaHei UI", "Segoe UI", "Segoe UI Variable Text"];
 /// Windows 原生等宽主字体。
 pub const MONO_FONT_FAMILY: &str = "Cascadia Code";
 /// Windows 原生等宽回退字体栈。
-pub const MONO_FONT_FALLBACKS: &[&str] = &["Cascadia Code", "Consolas", "Microsoft YaHei UI"];
+pub const MONO_FONT_FALLBACKS: &[&str] = &["Consolas", "Microsoft YaHei UI"];
 
 /// 明暗主题模式（兼容 ClashTest 的 `"auto"` 序列化别名）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -391,6 +393,48 @@ impl Default for FontTokens {
             mono_family: SharedString::from(MONO_FONT_FAMILY),
             mono_fallbacks: MONO_FONT_FALLBACKS,
         }
+    }
+}
+
+impl FontTokens {
+    /// 构造主界面 `gpui::FontFallbacks`（默认栈走 `OnceLock` 零分配复用，确保 DirectWrite 精准按序回退）。
+    #[must_use]
+    pub fn ui_font_fallbacks(&self) -> FontFallbacks {
+        if std::ptr::eq(self.ui_fallbacks, UI_FONT_FALLBACKS) {
+            static DEFAULT_UI: OnceLock<FontFallbacks> = OnceLock::new();
+            return DEFAULT_UI
+                .get_or_init(|| {
+                    FontFallbacks::from_fonts(
+                        UI_FONT_FALLBACKS.iter().map(|s| (*s).to_string()).collect(),
+                    )
+                })
+                .clone();
+        }
+        FontFallbacks::from_fonts(self.ui_fallbacks.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    /// 构造等宽字体 `gpui::FontFallbacks`（确保等宽中文混排按序回退至 `Consolas` / `Microsoft YaHei UI`）。
+    #[must_use]
+    pub fn mono_font_fallbacks(&self) -> FontFallbacks {
+        if std::ptr::eq(self.mono_fallbacks, MONO_FONT_FALLBACKS) {
+            static DEFAULT_MONO: OnceLock<FontFallbacks> = OnceLock::new();
+            return DEFAULT_MONO
+                .get_or_init(|| {
+                    FontFallbacks::from_fonts(
+                        MONO_FONT_FALLBACKS
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect(),
+                    )
+                })
+                .clone();
+        }
+        FontFallbacks::from_fonts(
+            self.mono_fallbacks
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        )
     }
 }
 

@@ -14,6 +14,50 @@ use owncore_crypto::SecretString;
 use owncore_skin::ResolvedTheme;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::ui::primitives::FontFallbacksExt;
+
+/// 清洗外部注入文本，统一过滤控制字符（防止 Windows `WM_CHAR` 混入 `\x08`/`\x1b`/`\x01` 等字符）。
+///
+/// - 单行模式：丢弃全部 `c.is_control()`；
+/// - 多行模式：将 `\r\n` 与独立 `\r` 规范化为 `\n`，并丢弃除 `\n` 外的全部 `c.is_control()`。
+#[must_use]
+pub(crate) fn sanitize_input_text(text: &str, multiline: bool) -> String {
+    if !multiline {
+        return text.chars().filter(|c| !c.is_control()).collect();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            _ if !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 判断本次 `replace_text_in_range` 是否应作为纯控制字符噪声（如 `Esc`/`Tab`/`Ctrl+*` 触发的 `WM_CHAR`）直接忽略。
+///
+/// 当原始 `raw` 非空但清洗后为空，且未指定替换范围也无活跃 IME 组合串时返回 `true`，
+/// 避免误清全选状态或触发无效 `Changed` 事件；IME 取消组合（`raw.is_empty()` 且 `has_marked`）则返回 `false`。
+#[inline]
+#[must_use]
+const fn should_ignore_control_only_replace(
+    raw: &str,
+    cleaned: &str,
+    has_range: bool,
+    has_marked: bool,
+) -> bool {
+    !raw.is_empty() && cleaned.is_empty() && !has_range && !has_marked
+}
+
 /// 文本输入框向父视图发出的轻量事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextInputEvent {
@@ -201,11 +245,7 @@ impl TextInput {
         if self.readonly {
             return;
         }
-        let cleaned: String = if self.multiline {
-            raw.replace('\r', "")
-        } else {
-            raw.replace(['\r', '\n'], "")
-        };
+        let cleaned = sanitize_input_text(raw, self.multiline);
         if cleaned.is_empty() {
             return;
         }
@@ -217,6 +257,7 @@ impl TextInput {
             self.cursor_byte = 0;
             self.select_all = false;
         }
+        self.marked_range = None;
         self.clamp_cursor();
         self.value.insert_str(self.cursor_byte, &cleaned);
         self.cursor_byte += cleaned.len();
@@ -234,18 +275,20 @@ impl TextInput {
         let mods = event.keystroke.modifiers;
         let ctrl = mods.control || mods.platform;
 
-        if ctrl {
+        if ctrl && !mods.alt {
             match key {
                 "a" | "A" => {
                     self.select_all = !self.value.is_empty();
                     self.cursor_byte = self.value.len();
                     cx.notify();
+                    cx.stop_propagation();
                     return;
                 }
                 "c" | "C" => {
                     if !self.masked && !self.value.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "x" | "X" => {
@@ -253,6 +296,7 @@ impl TextInput {
                         cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
                         self.clear(cx);
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "v" | "V" => {
@@ -262,14 +306,27 @@ impl TextInput {
                     {
                         self.insert_text(&text, cx);
                     }
+                    cx.stop_propagation();
                     return;
                 }
+                "enter" => {
+                    self.emit_submitted(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                // 未消费的组合快捷键（如 Ctrl+K / Ctrl+F / Ctrl+Shift+L）保持冒泡，不调用 stop_propagation
                 _ => return,
             }
         }
 
+        if ctrl {
+            // Ctrl+Alt+*（如 Ctrl+Alt+Pause 全局群控急停或 AltGr 字符输入）保持冒泡
+            return;
+        }
+
         match key {
             "backspace" => {
+                cx.stop_propagation();
                 if self.readonly {
                     return;
                 }
@@ -287,6 +344,7 @@ impl TextInput {
                 }
             }
             "delete" => {
+                cx.stop_propagation();
                 if self.readonly {
                     return;
                 }
@@ -306,37 +364,38 @@ impl TextInput {
                 self.select_all = false;
                 self.cursor_byte = self.prev_char_boundary(self.cursor_byte);
                 cx.notify();
+                cx.stop_propagation();
             }
             "right" => {
                 self.select_all = false;
                 self.cursor_byte = self.next_char_boundary(self.cursor_byte);
                 cx.notify();
+                cx.stop_propagation();
             }
             "home" => {
                 self.select_all = false;
                 self.cursor_byte = 0;
                 cx.notify();
+                cx.stop_propagation();
             }
             "end" => {
                 self.select_all = false;
                 self.cursor_byte = self.value.len();
                 cx.notify();
+                cx.stop_propagation();
             }
             "enter" => {
-                if self.multiline && !mods.control {
+                if self.multiline {
                     self.insert_text("\n", cx);
                 } else {
                     self.emit_submitted(cx);
                 }
+                cx.stop_propagation();
             }
-            _ => {
-                if let Some(ch) = event.keystroke.key_char.as_deref()
-                    && !ch.is_empty()
-                    && !ch.chars().all(char::is_control)
-                {
-                    self.insert_text(ch, cx);
-                }
-            }
+            // 普通可打印字符、空格与未消费键（如 Escape）不调用 stop_propagation：
+            // - 普通字符由 GPUI Windows 后端 translate_message -> WM_CHAR 单通道写入 EntityInputHandler；
+            // - Escape 等全局动作继续冒泡至根容器处理。
+            _ => {}
         }
     }
 
@@ -423,6 +482,15 @@ impl EntityInputHandler for TextInput {
         if self.readonly {
             return;
         }
+        let cleaned = sanitize_input_text(text, self.multiline);
+        if should_ignore_control_only_replace(
+            text,
+            &cleaned,
+            range.is_some(),
+            self.marked_range.is_some(),
+        ) {
+            return;
+        }
         let replace_range = if let Some(r) = range {
             let s = self.utf16_to_utf8_offset(r.start);
             let e = self.utf16_to_utf8_offset(r.end);
@@ -445,11 +513,6 @@ impl EntityInputHandler for TextInput {
             self.cursor_byte..self.cursor_byte
         };
 
-        let cleaned = if self.multiline {
-            text.replace('\r', "")
-        } else {
-            text.replace(['\r', '\n'], "")
-        };
         self.value.replace_range(replace_range.clone(), &cleaned);
         self.cursor_byte = replace_range.start + cleaned.len();
         self.marked_range = None;
@@ -465,13 +528,31 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let start_utf16 = range
-            .as_ref()
-            .map(|r| r.start)
-            .unwrap_or_else(|| self.utf8_to_utf16_offset(self.cursor_byte));
+        if self.readonly {
+            return;
+        }
+        let cleaned = sanitize_input_text(new_text, self.multiline);
+        if should_ignore_control_only_replace(
+            new_text,
+            &cleaned,
+            range.is_some(),
+            self.marked_range.is_some(),
+        ) {
+            return;
+        }
+        let start_utf16 = if let Some(r) = range.as_ref() {
+            r.start
+        } else if let Some(m) = self.marked_range.as_ref() {
+            m.start
+        } else if self.select_all {
+            0
+        } else {
+            self.clamp_cursor();
+            self.utf8_to_utf16_offset(self.cursor_byte)
+        };
         self.replace_text_in_range(range, new_text, window, cx);
-        if !new_text.is_empty() {
-            let len_utf16: usize = new_text.chars().map(char::len_utf16).sum();
+        if !cleaned.is_empty() {
+            let len_utf16: usize = cleaned.chars().map(char::len_utf16).sum();
             self.marked_range = Some(start_utf16..start_utf16 + len_utf16);
         }
     }
@@ -531,10 +612,16 @@ impl Render for TextInput {
             theme.text_primary
         };
 
-        let font_family = if self.monospace {
-            theme.fonts.mono_family.clone()
+        let (font_family, font_fallbacks) = if self.monospace {
+            (
+                theme.fonts.mono_family.clone(),
+                theme.fonts.mono_font_fallbacks(),
+            )
         } else {
-            theme.fonts.ui_family.clone()
+            (
+                theme.fonts.ui_family.clone(),
+                theme.fonts.ui_font_fallbacks(),
+            )
         };
 
         let min_h = if self.multiline { px(84.0) } else { px(32.0) };
@@ -551,6 +638,7 @@ impl Render for TextInput {
             .border_color(border_color)
             .bg(bg_color)
             .font_family(font_family)
+            .font_fallbacks(font_fallbacks)
             .text_size(px(12.5))
             .text_color(text_color)
             .flex()
@@ -603,5 +691,140 @@ impl Render for TextInput {
                 .absolute()
                 .inset_0(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_single_line_strips_all_control_characters() {
+        assert_eq!(
+            sanitize_input_text("abc\x08\x1b\x01\t\r\n\x7fdef", false),
+            "abcdef"
+        );
+        assert_eq!(
+            sanitize_input_text("生产服务器-01 10.0.0.8:3389", false),
+            "生产服务器-01 10.0.0.8:3389"
+        );
+        assert_eq!(sanitize_input_text("\x08", false), "");
+        assert_eq!(sanitize_input_text("\x1b", false), "");
+        assert_eq!(sanitize_input_text("\x01", false), "");
+        assert_eq!(sanitize_input_text("\t", false), "");
+        assert_eq!(sanitize_input_text("\r\n", false), "");
+    }
+
+    #[test]
+    fn sanitize_multiline_normalizes_newlines_and_strips_other_controls() {
+        assert_eq!(
+            sanitize_input_text("row1\r\nrow2\rrow3\nrow4", true),
+            "row1\nrow2\nrow3\nrow4"
+        );
+        assert_eq!(
+            sanitize_input_text("a\r\r\nb\x08\x1b\x01\t\x7fc", true),
+            "a\n\nbc"
+        );
+        assert_eq!(sanitize_input_text("\x08\x1b\x01\t", true), "");
+        assert_eq!(
+            sanitize_input_text("中文行一\r\n中文行二", true),
+            "中文行一\n中文行二"
+        );
+    }
+
+    #[test]
+    fn control_only_replace_guard_ignores_wm_char_noise_but_allows_ime_cancel() {
+        // Esc / Tab / Backspace 意外触发 WM_CHAR 且无 range / marked_range 时必须忽略
+        assert!(should_ignore_control_only_replace("\x1b", "", false, false));
+        assert!(should_ignore_control_only_replace("\t", "", false, false));
+        assert!(should_ignore_control_only_replace("\x08", "", false, false));
+        assert!(should_ignore_control_only_replace("\x01", "", false, false));
+
+        // IME 取消组合：raw 为空且存在 marked_range，不得忽略（必须清空组合串）
+        assert!(!should_ignore_control_only_replace("", "", false, true));
+
+        // 正常字符输入与 IME 上屏均不得忽略
+        assert!(!should_ignore_control_only_replace("a", "a", false, false));
+        assert!(!should_ignore_control_only_replace("你", "你", false, true));
+
+        // 显式指定替换范围时不得忽略
+        assert!(!should_ignore_control_only_replace("\x1b", "", true, false));
+    }
+
+    #[test]
+    fn source_guard_prevents_double_write_and_enforces_stop_propagation() {
+        let full_src = include_str!("text_input.rs");
+        let prod_src = full_src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("源码应包含测试模块边界");
+
+        let key_down_start = prod_src
+            .find("fn handle_key_down(")
+            .expect("应存在 handle_key_down");
+        let key_down_end = prod_src[key_down_start..]
+            .find("fn utf16_to_utf8_offset(")
+            .map(|offset| key_down_start + offset)
+            .expect("应存在 handle_key_down 结束边界");
+        let handle_key_down_src = &prod_src[key_down_start..key_down_end];
+
+        // 严禁在 handle_key_down 中直接消费 key_char（避免与 Windows WM_CHAR 双写）
+        assert!(
+            !handle_key_down_src.contains("key_char"),
+            "handle_key_down 严禁再消费 key_char，普通字符必须唯一经 EntityInputHandler 写入"
+        );
+
+        // 确认所有已消费编辑/导航/快捷键分支（含 ctrl+enter 与普通 enter）均调用 cx.stop_propagation()
+        for branch_marker in [
+            "\"a\" | \"A\" =>",
+            "\"c\" | \"C\" =>",
+            "\"x\" | \"X\" =>",
+            "\"v\" | \"V\" =>",
+            "\"backspace\" =>",
+            "\"delete\" =>",
+            "\"left\" =>",
+            "\"right\" =>",
+            "\"home\" =>",
+            "\"end\" =>",
+            "\"enter\" =>",
+        ] {
+            let matches: Vec<usize> = handle_key_down_src
+                .match_indices(branch_marker)
+                .map(|(idx, _)| idx)
+                .collect();
+            assert!(
+                !matches.is_empty(),
+                "handle_key_down 缺少分支: {branch_marker}"
+            );
+            for pos in matches {
+                let next_window = &handle_key_down_src[pos + branch_marker.len()..];
+                let arm_end = [
+                    next_window.find("\n            \""),
+                    next_window.find("\n                \""),
+                    next_window.find("\n            _ =>"),
+                    next_window.find("\n                _ =>"),
+                    next_window.find("\n            // "),
+                    next_window.find("\n                // "),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(next_window.len());
+                let arm_body = &next_window[..arm_end];
+                assert!(
+                    arm_body.contains("cx.stop_propagation()"),
+                    "分支 {branch_marker} 必须调用 cx.stop_propagation() 防止 WM_CHAR 杂字符或父级误触发"
+                );
+            }
+        }
+
+        // 确认默认兜底分支 `_ => {}` 不调用 stop_propagation（保证全局快捷键冒泡与 WM_CHAR 正常触发）
+        let fallback_pos = handle_key_down_src
+            .rfind("_ =>")
+            .expect("应存在未消费键兜底分支");
+        assert!(
+            !handle_key_down_src[fallback_pos..].contains("stop_propagation"),
+            "未消费按键兜底分支不得调用 stop_propagation"
+        );
     }
 }

@@ -25,9 +25,9 @@ use crate::state::{
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::primitives::{
-    ButtonSize, ButtonVariant, CheckState, SegmentOption, TabularNumsExt, badge, button, checkbox,
-    empty_state, field_label, glass_card_shadow, host_mark_color, modal_shell, segmented_control,
-    toggle_switch,
+    ButtonSize, ButtonVariant, CheckState, FontFallbacksExt, SegmentOption, TabularNumsExt, badge,
+    button, checkbox, empty_state, field_label, glass_card_shadow, host_mark_color, modal_shell,
+    segmented_control, toggle_switch,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::{UiAction, UiCallback, UiCallback2};
@@ -613,7 +613,7 @@ pub fn render_hosts_view(
             .child(
                 div()
                     .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(if sort_dir.is_some() {
                         theme.accent.fg
                     } else {
@@ -647,7 +647,7 @@ pub fn render_hosts_view(
             .flex_shrink_0()
             .text_right()
             .text_size(px(11.5))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text_muted)
             .child("操作"),
     );
@@ -924,6 +924,9 @@ pub fn render_hosts_view(
                                         .overflow_hidden()
                                         .when(is_mono, |el| {
                                             el.font_family(theme_rows.fonts.mono_family.clone())
+                                                .font_fallbacks(
+                                                    theme_rows.fonts.mono_font_fallbacks(),
+                                                )
                                                 .tabular_nums()
                                         })
                                         .text_size(px(12.0))
@@ -1144,6 +1147,7 @@ pub fn render_hosts_view(
                         .id("statusbar-ctrl-k")
                         .cursor_pointer()
                         .font_family(theme.fonts.mono_family.clone())
+                        .font_fallbacks(theme.fonts.mono_font_fallbacks())
                         .text_color(theme.text_secondary)
                         .on_mouse_down(MouseButton::Left, move |_, w, cx| on_open_palette(w, cx))
                         .child("Ctrl+K 快捷命令"),
@@ -1921,6 +1925,7 @@ pub fn render_import_modal(
                             .rounded(px(6.0))
                             .bg(theme.inset_bg)
                             .font_family(theme.fonts.mono_family.clone())
+                            .font_fallbacks(theme.fonts.mono_font_fallbacks())
                             .tabular_nums()
                             .text_size(px(11.0))
                             .text_color(theme.text_secondary)

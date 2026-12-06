@@ -3377,6 +3377,7 @@ impl Render for OwnCoreApp {
             .relative()
             .size_full()
             .font_family(theme.fonts.ui_family.clone())
+            .font_fallbacks(theme.fonts.ui_font_fallbacks())
             .text_color(theme.text_primary)
             .on_action(cx.listener(Self::on_action_open_palette))
             .on_action(cx.listener(Self::on_action_focus_search))

@@ -10,7 +10,8 @@ use crate::state::{DesktopState, current_unix_secs, format_countdown, is_server_
 use crate::ui::UiAction;
 use crate::ui::icons::{IconName, icon};
 use crate::ui::primitives::{
-    ButtonSize, ButtonVariant, TabularNumsExt, badge, button, glass_floating_shadow,
+    ButtonSize, ButtonVariant, FontFallbacksExt, TabularNumsExt, badge, button,
+    glass_floating_shadow,
 };
 
 /// 状态 A 主页回调集合。
@@ -111,6 +112,7 @@ pub fn render_pairing_home(
                     .child(
                         div()
                             .font_family(theme.fonts.mono_family.clone())
+                            .font_fallbacks(theme.fonts.mono_font_fallbacks())
                             .tabular_nums()
                             .text_size(px(24.0))
                             .font_weight(FontWeight::BOLD)

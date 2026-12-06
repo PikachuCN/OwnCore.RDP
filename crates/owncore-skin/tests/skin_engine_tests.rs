@@ -194,10 +194,24 @@ fn resolved_theme_tokens_focus_dimming_and_fonts() {
         assert!(set.fg.a > 0.9);
         assert!(set.border.a > 0.0);
     }
-    assert_eq!(focused.fonts.ui_family.as_ref(), "Segoe UI Variable Text");
-    assert!(focused.fonts.ui_fallbacks.contains(&"Microsoft YaHei UI"));
+    assert_eq!(focused.fonts.ui_family.as_ref(), ".SystemUIFont");
+    assert_eq!(
+        focused.fonts.ui_fallbacks,
+        &["Microsoft YaHei UI", "Segoe UI", "Segoe UI Variable Text"]
+    );
+    assert_eq!(
+        focused.fonts.ui_font_fallbacks().fallback_list(),
+        &["Microsoft YaHei UI", "Segoe UI", "Segoe UI Variable Text"]
+    );
     assert_eq!(focused.fonts.mono_family.as_ref(), "Cascadia Code");
-    assert!(focused.fonts.mono_fallbacks.contains(&"Consolas"));
+    assert_eq!(
+        focused.fonts.mono_fallbacks,
+        &["Consolas", "Microsoft YaHei UI"]
+    );
+    assert_eq!(
+        focused.fonts.mono_font_fallbacks().fallback_list(),
+        &["Consolas", "Microsoft YaHei UI"]
+    );
 
     // 验证默认激活皮肤为 aurora-glass（首帧即呈现液态玻璃光学渐变），
     // 且所有模式下 modal_surface 不透明度强制 >= 0.95 彻底杜绝底层透字叠影

@@ -57,8 +57,8 @@ use crate::ui::backdrop::render_backdrop_layers;
 use crate::ui::command_palette::{PaletteCommand, build_palette_entries, render_command_palette};
 use crate::ui::icons::{DynamicSvgRegistry, IconName};
 use crate::ui::primitives::{
-    ButtonSize, ButtonVariant, SegmentOption, button, dropdown_divider, dropdown_item,
-    dropdown_panel, field_label, modal_shell, segmented_control,
+    ButtonSize, ButtonVariant, FontFallbacksExt, SegmentOption, button, dropdown_divider,
+    dropdown_item, dropdown_panel, field_label, modal_shell, segmented_control,
 };
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::titlebar::render_titlebar;
@@ -231,6 +231,9 @@ impl Render for PopoutSessionView {
         div()
             .size_full()
             .bg(theme.canvas_solid)
+            .font_family(theme.fonts.ui_family.clone())
+            .font_fallbacks(theme.fonts.ui_font_fallbacks())
+            .text_color(theme.text_primary)
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)
