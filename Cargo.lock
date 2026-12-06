@@ -4615,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-crypto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "argon2 0.6.0",
@@ -4636,7 +4636,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gpui",
  "image",
@@ -4661,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4672,7 +4672,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-proxy"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4694,7 +4694,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-rdp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "owncore-crypto",
@@ -4710,7 +4710,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-server-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "clap",
@@ -4725,7 +4725,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-server-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4752,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-server-vercel"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "owncore-server-core",
  "tokio",
@@ -4763,7 +4763,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-skin"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gpui",
  "hex",
@@ -4779,7 +4779,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "libsql",
@@ -4793,7 +4793,7 @@ dependencies = [
 
 [[package]]
 name = "owncore-vault"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "csv",
  "hex",
