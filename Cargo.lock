@@ -5066,6 +5066,7 @@ dependencies = [
  "p256",
  "pbkdf2 0.13.0",
  "serde",
+ "serde_json",
  "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.21",
@@ -5098,8 +5099,10 @@ name = "owncore-protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
