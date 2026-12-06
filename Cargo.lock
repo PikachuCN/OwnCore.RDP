@@ -5110,16 +5110,21 @@ name = "owncore-proxy"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "owncore-crypto",
  "owncore-protocol",
+ "parking_lot",
  "reqwest",
  "russh",
  "rustls 0.23.48",
+ "rustls-platform-verifier",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls 0.26.6",
  "tracing",
  "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -5127,21 +5132,30 @@ name = "owncore-rdp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "ironrdp-cliprdr",
  "ironrdp-connector",
+ "ironrdp-core",
  "ironrdp-displaycontrol",
+ "ironrdp-dvc",
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-session",
+ "ironrdp-svc",
  "ironrdp-tls",
  "ironrdp-tokio",
  "owncore-crypto",
  "owncore-protocol",
  "owncore-proxy",
  "parking_lot",
+ "rustls 0.23.48",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls 0.26.6",
  "tracing",
+ "uuid",
+ "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -5238,13 +5252,16 @@ dependencies = [
  "owncore-proxy",
  "regex",
  "reqwest",
+ "rustls 0.23.48",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

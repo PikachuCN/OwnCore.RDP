@@ -10,18 +10,27 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
 ironrdp-cliprdr.workspace = true
 ironrdp-connector.workspace = true
+ironrdp-core = { version = "0.3", default-features = false }
 ironrdp-displaycontrol.workspace = true
+ironrdp-dvc = { version = "0.10", default-features = false }
 ironrdp-graphics.workspace = true
 ironrdp-pdu.workspace = true
 ironrdp-session.workspace = true
+ironrdp-svc = { version = "0.10", default-features = false }
 ironrdp-tls.workspace = true
 ironrdp-tokio.workspace = true
 owncore-crypto.workspace = true
 owncore-protocol.workspace = true
 owncore-proxy.workspace = true
 parking_lot.workspace = true
+rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
+uuid.workspace = true
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+zeroize.workspace = true
