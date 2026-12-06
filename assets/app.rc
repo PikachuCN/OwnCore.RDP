@@ -1,0 +1,55 @@
+#pragma code_page(65001)
+
+#include "version_macros.h"
+
+#ifndef OWNCORE_VER_MAJOR
+#define OWNCORE_VER_MAJOR 0
+#endif
+#ifndef OWNCORE_VER_MINOR
+#define OWNCORE_VER_MINOR 1
+#endif
+#ifndef OWNCORE_VER_PATCH
+#define OWNCORE_VER_PATCH 0
+#endif
+#ifndef OWNCORE_VER_BUILD
+#define OWNCORE_VER_BUILD 0
+#endif
+#ifndef OWNCORE_VER_FILE_STR
+#define OWNCORE_VER_FILE_STR "0.1.0.0"
+#endif
+#ifndef OWNCORE_VER_PRODUCT_STR
+#define OWNCORE_VER_PRODUCT_STR "0.1.0"
+#endif
+
+// 标准程序主图标资源 ID=1（Windows 资源管理器、快捷方式与任务栏自动识别）
+1 ICON "icon.ico"
+
+// Windows 可执行文件版本元数据（属性 -> 详细信息，由 build.rs 自动同步 Cargo 版本）
+1 VERSIONINFO
+ FILEVERSION OWNCORE_VER_MAJOR,OWNCORE_VER_MINOR,OWNCORE_VER_PATCH,OWNCORE_VER_BUILD
+ PRODUCTVERSION OWNCORE_VER_MAJOR,OWNCORE_VER_MINOR,OWNCORE_VER_PATCH,OWNCORE_VER_BUILD
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "OwnCore"
+            VALUE "FileDescription", "OwnCore.RDP - Zero-Knowledge Remote Desktop Client"
+            VALUE "FileVersion", OWNCORE_VER_FILE_STR
+            VALUE "InternalName", "owncore-desktop"
+            VALUE "LegalCopyright", "Copyright (c) OwnCore Contributors"
+            VALUE "OriginalFilename", "owncore-desktop.exe"
+            VALUE "ProductName", "OwnCore.RDP"
+            VALUE "ProductVersion", OWNCORE_VER_PRODUCT_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

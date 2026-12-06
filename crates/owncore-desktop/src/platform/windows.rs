@@ -3,7 +3,8 @@
 //! - Win11 22H2+（Build >= 22621）`DwmSetWindowAttribute` 实时热切换 `Acrylic` / `Mica` / `Solid`；
 //! - `DWMWA_USE_IMMERSIVE_DARK_MODE` 暗黑标题栏边框同步；
 //! - `GetLastInputInfo` 系统键鼠空闲时长检测驱动自动锁屏；
-//! - 窗口隐藏/恢复/最大化切换与多显示器定位。
+//! - 窗口隐藏/恢复/最大化切换与多显示器定位；
+//! - 从可执行文件内嵌资源（ID=1）为 GPUI 主窗与拆出窗挂载高清多分辨率品牌图标。
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -30,6 +31,20 @@ const HWND_NOTOPMOST: isize = -2;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 
+const APP_ICON_RESOURCE_ID: usize = 1;
+const IMAGE_ICON: u32 = 1;
+const LR_DEFAULTSIZE: u32 = 0x0040;
+const LR_SHARED: u32 = 0x8000;
+const SM_CXICON: i32 = 11;
+const SM_CYICON: i32 = 12;
+const SM_CXSMICON: i32 = 49;
+const SM_CYSMICON: i32 = 50;
+const WM_SETICON: u32 = 0x0080;
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
+const GCLP_HICON: i32 = -14;
+const GCLP_HICONSM: i32 = -34;
+
 #[repr(C)]
 struct Margins {
     cx_left_width: i32,
@@ -55,6 +70,7 @@ unsafe extern "system" {
     fn CloseHandle(h_object: isize) -> i32;
     fn GetCurrentProcessId() -> u32;
     fn GetTickCount() -> u32;
+    fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
 }
 
 #[link(name = "user32")]
@@ -79,6 +95,20 @@ unsafe extern "system" {
         cy: i32,
         u_flags: u32,
     ) -> i32;
+    fn GetSystemMetrics(n_index: i32) -> i32;
+    fn LoadImageW(
+        h_inst: isize,
+        name: *const u16,
+        img_type: u32,
+        cx: i32,
+        cy: i32,
+        fu_load: u32,
+    ) -> isize;
+    fn SendMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+    #[cfg(target_pointer_width = "64")]
+    fn SetClassLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+    #[cfg(target_pointer_width = "32")]
+    fn SetClassLongW(hwnd: isize, n_index: i32, dw_new_long: i32) -> u32;
 }
 
 #[link(name = "dwmapi")]
@@ -361,4 +391,83 @@ pub fn set_window_rect(hwnd: isize, x: i32, y: i32, width: i32, height: i32, top
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
+}
+
+fn set_window_class_icon(hwnd: isize, index: i32, hicon: isize) {
+    if hwnd == 0 || hicon == 0 {
+        return;
+    }
+    #[cfg(target_pointer_width = "64")]
+    // SAFETY: `hwnd` 与 `hicon` 均已非零检查，`GCLP_HICON`/`GCLP_HICONSM` 为合法窗口类槽位。
+    unsafe {
+        let _ = SetClassLongPtrW(hwnd, index, hicon);
+    }
+    #[cfg(target_pointer_width = "32")]
+    // SAFETY: 同上，32 位目标使用 `SetClassLongW`。
+    unsafe {
+        let _ = SetClassLongW(hwnd, index, hicon as i32);
+    }
+}
+
+/// 从当前可执行文件内嵌资源（`MAKEINTRESOURCEW(1)`）加载高清大/小品牌图标并挂载至指定 HWND 与窗口类。
+///
+/// 使用 `LR_SHARED` 复用系统缓存句柄，多次调用不会泄漏 GDI 资源；同时覆写 `WM_SETICON`
+/// 与 `GCLP_HICON`/`GCLP_HICONSM`，保证主窗口与后续拆出窗在任务栏、标题栏及 Alt+Tab 均显示统一图标。
+pub fn apply_window_icon(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+
+    // SAFETY: `GetModuleHandleW(null())` 返回当前进程可执行模块句柄。
+    let hinst = unsafe { GetModuleHandleW(null()) };
+    if hinst == 0 {
+        return false;
+    }
+
+    let res_id = APP_ICON_RESOURCE_ID as *const u16;
+    // SAFETY: `GetSystemMetrics` 只读查询当前 DPI 推荐图标尺寸，无副作用。
+    let (big_w, big_h, small_w, small_h) = unsafe {
+        (
+            GetSystemMetrics(SM_CXICON).max(32),
+            GetSystemMetrics(SM_CYICON).max(32),
+            GetSystemMetrics(SM_CXSMICON).max(16),
+            GetSystemMetrics(SM_CYSMICON).max(16),
+        )
+    };
+
+    // SAFETY: `res_id` 为 Win32 `MAKEINTRESOURCEW(1)` 整数资源标识，`LR_SHARED` 避免重复分配。
+    let mut hicon_big = unsafe { LoadImageW(hinst, res_id, IMAGE_ICON, big_w, big_h, LR_SHARED) };
+    if hicon_big == 0 {
+        // SAFETY: 回退至系统默认尺寸加载。
+        hicon_big =
+            unsafe { LoadImageW(hinst, res_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED) };
+    }
+
+    // SAFETY: 同步加载小图标规格（任务栏小图标与标题栏左上角）。
+    let mut hicon_small =
+        unsafe { LoadImageW(hinst, res_id, IMAGE_ICON, small_w, small_h, LR_SHARED) };
+    if hicon_small == 0 {
+        hicon_small = hicon_big;
+    }
+
+    if hicon_big == 0 && hicon_small == 0 {
+        return false;
+    }
+
+    if hicon_big != 0 {
+        // SAFETY: 标准 `WM_SETICON` 设置大图标。
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big);
+        }
+        set_window_class_icon(hwnd, GCLP_HICON, hicon_big);
+    }
+    if hicon_small != 0 {
+        // SAFETY: 标准 `WM_SETICON` 设置小图标。
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small);
+        }
+        set_window_class_icon(hwnd, GCLP_HICONSM, hicon_small);
+    }
+
+    true
 }

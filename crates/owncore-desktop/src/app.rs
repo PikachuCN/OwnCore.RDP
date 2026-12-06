@@ -42,8 +42,8 @@ use crate::layout::{GridWallPreset, ScreenRect, compute_window_arrangement};
 use crate::logging::{LogLevel, StructuredLogStore};
 use crate::platform::{
     CloseBehavior, MAIN_WINDOW_TITLE, SystemTrayManager, TrayCommand, apply_main_window_material,
-    hide_main_window_to_tray, position_window_by_title, restore_main_window_from_tray,
-    system_idle_seconds, validate_safe_external_url,
+    apply_window_icon_by_title, hide_main_window_to_tray, position_window_by_title,
+    restore_main_window_from_tray, system_idle_seconds, validate_safe_external_url,
 };
 use crate::state::{
     AppAsyncEvent, AppearanceStudioTab, CloudSyncResult, DesktopState, GroupEditorState,
@@ -2593,7 +2593,7 @@ impl OwnCoreApp {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from(title)),
+                title: Some(SharedString::from(title.clone())),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
@@ -2605,6 +2605,7 @@ impl OwnCoreApp {
         let _ = cx.open_window(options, move |window, cx| {
             cx.new(|cx| PopoutSessionView::new(meta_clone, mgr, rt, privacy, window, cx))
         });
+        let _ = apply_window_icon_by_title(&title);
 
         self.state.push_toast(
             SemanticTone::Accent,

@@ -31,7 +31,7 @@ use crate::totp::{desktop_totp_unlock, totp_disable, totp_login, totp_setup, tot
 use crate::vault_api::{
     delete_phone_ref, list_phone_refs, put_phone_ref, vault_changes, vault_push,
 };
-use crate::web_assets::{serve_js_asset, serve_spa_index, serve_style_asset};
+use crate::web_assets::{serve_favicon_svg, serve_js_asset, serve_spa_index, serve_style_asset};
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -131,6 +131,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/vault", get(serve_spa_index))
         .route("/account", get(serve_spa_index))
         .route("/admin", get(serve_spa_index))
+        .route("/favicon.svg", get(serve_favicon_svg))
         .route("/styles/{*path}", get(serve_style_asset))
         .route("/js/{*path}", get(serve_js_asset))
         .fallback(fallback_not_found)
@@ -140,4 +141,63 @@ pub fn build_router(state: AppState) -> Router {
             security_headers_middleware,
         ))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::header::{CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+    use axum::http::{Method, Request, StatusCode};
+    use owncore_storage::{LibSqlStorage, StorageBackend};
+    use tower::ServiceExt;
+
+    use crate::config::{AppState, ServerConfig};
+
+    use super::build_router;
+
+    #[tokio::test]
+    async fn router_serves_favicon_svg_with_expected_mime_and_security_headers() {
+        let storage = Arc::new(LibSqlStorage::connect_memory().await.expect("memory db"));
+        storage.run_migrations().await.expect("run migrations");
+        let config = ServerConfig::new(
+            "https://owncore.example.test",
+            "owncore.example.test",
+            "OwnCore.RDP",
+            b"0123456789abcdef0123456789abcdef0123456789abcdef".to_vec(),
+            "INSTALL-TEST-CODE-2026",
+            true,
+        )
+        .expect("server config");
+        let state = AppState::new(storage, config).expect("app state");
+        let router = build_router(state);
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/favicon.svg")
+            .body(Body::empty())
+            .expect("build request");
+        let resp = router.oneshot(req).await.expect("router response");
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/svg+xml")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let body = to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("read body");
+        let xml = std::str::from_utf8(&body).expect("utf-8 svg");
+        assert!(xml.contains("<svg "));
+        assert!(xml.contains("</svg>"));
+    }
 }

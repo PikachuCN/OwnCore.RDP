@@ -88,11 +88,7 @@ pub fn render_titlebar(
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .child(icon(
-                            IconName::ShieldCheck,
-                            px(13.0),
-                            theme.accent.text_on_solid,
-                        )),
+                        .child(icon(IconName::Brand, px(14.5), theme.accent.text_on_solid)),
                 )
                 .child(
                     div()

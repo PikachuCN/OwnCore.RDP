@@ -16,6 +16,11 @@ pub async fn serve_spa_index() -> Response {
     serve_embedded_path("index.html")
 }
 
+/// 为 `/favicon.svg` 返回内嵌品牌矢量网站图标（`image/svg+xml`）。
+pub async fn serve_favicon_svg() -> Response {
+    serve_embedded_path("favicon.svg")
+}
+
 /// 为 `/styles/{*path}` 返回对应 CSS 静态资源。
 pub async fn serve_style_asset(Path(path): Path<String>) -> Response {
     let Some(clean) = sanitize_asset_subpath(&path) else {
@@ -75,5 +80,38 @@ fn mime_for_path(path: &str) -> &'static str {
         "image/x-icon"
     } else {
         "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn favicon_svg_is_embedded_compact_and_served_as_svg_xml() {
+        let resp = serve_favicon_svg().await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(content_type, Some("image/svg+xml"));
+
+        let bytes = to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("read favicon body");
+        assert!(
+            bytes.len() < 3 * 1024,
+            "favicon.svg must stay compact (< 3 KB), got {} bytes",
+            bytes.len()
+        );
+        let xml = std::str::from_utf8(&bytes).expect("favicon.svg must be valid utf-8");
+        assert!(xml.trim_start().starts_with("<svg "));
+        assert!(xml.trim_end().ends_with("</svg>"));
+        // 严禁任何外部脚本/图片外链（标准 xmlns 命名空间除外）
+        assert!(!xml.contains("href="));
+        assert!(!xml.contains("https://"));
+        assert!(!xml.contains("<script"));
     }
 }

@@ -123,7 +123,7 @@ pub fn query_dwm_support() -> DwmSupportInfo {
     }
 }
 
-/// 实时将请求材质与暗黑边框同步到当前进程的主窗口（低版本 Windows 安全降级）。
+/// 实时将请求材质与暗黑边框同步到当前进程的主窗口（低版本 Windows 安全降级），并挂载内嵌品牌图标。
 pub fn apply_main_window_material(material: WindowMaterial, is_dark: bool) -> WindowMaterial {
     let support = query_dwm_support();
     let effective = support.effective_material(material);
@@ -131,6 +131,7 @@ pub fn apply_main_window_material(material: WindowMaterial, is_dark: bool) -> Wi
     {
         if let Some(hwnd) = windows::find_current_process_window(MAIN_WINDOW_TITLE) {
             windows::apply_dwm_material(hwnd, effective, is_dark, &support);
+            let _ = windows::apply_window_icon(hwnd);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -138,6 +139,22 @@ pub fn apply_main_window_material(material: WindowMaterial, is_dark: bool) -> Wi
         let _ = is_dark;
     }
     effective
+}
+
+/// 为当前进程中指定标题的窗口挂载内嵌多分辨率品牌图标（覆盖主窗与多显示器拆出窗）。
+pub fn apply_window_icon_by_title(title: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = windows::find_current_process_window(title) {
+            return windows::apply_window_icon(hwnd);
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = title;
+        false
+    }
 }
 
 /// 隐藏主窗口到系统托盘。
@@ -196,6 +213,7 @@ pub fn position_window_by_title(
     {
         if let Some(hwnd) = windows::find_current_process_window(title) {
             windows::set_window_rect(hwnd, x, y, width, height, topmost);
+            let _ = windows::apply_window_icon(hwnd);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -340,8 +358,30 @@ impl SystemTrayManager {
     }
 }
 
-/// 程序化生成 32x32 几何品牌托盘图标（零外部位图文件、零 Emoji）。
+/// 编译期内嵌的 64x64 透明圆角品牌 PNG 图标（与 EXE 资源与任务栏图标 100% 一致，体积 < 10 KB）。
+const EMBEDDED_TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon-64.png");
+
+/// 解码内嵌 64x64 透明 RGBA 品牌图标供系统托盘使用；解码异常时自动回退至程序化矢量兜底图标。
 fn build_tray_icon_rgba() -> Result<Icon, String> {
+    match decode_tray_icon_png(EMBEDDED_TRAY_ICON_PNG) {
+        Ok(icon) => Ok(icon),
+        Err(err) => {
+            tracing::warn!(error = %err, "解码内嵌托盘 PNG 图标失败，已回退至程序化兜底图标");
+            build_fallback_tray_icon_rgba()
+        }
+    }
+}
+
+fn decode_tray_icon_png(png_bytes: &[u8]) -> Result<Icon, String> {
+    let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+        .map_err(|e| format!("PNG 解码失败: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Icon::from_rgba(rgba.into_raw(), width, height).map_err(|e| e.to_string())
+}
+
+/// 程序化生成 32x32 几何品牌托盘兜底图标（零外部依赖、零 Emoji）。
+fn build_fallback_tray_icon_rgba() -> Result<Icon, String> {
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
 
@@ -469,5 +509,28 @@ mod tests {
         assert!(validate_safe_external_url("file:///C:/Windows/System32/calc.exe").is_none());
         assert!(validate_safe_external_url("标签|ms-msdt:/id").is_none());
         assert!(validate_safe_external_url("data:text/html,<h1>x</h1>").is_none());
+    }
+
+    #[test]
+    fn embedded_tray_icon_png_is_compact_and_decodes_with_clean_alpha() {
+        assert!(
+            EMBEDDED_TRAY_ICON_PNG.len() < 10 * 1024,
+            "icon-64.png must stay under 10 KB, got {} bytes",
+            EMBEDDED_TRAY_ICON_PNG.len()
+        );
+        let decoded =
+            image::load_from_memory_with_format(EMBEDDED_TRAY_ICON_PNG, image::ImageFormat::Png)
+                .expect("embedded icon-64.png must decode")
+                .to_rgba8();
+        assert_eq!(decoded.dimensions(), (64, 64));
+        // 四角应为完全透明（无白底残留），中心主体不透明
+        assert_eq!(decoded.get_pixel(0, 0)[3], 0);
+        assert_eq!(decoded.get_pixel(63, 0)[3], 0);
+        assert_eq!(decoded.get_pixel(0, 63)[3], 0);
+        assert_eq!(decoded.get_pixel(63, 63)[3], 0);
+        assert_eq!(decoded.get_pixel(32, 32)[3], 255);
+
+        assert!(build_tray_icon_rgba().is_ok());
+        assert!(build_fallback_tray_icon_rgba().is_ok());
     }
 }

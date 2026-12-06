@@ -19,6 +19,7 @@ pub enum IconName {
     ArrowDown,
     ArrowLeft,
     ArrowUp,
+    Brand,
     Broadcast,
     Check,
     ChevronDown,
@@ -87,6 +88,7 @@ impl IconName {
         Self::ArrowDown,
         Self::ArrowLeft,
         Self::ArrowUp,
+        Self::Brand,
         Self::Broadcast,
         Self::Check,
         Self::ChevronDown,
@@ -156,6 +158,7 @@ impl IconName {
             Self::ArrowDown => "icons/arrow-down.svg",
             Self::ArrowLeft => "icons/arrow-left.svg",
             Self::ArrowUp => "icons/arrow-up.svg",
+            Self::Brand => "icons/brand.svg",
             Self::Broadcast => "icons/broadcast.svg",
             Self::Check => "icons/check.svg",
             Self::ChevronDown => "icons/chevron-down.svg",
@@ -230,6 +233,9 @@ impl IconName {
             Self::ArrowDown => r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#,
             Self::ArrowLeft => r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#,
             Self::ArrowUp => r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#,
+            Self::Brand => {
+                r##"<path d="M9.2 15.5H4.5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3.7"/><path d="M14.8 8.5h4.7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-10a2 2 0 0 1-2-2v-3.7"/><polygon points="12 8.4 15.6 12 12 15.6 8.4 12" fill="#000000" stroke="none"/>"##
+            }
             Self::Broadcast => {
                 r#"<path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>"#
             }
