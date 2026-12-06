@@ -26,19 +26,16 @@ use parking_lot::Mutex;
 use uuid::Uuid;
 
 use crate::layout::{GridWallPreset, compute_grid_wall_dims};
-use crate::state::{
-    DesktopState, NavTab, PasswordPromptState, SessionTabMeta, TofuCertPromptState,
-};
+use crate::state::{DesktopState, PasswordPromptState, SessionTabMeta, TofuCertPromptState};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::primitives::{
     ButtonSize, ButtonVariant, SegmentOption, SurfacePadding, SurfaceTone, TabularNumsExt, badge,
-    button, empty_state, field_label, modal_shell, page_header, segmented_control, surface_card,
-    toggle_switch,
+    button, empty_state, field_label, glass_floating_shadow, modal_shell, segmented_control,
+    surface_card, toggle_switch,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::{
-    SharedUiCallback, SharedUiCallback2, SharedUiCallback3, UiAction, UiCallback, UiCallback2,
-    UiCallback3,
+    SharedUiCallback, SharedUiCallback2, UiAction, UiCallback, UiCallback2, UiCallback3,
 };
 
 /// 远程工作台回调集合。
@@ -67,7 +64,7 @@ pub struct SessionsViewCallbacks {
     pub on_send_key_combo: UiCallback<RdpKeyCombo>,
     pub on_emergency_stop: UiAction,
     pub on_nudge_fullscreen_bar: UiCallback2<Uuid, f32>,
-    pub on_navigate_hosts: UiCallback<NavTab>,
+    pub on_back_to_hosts: UiAction,
 }
 
 /// 渲染远程工作台主视图。
@@ -102,59 +99,271 @@ pub fn render_sessions_view(
     let on_combo = Rc::new(cb.on_send_key_combo);
     let on_estop = Rc::new(cb.on_emergency_stop);
     let on_nudge_bar = Rc::new(cb.on_nudge_fullscreen_bar);
-    let on_nav_hosts = cb.on_navigate_hosts;
+    let on_back_hosts = Rc::new(cb.on_back_to_hosts);
 
     let is_fullscreen = window.is_fullscreen();
     let bcast = &state.broadcast_state;
     let sessions = &state.sessions;
 
-    // 顶部工作台页头与 3 视图切换条
-    let layout_cb = Rc::clone(&on_set_layout);
-    let header = page_header(
-        theme,
-        "远程工作台",
-        Some("纯 Rust IronRDP 原生 GPU 渲染 · 支持多标签页、实时监控墙、多显示器独立窗与协议层键鼠/Unicode 群控".into()),
-        Some("03".into()),
-        vec![badge(
+    let active_id = state
+        .active_session_id
+        .or_else(|| sessions.first().map(|s| s.session_id));
+    let active_session = active_id.and_then(|id| sessions.iter().find(|s| s.session_id == id));
+
+    // 顶部唯一 40px 液态玻璃极简控制条：返回列表 | 标签页/网格切换 | 拆出/平铺/层叠 | 群控 | 全屏
+    let back_bar_cb = Rc::clone(&on_back_hosts);
+    let layout_toggle_cb = Rc::clone(&on_set_layout);
+    let arrange_tile_cb = Rc::clone(&on_arrange);
+    let arrange_cascade_cb = Rc::clone(&on_arrange);
+    let grid_cb_bar = Rc::clone(&on_set_grid);
+    let next_layout = if state.workspace_layout == WorkspaceLayoutMode::GridWall {
+        WorkspaceLayoutMode::Tabs
+    } else {
+        WorkspaceLayoutMode::GridWall
+    };
+
+    let mut center_tabs = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .overflow_hidden();
+
+    if state.workspace_layout == WorkspaceLayoutMode::GridWall {
+        center_tabs = center_tabs.child(segmented_control(
+            "sess-grid-preset-bar",
             theme,
-            format!("{} 个会话", sessions.len()),
-            if sessions.is_empty() {
-                SemanticTone::Neutral
-            } else {
-                SemanticTone::Emerald
-            },
-            !sessions.is_empty(),
-        )
-        .into_any_element()],
-        vec![
-            segmented_control(
-                "sess-layout-mode",
+            state.grid_wall_preset,
+            vec![
+                SegmentOption {
+                    value: GridWallPreset::Auto,
+                    label: "自动".into(),
+                    icon: None,
+                },
+                SegmentOption {
+                    value: GridWallPreset::Grid2x2,
+                    label: "2x2".into(),
+                    icon: None,
+                },
+                SegmentOption {
+                    value: GridWallPreset::Grid3x3,
+                    label: "3x3".into(),
+                    icon: None,
+                },
+            ],
+            move |p, w, cx| grid_cb_bar(p, w, cx),
+        ));
+    } else {
+        for (idx, sess) in sessions.iter().enumerate() {
+            let sid = sess.session_id;
+            let is_active = active_id == Some(sid);
+            let is_master = bcast.active && bcast.master_session_id == Some(sid);
+            let is_slave = bcast.active && bcast.target_session_ids.contains(&sid);
+            let sel_cb = Rc::clone(&on_select);
+            let disc_cb = Rc::clone(&on_disconnect);
+
+            let dot_color = match sess.state {
+                RdpSessionState::Connected { .. } => theme.emerald.fg,
+                RdpSessionState::Connecting | RdpSessionState::Reconnecting { .. } => {
+                    theme.amber.fg
+                }
+                RdpSessionState::Failed { .. } => theme.rose.fg,
+                _ => theme.text_muted,
+            };
+
+            center_tabs = center_tabs.child(
+                div()
+                    .id(("sess-top-tab", idx))
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(7.0))
+                    .flex_shrink_0()
+                    .bg(if is_active {
+                        theme.row_selected
+                    } else {
+                        theme.inset_bg
+                    })
+                    .border_1()
+                    .border_color(if is_master {
+                        theme.amber.fg
+                    } else if is_slave {
+                        theme.rose.fg
+                    } else if is_active {
+                        theme.accent.border
+                    } else {
+                        theme.border_hairline
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| sel_cb(sid, w, cx))
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(dot_color))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(theme.text_primary)
+                            .child(SharedString::from(sess.display_name.clone())),
+                    )
+                    .child(
+                        div()
+                            .id(("sess-top-tab-x", idx))
+                            .p(px(2.0))
+                            .rounded(px(4.0))
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                disc_cb(sid, w, cx);
+                            })
+                            .child(icon(IconName::X, px(10.5), theme.text_muted)),
+                    ),
+            );
+        }
+    }
+
+    let mut right_actions = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            button(
+                "sess-bar-grid-toggle",
                 theme,
-                state.workspace_layout,
-                vec![
-                    SegmentOption {
-                        value: WorkspaceLayoutMode::Tabs,
-                        label: "标签页".into(),
-                        icon: Some(IconName::Layers),
-                    },
-                    SegmentOption {
-                        value: WorkspaceLayoutMode::GridWall,
-                        label: "监控墙".into(),
-                        icon: Some(IconName::LayoutGrid),
-                    },
-                    SegmentOption {
-                        value: WorkspaceLayoutMode::PopoutWindows,
-                        label: "多窗拆出".into(),
-                        icon: Some(IconName::ExternalLink),
-                    },
-                ],
-                move |m, w, cx| layout_cb(m, w, cx),
+                if state.workspace_layout == WorkspaceLayoutMode::GridWall {
+                    "标签页"
+                } else {
+                    "网格墙"
+                },
+                Some(if state.workspace_layout == WorkspaceLayoutMode::GridWall {
+                    IconName::Layers
+                } else {
+                    IconName::LayoutGrid
+                }),
+                if state.workspace_layout == WorkspaceLayoutMode::GridWall {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Ghost
+                },
+                ButtonSize::Xs,
+                sessions.is_empty(),
             )
-            .into_any_element(),
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                layout_toggle_cb(next_layout, w, cx);
+            }),
+        );
+
+    if let Some(sess) = active_session {
+        let sid = sess.session_id;
+        let pop_cb = Rc::clone(&on_popout);
+        let smart_cb = Rc::clone(&on_smart);
+        let clip_cb = Rc::clone(&on_clip);
+        let resize_cb = Rc::clone(&on_resize);
+
+        right_actions = right_actions
+            .child(
+                button(
+                    "sess-bar-popout",
+                    theme,
+                    "拆出",
+                    Some(IconName::ExternalLink),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Xs,
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| pop_cb(sid, w, cx)),
+            )
+            .child(
+                button(
+                    "sess-bar-clip",
+                    theme,
+                    "",
+                    Some(IconName::Clipboard),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Xs,
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| clip_cb(sid, w, cx)),
+            )
+            .child(
+                button(
+                    "sess-bar-smart",
+                    theme,
+                    if sess.smart_sizing { "缩放" } else { "1:1" },
+                    None,
+                    if sess.smart_sizing {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    },
+                    ButtonSize::Xs,
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| smart_cb(sid, w, cx)),
+            )
+            .child(
+                button(
+                    "sess-bar-resize",
+                    theme,
+                    "适配",
+                    None,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Xs,
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    let b = w.bounds().size;
+                    let rw = (f32::from(b.width).max(640.0) as u16).min(3840);
+                    let rh = ((f32::from(b.height) - 96.0).max(480.0) as u16).min(2160);
+                    resize_cb(sid, rw, rh, w, cx);
+                }),
+            );
+    }
+
+    let sessions_empty = sessions.is_empty();
+    right_actions = right_actions
+        .child(
+            button(
+                "sess-bar-tile",
+                theme,
+                "平铺",
+                None,
+                ButtonVariant::Ghost,
+                ButtonSize::Xs,
+                sessions_empty,
+            )
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, w, cx| {
+                if !sessions_empty {
+                    arrange_tile_cb(WindowArrangeMode::Grid, ev.modifiers.shift, w, cx);
+                }
+            }),
+        )
+        .child(
+            button(
+                "sess-bar-cascade",
+                theme,
+                "层叠",
+                None,
+                ButtonVariant::Ghost,
+                ButtonSize::Xs,
+                sessions_empty,
+            )
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, w, cx| {
+                if !sessions_empty {
+                    arrange_cascade_cb(WindowArrangeMode::Cascade, ev.modifiers.shift, w, cx);
+                }
+            }),
+        )
+        .child(
             button(
                 "sess-toggle-bcast-bar",
                 theme,
-                if bcast.active { "群控广播中" } else { "群控工具条" },
+                if bcast.active { "群控中" } else { "群控" },
                 Some(IconName::Broadcast),
                 if bcast.active {
                     ButtonVariant::Danger
@@ -163,31 +372,68 @@ pub fn render_sessions_view(
                 } else {
                     ButtonVariant::Secondary
                 },
-                ButtonSize::Sm,
+                ButtonSize::Xs,
                 false,
             )
-            .on_mouse_down(MouseButton::Left, move |_, w, cx| on_toggle_bbar(w, cx))
-            .into_any_element(),
-            {
-                let sessions_empty = sessions.is_empty();
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| on_toggle_bbar(w, cx)),
+        )
+        .child(
+            button(
+                "sess-bar-fullscreen",
+                theme,
+                "全屏",
+                Some(IconName::Maximize2),
+                ButtonVariant::Ghost,
+                ButtonSize::Xs,
+                sessions_empty,
+            )
+            .on_mouse_down(MouseButton::Left, |_, w, _| {
+                w.toggle_fullscreen();
+            }),
+        )
+        .when(!sessions_empty, |el| {
+            el.child(
                 button(
                     "sess-disconnect-all",
                     theme,
-                    "断开全部",
+                    "",
                     Some(IconName::X),
                     ButtonVariant::Danger,
-                    ButtonSize::Sm,
-                    sessions_empty,
+                    ButtonSize::Xs,
+                    false,
                 )
                 .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                    if !sessions_empty {
-                        on_disconnect_all(w, cx);
-                    }
-                })
-                .into_any_element()
-            },
-        ],
-    );
+                    on_disconnect_all(w, cx);
+                }),
+            )
+        });
+
+    let top_control_bar = div()
+        .w_full()
+        .h(px(40.0))
+        .flex_shrink_0()
+        .px(px(10.0))
+        .bg(theme.titlebar_bg)
+        .border_b_1()
+        .border_color(theme.border_hairline)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            button(
+                "sess-back-to-hosts",
+                theme,
+                "返回列表",
+                Some(IconName::ArrowLeft),
+                ButtonVariant::Secondary,
+                ButtonSize::Xs,
+                false,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| back_bar_cb(w, cx)),
+        )
+        .child(center_tabs)
+        .child(right_actions);
 
     // 协议层群控广播工具条（可展开，或激活时常驻醒目琥珀/玫瑰状态条）
     let mut broadcast_panel = div();
@@ -579,52 +825,75 @@ pub fn render_sessions_view(
         );
     }
 
-    // 主内容区域
+    // 主内容区域（100% 纯净 IronRDP GPU 画面，零多余装饰）
+    let back_empty_cb = Rc::clone(&on_back_hosts);
     let workspace_area = if sessions.is_empty() {
-        surface_card(theme, SurfacePadding::Lg, SurfaceTone::Default)
+        div()
             .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .items_center()
             .justify_center()
-            .child(empty_state(
-                theme,
-                IconName::Monitor,
-                "尚无活跃 RDP 会话",
-                "请在「服务器资产」双击任意主机或批量勾选多台主机点击连接，纯 Rust IronRDP 引擎将直接内嵌渲染于此。",
-                Some(
-                    button(
-                        "sess-empty-goto-hosts",
+            .p(px(24.0))
+            .child(
+                surface_card(theme, SurfacePadding::Lg, SurfaceTone::Default)
+                    .w(px(440.0))
+                    .child(empty_state(
                         theme,
-                        "前往服务器资产连接主机",
-                        Some(IconName::Server),
-                        ButtonVariant::Accent,
-                        ButtonSize::Sm,
-                        false,
-                    )
-                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                        on_nav_hosts(NavTab::Hosts, w, cx);
-                    })
-                    .into_any_element(),
-                ),
-            ))
+                        IconName::Monitor,
+                        "尚无活跃 RDP 会话",
+                        "请返回服务器列表双击任意主机或批量勾选多台主机连接，纯 Rust IronRDP 引擎将直接全画幅内嵌渲染于此。",
+                        Some(
+                            button(
+                                "sess-empty-goto-hosts",
+                                theme,
+                                "返回服务器列表",
+                                Some(IconName::ArrowLeft),
+                                ButtonVariant::Accent,
+                                ButtonSize::Sm,
+                                false,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                back_empty_cb(w, cx);
+                            })
+                            .into_any_element(),
+                        ),
+                    )),
+            )
     } else {
         match state.workspace_layout {
-            WorkspaceLayoutMode::Tabs => render_tabs_workspace(
-                theme,
-                state,
-                is_fullscreen,
-                on_select,
-                on_disconnect,
-                on_popout,
-                on_smart,
-                on_clip,
-                on_resize,
-                on_input,
-                on_combo,
-                on_nudge_bar,
-            ),
+            WorkspaceLayoutMode::Tabs => {
+                if let Some(sess) = active_session {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .child(render_rdp_interactive_surface(
+                            theme,
+                            sess,
+                            state.privacy_mode,
+                            state.broadcast_state.active
+                                && state.broadcast_state.master_session_id == Some(sess.session_id),
+                            state.broadcast_state.active
+                                && state
+                                    .broadcast_state
+                                    .target_session_ids
+                                    .contains(&sess.session_id),
+                            is_fullscreen,
+                            on_input,
+                            on_combo,
+                            on_disconnect,
+                            on_nudge_bar,
+                        ))
+                } else {
+                    div().flex_1().min_h_0().w_full()
+                }
+            }
             WorkspaceLayoutMode::GridWall => render_grid_wall_workspace(
                 theme,
                 state,
-                on_set_grid,
                 on_select,
                 on_zoom_tab,
                 on_popout,
@@ -638,250 +907,22 @@ pub fn render_sessions_view(
 
     div()
         .id("view-sessions")
-        .size_full()
-        .p(if is_fullscreen { px(8.0) } else { px(20.0) })
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .when(!is_fullscreen, |el| el.child(header))
-        .when(state.broadcast_bar_expanded || bcast.active, |el| {
-            el.child(broadcast_panel)
-        })
-        .child(workspace_area)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_tabs_workspace(
-    theme: &ResolvedTheme,
-    state: &DesktopState,
-    is_fullscreen: bool,
-    on_select: SharedUiCallback<Uuid>,
-    on_disconnect: SharedUiCallback<Uuid>,
-    on_popout: SharedUiCallback<Uuid>,
-    on_smart: SharedUiCallback<Uuid>,
-    on_clip: SharedUiCallback<Uuid>,
-    on_resize: SharedUiCallback3<Uuid, u16, u16>,
-    on_input: SharedUiCallback2<Uuid, RdpInputEvent>,
-    on_combo: SharedUiCallback<RdpKeyCombo>,
-    on_nudge_bar: SharedUiCallback2<Uuid, f32>,
-) -> Div {
-    let active_id = state
-        .active_session_id
-        .or_else(|| state.sessions.first().map(|s| s.session_id));
-
-    let mut tab_strip = div()
-        .w_full()
-        .px(px(10.0))
-        .py(px(6.0))
-        .border_b_1()
-        .border_color(theme.border_hairline)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0));
-
-    let mut tabs_left = div().flex().items_center().gap(px(5.0)).overflow_hidden();
-    for (idx, sess) in state.sessions.iter().enumerate() {
-        let sid = sess.session_id;
-        let is_active = active_id == Some(sid);
-        let is_master =
-            state.broadcast_state.active && state.broadcast_state.master_session_id == Some(sid);
-        let is_slave =
-            state.broadcast_state.active && state.broadcast_state.target_session_ids.contains(&sid);
-        let sel_cb = Rc::clone(&on_select);
-        let disc_cb = Rc::clone(&on_disconnect);
-
-        let dot_color = match sess.state {
-            RdpSessionState::Connected { .. } => theme.emerald.fg,
-            RdpSessionState::Connecting | RdpSessionState::Reconnecting { .. } => theme.amber.fg,
-            RdpSessionState::Failed { .. } => theme.rose.fg,
-            _ => theme.text_muted,
-        };
-
-        tabs_left = tabs_left.child(
-            div()
-                .id(("sess-tab", idx))
-                .h(px(30.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .bg(if is_active {
-                    theme.row_selected
-                } else {
-                    theme.inset_bg
-                })
-                .border_1()
-                .border_color(if is_master {
-                    theme.amber.fg
-                } else if is_slave {
-                    theme.rose.fg
-                } else if is_active {
-                    theme.accent.border
-                } else {
-                    theme.border_hairline
-                })
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| sel_cb(sid, w, cx))
-                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(dot_color))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(theme.text_primary)
-                        .child(SharedString::from(sess.display_name.clone())),
-                )
-                .when(is_master, |el| {
-                    el.child(badge(theme, "主控", SemanticTone::Amber, false))
-                })
-                .when(is_slave, |el| {
-                    el.child(badge(theme, "受控", SemanticTone::Rose, false))
-                })
-                .child(
-                    div()
-                        .id(("sess-tab-close", idx))
-                        .p(px(2.0))
-                        .rounded(px(4.0))
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            disc_cb(sid, w, cx);
-                        })
-                        .child(icon(IconName::X, px(11.0), theme.text_muted)),
-                ),
-        );
-    }
-
-    let active_session =
-        active_id.and_then(|id| state.sessions.iter().find(|s| s.session_id == id));
-
-    let mut controls_right = div().flex().items_center().gap(px(5.0));
-    if let Some(sess) = active_session {
-        let sid = sess.session_id;
-        let smart_cb = Rc::clone(&on_smart);
-        let clip_cb = Rc::clone(&on_clip);
-        let pop_cb = Rc::clone(&on_popout);
-        let resize_cb = Rc::clone(&on_resize);
-
-        controls_right = controls_right
-            .child(
-                button(
-                    "tab-smart-sizing",
-                    theme,
-                    if sess.smart_sizing {
-                        "智能缩放:开"
-                    } else {
-                        "原始比例"
-                    },
-                    None,
-                    if sess.smart_sizing {
-                        ButtonVariant::Secondary
-                    } else {
-                        ButtonVariant::Ghost
-                    },
-                    ButtonSize::Xs,
-                    false,
-                )
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| smart_cb(sid, w, cx)),
-            )
-            .child(
-                button(
-                    "tab-sync-clip",
-                    theme,
-                    "同步剪贴板",
-                    Some(IconName::Clipboard),
-                    ButtonVariant::Ghost,
-                    ButtonSize::Xs,
-                    false,
-                )
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| clip_cb(sid, w, cx)),
-            )
-            .child(
-                button(
-                    "tab-dyn-resize",
-                    theme,
-                    "适配窗口分辨率",
-                    Some(IconName::Maximize2),
-                    ButtonVariant::Ghost,
-                    ButtonSize::Xs,
-                    false,
-                )
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                    let b = w.bounds().size;
-                    let rw = (f32::from(b.width).max(640.0) as u16).min(3840);
-                    let rh = ((f32::from(b.height) - 140.0).max(480.0) as u16).min(2160);
-                    resize_cb(sid, rw, rh, w, cx);
-                }),
-            )
-            .child(
-                button(
-                    "tab-popout",
-                    theme,
-                    "拆出独立窗",
-                    Some(IconName::ExternalLink),
-                    ButtonVariant::Secondary,
-                    ButtonSize::Xs,
-                    false,
-                )
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| pop_cb(sid, w, cx)),
-            )
-            .child(
-                button(
-                    "tab-fullscreen",
-                    theme,
-                    if is_fullscreen {
-                        "退出全屏"
-                    } else {
-                        "全屏"
-                    },
-                    Some(if is_fullscreen {
-                        IconName::Minimize2
-                    } else {
-                        IconName::Maximize2
-                    }),
-                    ButtonVariant::Ghost,
-                    ButtonSize::Xs,
-                    false,
-                )
-                .on_mouse_down(MouseButton::Left, |_, w, _| {
-                    w.toggle_fullscreen();
-                }),
-            );
-    }
-
-    tab_strip = tab_strip.child(tabs_left).child(controls_right);
-
-    let canvas_area = if let Some(sess) = active_session {
-        render_rdp_interactive_surface(
-            theme,
-            sess,
-            state.privacy_mode,
-            state.broadcast_state.active
-                && state.broadcast_state.master_session_id == Some(sess.session_id),
-            state.broadcast_state.active
-                && state
-                    .broadcast_state
-                    .target_session_ids
-                    .contains(&sess.session_id),
-            is_fullscreen,
-            on_input,
-            on_combo,
-            on_disconnect,
-            on_nudge_bar,
-        )
-    } else {
-        div().id("tab-empty-canvas").flex_1()
-    };
-
-    surface_card(theme, SurfacePadding::None, SurfaceTone::Default)
         .flex_1()
         .min_h_0()
-        .when(!is_fullscreen, |el| el.child(tab_strip))
-        .child(canvas_area)
+        .w_full()
+        .flex()
+        .flex_col()
+        .when(!is_fullscreen, |el| el.child(top_control_bar))
+        .when(state.broadcast_bar_expanded || bcast.active, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .child(broadcast_panel),
+            )
+        })
+        .child(workspace_area)
 }
 
 /// 渲染单个交互式纯 Rust IronRDP GPU 画布（含全屏可拖拽悬浮 `ConnectionBar` 与协议层键鼠映射）。
@@ -933,7 +974,7 @@ pub fn render_rdp_interactive_surface(
         .id(("rdp-surface", sid.as_u128() as usize))
         .relative()
         .flex_1()
-        .min_h(px(360.0))
+        .min_h_0()
         .w_full()
         .bg(gpui::rgb(0x09090b))
         .border_2()
@@ -1142,6 +1183,7 @@ pub fn render_rdp_interactive_surface(
                 .bg(theme.modal_surface)
                 .border_1()
                 .border_color(theme.border_strong)
+                .shadow(glass_floating_shadow(theme.is_dark))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
@@ -1231,61 +1273,35 @@ pub fn render_rdp_interactive_surface(
 fn render_grid_wall_workspace(
     theme: &ResolvedTheme,
     state: &DesktopState,
-    on_set_grid: SharedUiCallback<GridWallPreset>,
     on_select: SharedUiCallback<Uuid>,
     on_zoom_tab: SharedUiCallback<Uuid>,
     on_popout: SharedUiCallback<Uuid>,
     on_disconnect: SharedUiCallback<Uuid>,
 ) -> Div {
     let (cols, _rows) = compute_grid_wall_dims(state.sessions.len(), state.grid_wall_preset);
-    let grid_cb = Rc::clone(&on_set_grid);
 
-    let toolbar = div()
+    let hint_bar = div()
         .w_full()
+        .flex_shrink_0()
+        .px(px(10.0))
+        .pt(px(6.0))
         .flex()
         .items_center()
         .justify_between()
-        .child(segmented_control(
-            "grid-wall-preset",
-            theme,
-            state.grid_wall_preset,
-            vec![
-                SegmentOption {
-                    value: GridWallPreset::Auto,
-                    label: GridWallPreset::Auto.label_zh().into(),
-                    icon: None,
-                },
-                SegmentOption {
-                    value: GridWallPreset::Grid2x2,
-                    label: GridWallPreset::Grid2x2.label_zh().into(),
-                    icon: None,
-                },
-                SegmentOption {
-                    value: GridWallPreset::Grid3x3,
-                    label: GridWallPreset::Grid3x3.label_zh().into(),
-                    icon: None,
-                },
-            ],
-            move |p, w, cx| grid_cb(p, w, cx),
-        ))
         .child(
             div()
                 .text_size(px(11.5))
                 .text_color(theme.text_muted)
-                .child("单击聚焦会话 · 双击放大至标签页 · 实时 GPU 多画面监控"),
+                .child(SharedString::from(format!(
+                    "{} · 单击聚焦会话 · 双击放大至标签页 · 实时 GPU 多画面监控",
+                    state.grid_wall_preset.label_zh()
+                ))),
         );
 
-    let mut grid_rows = div()
-        .id("grid-wall-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap(px(10.0));
+    let mut grid_rows = div().w_full().flex().flex_col().gap(px(10.0));
 
     for (r_idx, chunk) in state.sessions.chunks(cols.max(1)).enumerate() {
-        let mut row_el = div().w_full().flex().gap(px(10.0));
+        let mut row_el = div().w_full().flex_shrink_0().flex().gap(px(10.0));
         for (c_idx, sess) in chunk.iter().enumerate() {
             let sid = sess.session_id;
             let focused = state.active_session_id == Some(sid);
@@ -1438,9 +1454,18 @@ fn render_grid_wall_workspace(
         .min_h_0()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .child(toolbar)
-        .child(grid_rows)
+        .gap(px(8.0))
+        .child(hint_bar)
+        .child(
+            div()
+                .id("grid-wall-scroll")
+                .flex_1()
+                .min_h_0()
+                .px(px(10.0))
+                .pb(px(10.0))
+                .overflow_y_scroll()
+                .child(grid_rows),
+        )
 }
 
 fn render_popout_workspace(

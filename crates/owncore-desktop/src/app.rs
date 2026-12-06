@@ -47,40 +47,41 @@ use crate::platform::{
 };
 use crate::state::{
     AppAsyncEvent, AppearanceStudioTab, CloudSyncResult, DesktopState, GroupEditorState,
-    GroupFilter, HostModalMode, ImportModalState, ImportSourceTab, MemoryReplayTransport, NavTab,
-    PairingDisplayMeta, PasswordPromptState, ProxyEditorState, RdpConnectFailure, SessionTabMeta,
-    TofuCertPromptState, current_unix_secs, host_requires_phone_approval,
+    GroupFilter, HostModalMode, ImportModalState, ImportSourceTab, MemoryReplayTransport,
+    PairingDisplayMeta, PasswordPromptState, ProxyEditorState, RdpConnectFailure, SecondaryModal,
+    SessionTabMeta, TofuCertPromptState, ToolbarMenu, current_unix_secs,
+    host_requires_phone_approval, is_server_url_configured,
     resolve_existing_proxy_secret_and_notes,
 };
-use crate::ui::appearance_studio::{AppearanceStudioCallbacks, render_appearance_studio};
 use crate::ui::backdrop::render_backdrop_layers;
 use crate::ui::command_palette::{PaletteCommand, build_palette_entries, render_command_palette};
 use crate::ui::icons::{DynamicSvgRegistry, IconName};
-use crate::ui::log_drawer::render_log_drawer;
 use crate::ui::primitives::{
-    ButtonSize, ButtonVariant, SegmentOption, button, field_label, modal_shell, segmented_control,
+    ButtonSize, ButtonVariant, SegmentOption, button, dropdown_divider, dropdown_item,
+    dropdown_panel, field_label, modal_shell, segmented_control,
 };
-use crate::ui::sidebar::{SidebarActions, render_sidebar};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::titlebar::render_titlebar;
 use crate::ui::toast::render_toast_stack;
 use crate::ui::{SharedUiCallback, SharedUiCallback2};
-use crate::views::dashboard::{DashboardCallbacks, render_dashboard};
 use crate::views::hosts::{
     HostModalInputs, HostsViewCallbacks, ImportModalInputs, render_host_editor_modal,
     render_hosts_view, render_import_modal,
 };
-use crate::views::proxies::{
-    ProxiesViewCallbacks, ProxyModalInputs, render_proxies_view, render_proxy_editor_modal,
+use crate::views::modals::{
+    AppearanceModalCallbacks, BackupsModalCallbacks, ColumnsModalCallbacks, GroupsModalCallbacks,
+    PairingModeModalCallbacks, ProxiesModalCallbacks, ProxyModalInputs,
+    SystemSettingsModalCallbacks, render_appearance_modal, render_backups_modal,
+    render_columns_modal, render_groups_modal, render_local_vault_modal, render_logs_modal,
+    render_pairing_mode_modal, render_proxies_modal, render_proxy_editor_modal,
+    render_server_proxy_modal, render_sync_conflict_modal, render_system_settings_modal,
+    render_totp_unlock_modal,
 };
-use crate::views::security::{
-    SecurityViewCallbacks, SecurityViewInputs, render_security_view, render_sync_conflict_modal,
-};
+use crate::views::pairing_home::{PairingHomeCallbacks, render_pairing_home};
 use crate::views::sessions::{
     SessionsViewCallbacks, render_password_prompt_modal, render_rdp_interactive_surface,
     render_sessions_view, render_tofu_cert_modal,
 };
-use crate::views::settings::{SettingsViewCallbacks, render_settings_view};
 
 // 注册全部全局桌面快捷键动作
 actions!(
@@ -321,12 +322,14 @@ impl OwnCoreApp {
         let state = DesktopState::initialize(log_store, dynamic_svgs, system_is_dark);
 
         let resolved = state.resolve_theme();
+        let has_backdrop = resolved.has_backdrop;
         cx.set_global(resolved);
         apply_window_material_to_gpui(
             window,
             state.appearance.window_material,
             state.is_dark(),
             state.appearance.reduced_transparency,
+            has_backdrop,
         );
 
         let tray = match SystemTrayManager::initialize() {
@@ -341,8 +344,7 @@ impl OwnCoreApp {
         let cmd_palette_input =
             cx.new(|cx| TextInput::new("搜索主机、分组、代理、命令或「切换皮肤」...", cx));
         let log_search_input = cx.new(|cx| TextInput::new("检索日志关键词...", cx));
-        let host_search_input =
-            cx.new(|cx| TextInput::new("Ctrl+F 检索名称 / IP / 用户名 / 备注 / 标签...", cx));
+        let host_search_input = cx.new(|cx| TextInput::new("搜索服务器、IP、备注...", cx));
         let export_skin_name_input = cx.new(|cx| TextInput::new("如：深海琉璃主题", cx));
         let export_skin_author_input = cx.new(|cx| TextInput::new("作者昵称（可选）", cx));
 
@@ -557,7 +559,7 @@ impl OwnCoreApp {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
 
-        Self {
+        let mut app = Self {
             state,
             focus_handle,
             tray,
@@ -600,7 +602,15 @@ impl OwnCoreApp {
             sec_totp_code,
             set_new_col_name,
             set_backup_pass,
+        };
+
+        // 若已配置真实控制面服务端地址且处于未解锁状态，首屏自动生成二维码并启动后台轮询
+        if !app.state.vault.is_unlocked() && is_server_url_configured(&app.state.control_plane_url)
+        {
+            app.start_qr_pairing(cx);
         }
+
+        app
     }
 
     /// 统一清零所有敏感密码/私钥/动态码/备份口令输入框的内存缓冲。
@@ -633,12 +643,14 @@ impl OwnCoreApp {
     fn refresh_theme_and_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.recompute_backdrop_image();
         let resolved = self.state.resolve_theme();
+        let has_backdrop = resolved.has_backdrop;
         cx.set_global(resolved);
         apply_window_material_to_gpui(
             window,
             self.state.appearance.window_material,
             self.state.is_dark(),
             self.state.appearance.reduced_transparency,
+            has_backdrop,
         );
         self.state.save_desktop_prefs();
         cx.notify();
@@ -805,46 +817,52 @@ impl OwnCoreApp {
                 };
                 self.state.push_toast(tone, title, Some(target));
             }
-            AppAsyncEvent::PairingCreated(res) => match res {
-                Ok(session) => {
-                    self.state.pairing_qr_gen = self.state.pairing_qr_gen.saturating_add(1);
-                    let slot = format!("pairing-{}", self.state.pairing_qr_gen);
-                    match self
-                        .state
-                        .dynamic_svgs
-                        .register_qr_code(&slot, session.qr_url.expose())
-                    {
-                        Ok(path) => {
-                            self.state.pairing_qr_path = Some(path);
-                            self.state.pairing_state = None;
-                            self.state.active_pairing_display = Some(PairingDisplayMeta {
-                                pairing_id: session.pairing_id.clone(),
-                                verification_code: session.verification_code.clone(),
-                                expires_at: session.expires_at,
-                            });
-                            self.state.active_pairing =
-                                Some(Arc::new(tokio::sync::Mutex::new(session)));
-                            self.state.claimed_ticket_ids.lock().clear();
-                            self.state.push_toast(
-                                SemanticTone::Accent,
-                                "配对二维码已生成",
-                                Some("请使用手机浏览器扫码并核对 6 位验证码".to_string()),
-                            );
-                        }
-                        Err(err) => {
-                            self.state.push_toast(
-                                SemanticTone::Rose,
-                                "生成二维码矢量图失败",
-                                Some(err),
-                            );
+            AppAsyncEvent::PairingCreated(res) => {
+                self.state.pairing_connecting = false;
+                match res {
+                    Ok(session) => {
+                        self.state.pairing_last_error = None;
+                        self.state.pairing_qr_gen = self.state.pairing_qr_gen.saturating_add(1);
+                        let slot = format!("pairing-{}", self.state.pairing_qr_gen);
+                        match self
+                            .state
+                            .dynamic_svgs
+                            .register_qr_code(&slot, session.qr_url.expose())
+                        {
+                            Ok(path) => {
+                                self.state.pairing_qr_path = Some(path);
+                                self.state.pairing_state = None;
+                                self.state.active_pairing_display = Some(PairingDisplayMeta {
+                                    pairing_id: session.pairing_id.clone(),
+                                    verification_code: session.verification_code.clone(),
+                                    expires_at: session.expires_at,
+                                });
+                                self.state.active_pairing =
+                                    Some(Arc::new(tokio::sync::Mutex::new(session)));
+                                self.state.claimed_ticket_ids.lock().clear();
+                                self.state.push_toast(
+                                    SemanticTone::Accent,
+                                    "配对二维码已生成",
+                                    Some("请使用手机浏览器扫码并核对 6 位验证码".to_string()),
+                                );
+                            }
+                            Err(err) => {
+                                self.state.pairing_last_error = Some(err.clone());
+                                self.state.push_toast(
+                                    SemanticTone::Rose,
+                                    "生成二维码矢量图失败",
+                                    Some(err),
+                                );
+                            }
                         }
                     }
+                    Err(err) => {
+                        self.state.pairing_last_error = Some(err.clone());
+                        self.state
+                            .push_toast(SemanticTone::Rose, "发起扫码配对失败", Some(err));
+                    }
                 }
-                Err(err) => {
-                    self.state
-                        .push_toast(SemanticTone::Rose, "发起扫码配对失败", Some(err));
-                }
-            },
+            }
             AppAsyncEvent::PairingHeartbeat {
                 state: pstate,
                 approved_until,
@@ -874,6 +892,9 @@ impl OwnCoreApp {
                     self.state
                         .secret_resolver
                         .sync_from_vault(&self.state.vault);
+                    self.state.active_modal = None;
+                    self.state.open_menu = ToolbarMenu::None;
+                    self.state.in_session_workspace = false;
                     self.state.push_toast(
                         SemanticTone::Emerald,
                         "已通过手机扫码免密解锁云端 E2EE 保险库",
@@ -890,6 +911,9 @@ impl OwnCoreApp {
                     self.state.session_approved_until = Some(resp.expires_at);
                     self.state.vault.set_user_id(resp.user.id);
                     self.state.vault.set_session_token(resp.session_token);
+                    if self.state.active_modal == Some(SecondaryModal::TotpUnlock) {
+                        self.state.active_modal = None;
+                    }
                     self.state.push_toast(
                         SemanticTone::Emerald,
                         "TOTP 认证通过",
@@ -1151,7 +1175,11 @@ impl OwnCoreApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state.active_tab = NavTab::Hosts;
+        if !self.state.vault.is_unlocked() {
+            return;
+        }
+        self.state.in_session_workspace = false;
+        self.state.open_menu = ToolbarMenu::None;
         let focus = self.host_search_input.read(cx).focus_handle(cx);
         window.focus(&focus);
         cx.notify();
@@ -1177,6 +1205,27 @@ impl OwnCoreApp {
         cx.notify();
     }
 
+    fn open_secondary_modal(&mut self, modal: SecondaryModal, cx: &mut Context<Self>) {
+        self.close_active_secondary_modal(cx);
+        self.state.open_menu = ToolbarMenu::None;
+        self.state.active_modal = Some(modal);
+    }
+
+    fn close_active_secondary_modal(&mut self, cx: &mut Context<Self>) {
+        match self.state.active_modal.take() {
+            Some(SecondaryModal::LocalVault) => {
+                self.sec_local_pass.update(cx, |i, cx| i.clear(cx));
+            }
+            Some(SecondaryModal::TotpUnlock) => {
+                self.sec_totp_code.update(cx, |i, cx| i.clear(cx));
+            }
+            Some(SecondaryModal::Backups) => {
+                self.set_backup_pass.update(cx, |i, cx| i.clear(cx));
+            }
+            _ => {}
+        }
+    }
+
     fn on_action_dismiss(
         &mut self,
         _: &DismissOverlay,
@@ -1185,6 +1234,8 @@ impl OwnCoreApp {
     ) {
         if self.state.command_palette_open {
             self.state.command_palette_open = false;
+        } else if self.state.open_menu != ToolbarMenu::None {
+            self.state.open_menu = ToolbarMenu::None;
         } else if self.state.close_confirm_open {
             self.state.close_confirm_open = false;
         } else if self.state.pending_tofu_prompt.is_some() {
@@ -1202,10 +1253,8 @@ impl OwnCoreApp {
         } else if self.state.proxy_modal.is_some() {
             self.state.proxy_modal = None;
             self.pm_secret.update(cx, |i, cx| i.clear(cx));
-        } else if self.state.appearance_studio_open {
-            self.state.appearance_studio_open = false;
-        } else if self.state.log_drawer_open {
-            self.state.log_drawer_open = false;
+        } else if self.state.active_modal.is_some() {
+            self.close_active_secondary_modal(cx);
         }
         cx.notify();
     }
@@ -1217,19 +1266,28 @@ impl OwnCoreApp {
         cx: &mut Context<Self>,
     ) {
         self.state.command_palette_open = false;
+        self.state.open_menu = ToolbarMenu::None;
         match cmd {
-            PaletteCommand::Navigate(tab) => {
-                self.state.active_tab = tab;
+            PaletteCommand::OpenWorkspace => {
+                if self.state.vault.is_unlocked() {
+                    self.state.in_session_workspace = true;
+                }
+            }
+            PaletteCommand::ReturnToHosts => {
+                self.state.in_session_workspace = false;
+            }
+            PaletteCommand::OpenModal(modal) => {
+                self.open_secondary_modal(modal, cx);
             }
             PaletteCommand::ConnectHost(hid) => {
                 self.initiate_host_connection(hid, None, window, cx);
             }
             PaletteCommand::FilterGroup(gid) => {
-                self.state.active_tab = NavTab::Hosts;
+                self.state.in_session_workspace = false;
                 self.state.group_filter = GroupFilter::Group(gid);
             }
             PaletteCommand::ProbeProxy(pid) => {
-                self.state.active_tab = NavTab::Proxies;
+                self.open_secondary_modal(SecondaryModal::Proxies, cx);
                 self.spawn_probe_proxy(pid);
             }
             PaletteCommand::SwitchSkin(skin_id) => {
@@ -1242,12 +1300,6 @@ impl OwnCoreApp {
             PaletteCommand::ToggleTheme => {
                 self.toggle_theme_mode(window, cx);
                 return;
-            }
-            PaletteCommand::OpenAppearanceStudio => {
-                self.state.appearance_studio_open = true;
-            }
-            PaletteCommand::ToggleLogDrawer => {
-                self.state.log_drawer_open = !self.state.log_drawer_open;
             }
             PaletteCommand::LockVault => {
                 self.lock_vault_now("已通过命令面板锁定", cx);
@@ -1963,6 +2015,7 @@ impl OwnCoreApp {
         }
     }
 
+    #[allow(dead_code)]
     fn spawn_probe_host_port(&mut self, host_id: Uuid) {
         let Ok(Some(host)) = self.state.vault.get_host(host_id).map(|o| o.cloned()) else {
             return;
@@ -2199,7 +2252,7 @@ impl OwnCoreApp {
                 "请在已配对的手机端选择该主机并点击批准，客户端将自动领取 P-256 端到端信封建立连接"
                     .to_string()
             } else {
-                self.state.active_tab = NavTab::Security;
+                self.open_secondary_modal(SecondaryModal::PairingAndMode, cx);
                 "请先完成手机扫码配对并由手机端下发一次性 P-256 审批信封".to_string()
             };
             let title = if matches!(host.credential_source, CredentialSource::PhoneVault { .. }) {
@@ -2232,7 +2285,7 @@ impl OwnCoreApp {
             }
         }
 
-        self.state.active_tab = NavTab::Sessions;
+        self.state.in_session_workspace = true;
         self.spawn_connect_host_internal(host_id, override_password, None, false);
         cx.notify();
     }
@@ -2339,7 +2392,7 @@ impl OwnCoreApp {
             approval_ticket_id: Some(ticket_id),
         };
 
-        self.state.active_tab = NavTab::Sessions;
+        self.state.in_session_workspace = true;
         self.state.push_toast(
             SemanticTone::Accent,
             format!("已领取手机审批信封：正在连接 {display_name}"),
@@ -2628,15 +2681,20 @@ impl OwnCoreApp {
 
     fn start_qr_pairing(&mut self, cx: &mut Context<Self>) {
         self.state.control_plane_url = self.sec_server_url.read(cx).value().trim().to_string();
+        self.state.save_desktop_prefs();
         let client = match self.state.build_control_plane_client() {
             Ok(c) => c,
             Err(err) => {
+                self.state.pairing_connecting = false;
+                self.state.pairing_last_error = Some(err.clone());
                 self.state
                     .push_toast(SemanticTone::Rose, "控制面客户端构造失败", Some(err));
                 cx.notify();
                 return;
             }
         };
+        self.state.pairing_connecting = true;
+        self.state.pairing_last_error = None;
         let req_mode = self.state.pairing_mode_request;
         let tx = self.state.async_tx.clone();
         self.state.tokio_rt.spawn(async move {
@@ -2646,6 +2704,7 @@ impl OwnCoreApp {
                 .map_err(|e| e.to_string());
             let _ = tx.send(AppAsyncEvent::PairingCreated(res));
         });
+        cx.notify();
     }
 
     fn poll_pairing_heartbeat_once(&mut self) {
@@ -3400,2655 +3459,30 @@ impl OwnCoreApp {
     }
 }
 
-impl Render for OwnCoreApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<ResolvedTheme>().clone();
-        let is_fullscreen = window.is_fullscreen();
-        let me = cx.entity().clone();
-
-        // 1. 标题栏
-        let me_tb_sec = me.clone();
-        let me_tb_close = me.clone();
-        let titlebar = render_titlebar(
-            &theme,
-            &self.state,
-            window,
-            move |_w, cx| {
-                me_tb_sec.update(cx, |this, cx| {
-                    this.state.active_tab = NavTab::Security;
-                    cx.notify();
-                });
-            },
-            move |_w, cx| {
-                me_tb_close.update(cx, |this, cx| match this.state.close_behavior {
-                    CloseBehavior::MinimizeToTray => hide_main_window_to_tray(),
-                    CloseBehavior::Ask => {
-                        this.state.close_confirm_open = true;
-                        cx.notify();
-                    }
-                    CloseBehavior::ExitApp => {
-                        this.cleanup_before_exit(cx);
-                        cx.quit();
-                    }
-                });
-            },
-        );
-
-        // 2. 左侧导航栏
-        let sidebar = render_sidebar(
-            &theme,
-            &self.state,
-            SidebarActions {
-                on_select_tab: {
-                    let e = me.clone();
-                    Box::new(move |tab, _w, cx| {
-                        e.update(cx, |this, cx| {
-                            this.state.active_tab = tab;
-                            cx.notify();
-                        });
-                    })
-                },
-                on_open_command_palette: {
-                    let e = me.clone();
-                    Box::new(move |w, cx| {
-                        e.update(cx, |this, cx| {
-                            this.on_action_open_palette(&OpenCommandPalette, w, cx);
-                        });
-                    })
-                },
-                on_toggle_privacy: {
-                    let e = me.clone();
-                    Box::new(move |_w, cx| {
-                        e.update(cx, |this, cx| {
-                            this.state.privacy_mode = !this.state.privacy_mode;
-                            cx.notify();
-                        });
-                    })
-                },
-                on_toggle_theme: {
-                    let e = me.clone();
-                    Box::new(move |w, cx| {
-                        e.update(cx, |this, cx| this.toggle_theme_mode(w, cx));
-                    })
-                },
-                on_lock_vault: {
-                    let e = me.clone();
-                    Box::new(move |_w, cx| {
-                        e.update(cx, |this, cx| {
-                            this.lock_vault_now("已手动锁定保险库", cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_toggle_studio: {
-                    let e = me.clone();
-                    Box::new(move |_w, cx| {
-                        e.update(cx, |this, cx| {
-                            this.state.appearance_studio_open = !this.state.appearance_studio_open;
-                            cx.notify();
-                        });
-                    })
-                },
-                on_toggle_logs: {
-                    let e = me.clone();
-                    Box::new(move |_w, cx| {
-                        e.update(cx, |this, cx| {
-                            this.state.log_drawer_open = !this.state.log_drawer_open;
-                            cx.notify();
-                        });
-                    })
-                },
-            },
-        );
-
-        // 3. 主业务内容区（6 大视图）
-        let active_view = match self.state.active_tab {
-            NavTab::Dashboard => render_dashboard(
-                &theme,
-                &self.state,
-                DashboardCallbacks {
-                    on_navigate: {
-                        let e = me.clone();
-                        Box::new(move |tab, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.active_tab = tab;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_connect_host: {
-                        let e = me.clone();
-                        Box::new(move |hid, w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.initiate_host_connection(hid, None, w, cx);
-                            });
-                        })
-                    },
-                    on_open_new_host: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.active_tab = NavTab::Hosts;
-                                this.open_create_host_modal(cx);
-                            });
-                        })
-                    },
-                    on_start_pairing: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| this.start_qr_pairing(cx));
-                        })
-                    },
-                    on_probe_all_proxies: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.spawn_probe_all_proxies();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_enter_guest_mode: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state
-                                    .switch_runtime_mode(VaultRuntimeMode::GuestZeroDisk);
-                                cx.notify();
-                            });
-                        })
-                    },
-                },
-            ),
-            NavTab::Hosts => render_hosts_view(
-                &theme,
-                &self.state,
-                &self.host_search_input,
-                &self.host_list_scroll,
-                HostsViewCallbacks {
-                    on_select_group: {
-                        let e = me.clone();
-                        Box::new(move |flt, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.group_filter = flt;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_group_sidebar: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.groups_sidebar_collapsed =
-                                    !this.state.groups_sidebar_collapsed;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_open_group_modal: {
-                        let e = me.clone();
-                        Box::new(move |gid_opt, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Some(gid) = gid_opt
-                                    && let Ok(Some(g)) =
-                                        this.state.vault.get_group(gid).map(|o| o.cloned())
-                                {
-                                    this.grp_name_input
-                                        .update(cx, |i, cx| i.set_value(g.name, cx));
-                                    this.state.group_modal = Some(GroupEditorState {
-                                        editing_id: Some(gid),
-                                        default_security_tier: g.default_security_tier,
-                                        proxy_override: g.proxy_override,
-                                    });
-                                } else {
-                                    this.grp_name_input.update(cx, |i, cx| i.set_value("", cx));
-                                    this.state.group_modal = Some(GroupEditorState {
-                                        editing_id: None,
-                                        default_security_tier: None,
-                                        proxy_override: ProxyBinding::Inherit,
-                                    });
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_delete_group: {
-                        let e = me.clone();
-                        Box::new(move |gid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let _ = this.state.vault.remove_group(gid);
-                                if this.state.group_filter == GroupFilter::Group(gid) {
-                                    this.state.group_filter = GroupFilter::All;
-                                }
-                                this.state.persist_vault_if_local();
-                                this.state.push_toast(
-                                    SemanticTone::Amber,
-                                    "分组已删除（组内主机已移至未分组）",
-                                    None,
-                                );
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_move_group: {
-                        let e = me.clone();
-                        Box::new(move |gid, delta, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let mut list: Vec<GroupEntry> = this
-                                    .state
-                                    .vault
-                                    .groups()
-                                    .map(|m| m.values().cloned().collect())
-                                    .unwrap_or_default();
-                                list.sort_by_key(|g| (g.sort_order, g.name.clone()));
-                                if let Some(pos) = list.iter().position(|g| g.id == gid) {
-                                    let target = if delta < 0 {
-                                        pos.saturating_sub(1)
-                                    } else {
-                                        (pos + 1).min(list.len().saturating_sub(1))
-                                    };
-                                    if target != pos {
-                                        list.swap(pos, target);
-                                        for (i, mut g) in list.into_iter().enumerate() {
-                                            g.sort_order = i as i64;
-                                            let _ = this.state.vault.upsert_group(g);
-                                        }
-                                        this.state.persist_vault_if_local();
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_cycle_sort: {
-                        let e = me.clone();
-                        Box::new(move |key, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.cycle_host_sort(&key);
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_select_all: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                let vis = this.state.filtered_sorted_hosts();
-                                let all_selected = !vis.is_empty()
-                                    && vis
-                                        .iter()
-                                        .all(|h| this.state.selected_host_ids.contains(&h.id));
-                                if all_selected {
-                                    for h in vis {
-                                        this.state.selected_host_ids.remove(&h.id);
-                                    }
-                                } else {
-                                    for h in vis {
-                                        this.state.selected_host_ids.insert(h.id);
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_select_host: {
-                        let e = me.clone();
-                        Box::new(move |hid, shift, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.toggle_select_host(hid, shift);
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_clear_selection: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.selected_host_ids.clear();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_connect_host: {
-                        let e = me.clone();
-                        Box::new(move |hid, w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.initiate_host_connection(hid, None, w, cx);
-                            });
-                        })
-                    },
-                    on_batch_connect: {
-                        let e = me.clone();
-                        Box::new(move |w, cx| {
-                            e.update(cx, |this, cx| {
-                                let ids: Vec<Uuid> =
-                                    this.state.selected_host_ids.iter().copied().collect();
-                                for hid in ids {
-                                    this.initiate_host_connection(hid, None, w, cx);
-                                }
-                            });
-                        })
-                    },
-                    on_open_new_host: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| this.open_create_host_modal(cx));
-                        })
-                    },
-                    on_open_edit_host: {
-                        let e = me.clone();
-                        Box::new(move |hid, _w, cx| {
-                            e.update(cx, |this, cx| this.open_edit_single_host_modal(hid, cx));
-                        })
-                    },
-                    on_open_batch_edit: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| this.open_batch_edit_modal(cx));
-                        })
-                    },
-                    on_move_host_order: {
-                        let e = me.clone();
-                        Box::new(move |hid, delta, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.move_host_order(hid, delta);
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_probe_host_port: {
-                        let e = me.clone();
-                        Box::new(move |hid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.spawn_probe_host_port(hid);
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_batch_set_mark: {
-                        let e = me.clone();
-                        Box::new(move |mk, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let ids: Vec<Uuid> =
-                                    this.state.selected_host_ids.iter().copied().collect();
-                                if this.state.vault.batch_set_mark(&ids, mk).is_ok() {
-                                    this.state.persist_vault_if_local();
-                                    this.state.push_toast(
-                                        SemanticTone::Emerald,
-                                        "已批量更新彩色标记",
-                                        None,
-                                    );
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_batch_set_tier: {
-                        let e = me.clone();
-                        Box::new(move |tier, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let ids: Vec<Uuid> =
-                                    this.state.selected_host_ids.iter().copied().collect();
-                                if this.state.vault.batch_set_security_tier(&ids, tier).is_ok() {
-                                    this.state.persist_vault_if_local();
-                                    this.state.push_toast(
-                                        SemanticTone::Emerald,
-                                        "已批量更新安全等级",
-                                        None,
-                                    );
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_batch_move_group: {
-                        let e = me.clone();
-                        Box::new(move |gid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let ids: Vec<Uuid> =
-                                    this.state.selected_host_ids.iter().copied().collect();
-                                if this.state.vault.batch_move_group(&ids, gid).is_ok() {
-                                    this.state.persist_vault_if_local();
-                                    this.state.push_toast(
-                                        SemanticTone::Emerald,
-                                        "已批量移动分组",
-                                        None,
-                                    );
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_batch_set_proxy: {
-                        let e = me.clone();
-                        Box::new(move |binding, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let ids: Vec<Uuid> =
-                                    this.state.selected_host_ids.iter().copied().collect();
-                                if this.state.vault.batch_set_proxy(&ids, binding).is_ok() {
-                                    this.state.persist_vault_if_local();
-                                    this.state.push_toast(
-                                        SemanticTone::Emerald,
-                                        "已批量更新代理策略",
-                                        None,
-                                    );
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_batch_delete: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                let ids: Vec<Uuid> = this.state.selected_host_ids.drain().collect();
-                                for hid in &ids {
-                                    let _ = this.state.vault.remove_host(*hid);
-                                }
-                                this.state.persist_vault_if_local();
-                                this.state.push_toast(
-                                    SemanticTone::Amber,
-                                    format!("已批量删除 {} 台主机", ids.len()),
-                                    None,
-                                );
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_open_import_modal: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.import_modal = Some(ImportModalState::default());
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_copy_cell_toast: {
-                        let e = me.clone();
-                        Box::new(move |val, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.push_toast(
-                                    SemanticTone::Accent,
-                                    "已复制单元格到剪贴板",
-                                    Some(val),
-                                );
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_open_safe_url: {
-                        let e = me.clone();
-                        Box::new(move |url, _w, cx| {
-                            if let Some(safe) = validate_safe_external_url(&url) {
-                                cx.open_url(&safe);
-                                e.update(cx, |this, cx| {
-                                    this.state.push_toast(
-                                        SemanticTone::Accent,
-                                        "已在浏览器打开链接",
-                                        Some(safe),
-                                    );
-                                    cx.notify();
-                                });
-                            }
-                        })
-                    },
-                    on_open_security: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.active_tab = NavTab::Security;
-                                cx.notify();
-                            });
-                        })
-                    },
-                },
-            ),
-            NavTab::Sessions => render_sessions_view(
-                &theme,
-                &self.state,
-                window,
-                &self.broadcast_text_input,
-                SessionsViewCallbacks {
-                    on_set_layout: {
-                        let e = me.clone();
-                        Box::new(move |mode, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.workspace_layout = mode;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_set_grid_preset: {
-                        let e = me.clone();
-                        Box::new(move |preset: GridWallPreset, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.grid_wall_preset = preset;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_select_session: {
-                        let e = me.clone();
-                        Box::new(move |sid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.active_session_id = Some(sid);
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_focus_and_zoom_tab: {
-                        let e = me.clone();
-                        Box::new(move |sid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.active_session_id = Some(sid);
-                                this.state.workspace_layout = WorkspaceLayoutMode::Tabs;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_disconnect_session: {
-                        let e = me.clone();
-                        Box::new(move |sid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let mgr = Arc::clone(&this.state.session_manager);
-                                this.state.tokio_rt.spawn(async move {
-                                    let _ = mgr.disconnect_session(sid).await;
-                                });
-                                this.state.sessions.retain(|s| s.session_id != sid);
-                                this.popout_titles.remove(&sid);
-                                if this.state.active_session_id == Some(sid) {
-                                    this.state.active_session_id =
-                                        this.state.sessions.first().map(|s| s.session_id);
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_disconnect_all: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                let mgr = Arc::clone(&this.state.session_manager);
-                                this.state.tokio_rt.spawn(async move {
-                                    mgr.disconnect_all().await;
-                                });
-                                this.state.sessions.clear();
-                                this.popout_titles.clear();
-                                this.state.active_session_id = None;
-                                this.state.push_toast(
-                                    SemanticTone::Amber,
-                                    "已断开全部 RDP 会话",
-                                    None,
-                                );
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_popout_session: {
-                        let e = me.clone();
-                        Box::new(move |sid, _w, cx| {
-                            e.update(cx, |this, cx| this.popout_session_window(sid, cx));
-                        })
-                    },
-                    on_arrange_popouts: {
-                        let e = me.clone();
-                        Box::new(move |mode, shift, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.arrange_popout_windows(mode, shift, cx);
-                            });
-                        })
-                    },
-                    on_toggle_smart_sizing: {
-                        let e = me.clone();
-                        Box::new(move |sid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Some(s) =
-                                    this.state.sessions.iter_mut().find(|s| s.session_id == sid)
-                                {
-                                    s.smart_sizing = !s.smart_sizing;
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_sync_clipboard_to_remote: {
-                        let e = me.clone();
-                        Box::new(move |sid, _w, cx| {
-                            let text_opt = cx.read_from_clipboard().and_then(|c| c.text());
-                            e.update(cx, |this, cx| {
-                                if let Some(text) = text_opt {
-                                    let mgr = Arc::clone(&this.state.session_manager);
-                                    this.state.tokio_rt.spawn(async move {
-                                        if let Some(be) = mgr.get_session(sid) {
-                                            let _ = be.set_clipboard(text).await;
-                                        }
-                                    });
-                                    this.state.push_toast(
-                                        SemanticTone::Accent,
-                                        "已推送本机剪贴板文本至远端会话",
-                                        None,
-                                    );
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_request_resize: {
-                        let e = me.clone();
-                        Box::new(move |sid, w_px, h_px, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let mgr = Arc::clone(&this.state.session_manager);
-                                this.state.tokio_rt.spawn(async move {
-                                    if let Some(be) = mgr.get_session(sid) {
-                                        let _ = be.resize(w_px, h_px, None).await;
-                                    }
-                                });
-                                this.state.push_toast(
-                                    SemanticTone::Accent,
-                                    format!("已发送动态分辨率调整请求 ({w_px}x{h_px})"),
-                                    None,
-                                );
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_send_rdp_input: {
-                        let e = me.clone();
-                        Box::new(move |sid, ev, _w, cx| {
-                            e.update(cx, |this, _cx| {
-                                let mgr = Arc::clone(&this.state.session_manager);
-                                this.state.tokio_rt.spawn(async move {
-                                    let bcast = mgr.broadcast();
-                                    let st = bcast.state();
-                                    if st.active && st.master_session_id == Some(sid) {
-                                        let _ = bcast.dispatch_from_master(ev, true).await;
-                                    } else if let Some(be) = mgr.get_session(sid) {
-                                        let _ = be.send_input(ev).await;
-                                    }
-                                });
-                            });
-                        })
-                    },
-                    on_toggle_broadcast_bar: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.broadcast_bar_expanded =
-                                    !this.state.broadcast_bar_expanded;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_start_or_stop_broadcast: {
-                        let e = me.clone();
-                        Box::new(move |start, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let bcast = this.state.session_manager.broadcast();
-                                if start {
-                                    let master = this
-                                        .state
-                                        .broadcast_state
-                                        .master_session_id
-                                        .or(this.state.active_session_id)
-                                        .or_else(|| {
-                                            this.state.sessions.first().map(|s| s.session_id)
-                                        });
-                                    if let Some(mid) = master {
-                                        let targets: Vec<Uuid> = if this
-                                            .state
-                                            .broadcast_state
-                                            .target_session_ids
-                                            .is_empty()
-                                        {
-                                            this.state
-                                                .sessions
-                                                .iter()
-                                                .map(|s| s.session_id)
-                                                .filter(|id| *id != mid)
-                                                .collect()
-                                        } else {
-                                            this.state.broadcast_state.target_session_ids.clone()
-                                        };
-                                        match bcast.start(mid, targets) {
-                                            Ok(()) => {
-                                                this.state.broadcast_state = bcast.state();
-                                                this.state.push_toast(
-                                                    SemanticTone::Amber,
-                                                    "协议层群控广播已启动",
-                                                    Some(
-                                                        "随时按 Ctrl+Alt+Pause 触发紧急熔断"
-                                                            .to_string(),
-                                                    ),
-                                                );
-                                            }
-                                            Err(err) => {
-                                                this.state.push_toast(
-                                                    SemanticTone::Rose,
-                                                    "启动群控失败",
-                                                    Some(err.to_string()),
-                                                );
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    bcast.stop();
-                                    this.state.broadcast_state = bcast.state();
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_set_broadcast_master: {
-                        let e = me.clone();
-                        Box::new(move |mid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let bcast = this.state.session_manager.broadcast();
-                                let targets: Vec<Uuid> = this
-                                    .state
-                                    .sessions
-                                    .iter()
-                                    .map(|s| s.session_id)
-                                    .filter(|id| *id != mid)
-                                    .collect();
-                                let _ = bcast.start(mid, targets);
-                                this.state.broadcast_state = bcast.state();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_broadcast_target: {
-                        let e = me.clone();
-                        Box::new(move |tid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let bcast = this.state.session_manager.broadcast();
-                                if this.state.broadcast_state.target_session_ids.contains(&tid) {
-                                    bcast.remove_target(tid);
-                                } else {
-                                    let _ = bcast.add_target(tid);
-                                }
-                                this.state.broadcast_state = bcast.state();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_target_paused: {
-                        let e = me.clone();
-                        Box::new(move |tid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let bcast = this.state.session_manager.broadcast();
-                                let currently_paused =
-                                    this.state.broadcast_state.paused_session_ids.contains(&tid);
-                                bcast.set_target_paused(tid, !currently_paused);
-                                this.state.broadcast_state = bcast.state();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_set_coord_mode: {
-                        let e = me.clone();
-                        Box::new(move |mode: BroadcastCoordinateMode, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let bcast = this.state.session_manager.broadcast();
-                                bcast.set_coordinate_mode(mode);
-                                this.state.broadcast_state = bcast.state();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_bcast_mouse: {
-                        let e = me.clone();
-                        Box::new(move |enabled, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let bcast = this.state.session_manager.broadcast();
-                                bcast.set_broadcast_mouse(enabled);
-                                this.state.broadcast_state = bcast.state();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_bcast_keyboard: {
-                        let e = me.clone();
-                        Box::new(move |enabled, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let bcast = this.state.session_manager.broadcast();
-                                bcast.set_broadcast_keyboard(enabled);
-                                this.state.broadcast_state = bcast.state();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_broadcast_unicode: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                let text = this.broadcast_text_input.read(cx).value().to_string();
-                                if text.is_empty() {
-                                    return;
-                                }
-                                let bcast = this.state.session_manager.broadcast();
-                                let tx = this.state.async_tx.clone();
-                                this.state.tokio_rt.spawn(async move {
-                                    let report = bcast.broadcast_unicode_text(text, true).await;
-                                    let _ = tx.send(AppAsyncEvent::Toast {
-                                        tone: SemanticTone::Emerald,
-                                        title: format!(
-                                            "Unicode 文本已群发至 {} 台会话",
-                                            report.delivered_count
-                                        ),
-                                        detail: None,
-                                    });
-                                });
-                                this.broadcast_text_input.update(cx, |i, cx| i.clear(cx));
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_send_key_combo: {
-                        let e = me.clone();
-                        Box::new(move |combo, _w, cx| {
-                            e.update(cx, |this, _cx| {
-                                let mgr = Arc::clone(&this.state.session_manager);
-                                let active = this.state.active_session_id;
-                                this.state.tokio_rt.spawn(async move {
-                                    let bcast = mgr.broadcast();
-                                    if bcast.state().active {
-                                        let _ = bcast.broadcast_key_combo(combo, true).await;
-                                    } else if let Some(sid) = active
-                                        && let Some(be) = mgr.get_session(sid)
-                                    {
-                                        let _ =
-                                            be.send_input(RdpInputEvent::KeyCombo { combo }).await;
-                                    }
-                                });
-                            });
-                        })
-                    },
-                    on_emergency_stop: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.trigger_emergency_stop_broadcast();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_nudge_fullscreen_bar: {
-                        let e = me.clone();
-                        Box::new(move |sid, delta, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Some(s) =
-                                    this.state.sessions.iter_mut().find(|s| s.session_id == sid)
-                                {
-                                    s.fullscreen_bar_offset_x =
-                                        (s.fullscreen_bar_offset_x + delta).clamp(-260.0, 480.0);
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_navigate_hosts: {
-                        let e = me.clone();
-                        Box::new(move |tab, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.active_tab = tab;
-                                cx.notify();
-                            });
-                        })
-                    },
-                },
-            ),
-            NavTab::Proxies => render_proxies_view(
-                &theme,
-                &self.state,
-                &self.probe_target_input,
-                ProxiesViewCallbacks {
-                    on_open_editor: {
-                        let e = me.clone();
-                        Box::new(move |pid_opt, _w, cx| {
-                            e.update(cx, |this, cx| this.open_proxy_modal(pid_opt, cx));
-                        })
-                    },
-                    on_delete_proxy: {
-                        let e = me.clone();
-                        Box::new(move |pid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let _ = this.state.vault.remove_proxy(pid);
-                                this.state.proxy_probes.remove(&pid);
-                                this.state.persist_vault_if_local();
-                                this.state
-                                    .push_toast(SemanticTone::Amber, "代理配置已删除", None);
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_probe_proxy: {
-                        let e = me.clone();
-                        Box::new(move |pid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.spawn_probe_proxy(pid);
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_probe_all: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.spawn_probe_all_proxies();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_probe_target_rdp: {
-                        let e = me.clone();
-                        Box::new(move |pid_opt, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let raw =
-                                    this.probe_target_input.read(cx).value().trim().to_string();
-                                let parsed = match parse_host_port(&raw, DEFAULT_RDP_PORT) {
-                                    Ok(p) => p,
-                                    Err(err) => {
-                                        this.state.push_toast(
-                                            SemanticTone::Rose,
-                                            "目标 RDP 地址格式无效",
-                                            Some(err.to_string()),
-                                        );
-                                        cx.notify();
-                                        return;
-                                    }
-                                };
-                                let profile = pid_opt.and_then(|pid| {
-                                    this.state.vault.get_proxy(pid).ok().flatten().cloned()
-                                });
-                                let dialer = this.state.proxy_dialer.clone();
-                                let tx = this.state.async_tx.clone();
-                                this.state.tokio_rt.spawn(async move {
-                                    let result = probe_target_via_proxy(
-                                        &dialer,
-                                        profile.as_ref(),
-                                        &parsed.host,
-                                        parsed.port,
-                                    )
-                                    .await;
-                                    let _ = tx.send(AppAsyncEvent::TargetProbeFinished {
-                                        host_id: Uuid::nil(),
-                                        result,
-                                    });
-                                });
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_set_global_default: {
-                        let e = me.clone();
-                        Box::new(move |pid_opt, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Ok(mut st) = this.state.vault.settings().cloned() {
-                                    st.global_default_proxy_id = pid_opt;
-                                    let _ = this.state.vault.update_settings(st);
-                                    this.state.persist_vault_if_local();
-                                    this.state.push_toast(
-                                        SemanticTone::Emerald,
-                                        "已更新 RDP 全局默认代理",
-                                        None,
-                                    );
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_control_plane_proxy: {
-                        let e = me.clone();
-                        Box::new(move |enabled, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Ok(mut st) = this.state.vault.settings().cloned() {
-                                    st.control_plane_proxy.enabled = enabled;
-                                    let _ = this.state.vault.update_settings(st);
-                                    this.state.persist_vault_if_local();
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_set_control_plane_mode: {
-                        let e = me.clone();
-                        Box::new(move |mode: ControlPlaneProxyMode, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Ok(mut st) = this.state.vault.settings().cloned() {
-                                    st.control_plane_proxy.mode = mode;
-                                    let _ = this.state.vault.update_settings(st);
-                                    this.state.persist_vault_if_local();
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_open_security: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.active_tab = NavTab::Security;
-                                cx.notify();
-                            });
-                        })
-                    },
-                },
-            ),
-            NavTab::Security => render_security_view(
-                &theme,
-                &self.state,
-                SecurityViewInputs {
-                    server_url: &self.sec_server_url,
-                    local_passphrase: &self.sec_local_pass,
-                    totp_username: &self.sec_totp_user,
-                    totp_code: &self.sec_totp_code,
-                },
-                SecurityViewCallbacks {
-                    on_switch_mode: {
-                        let e = me.clone();
-                        Box::new(move |m, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.switch_runtime_mode(m);
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_unlock_local_vault: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                let pw = this.sec_local_pass.update(cx, |i, cx| i.take_secret(cx));
-                                match this.state.unlock_or_init_local_vault(pw.expose_secret()) {
-                                    Ok(existed) => {
-                                        this.state.push_toast(
-                                            SemanticTone::Emerald,
-                                            if existed {
-                                                "本地离线加密库已解锁"
-                                            } else {
-                                                "已创建并解锁全新本地离线 .ocdb"
-                                            },
-                                            None,
-                                        );
-                                    }
-                                    Err(err) => {
-                                        this.state.push_toast(
-                                            SemanticTone::Rose,
-                                            "本地加密库解锁失败",
-                                            Some(err),
-                                        );
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_unlock_guest: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state
-                                    .switch_runtime_mode(VaultRuntimeMode::GuestZeroDisk);
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_lock_now: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.lock_vault_now("已手动锁定安全会话", cx);
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_set_pairing_mode: {
-                        let e = me.clone();
-                        Box::new(move |pm: PairingSessionMode, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.pairing_mode_request = pm;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_start_pairing: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| this.start_qr_pairing(cx));
-                        })
-                    },
-                    on_close_pairing: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Some(sess_arc) = this.state.active_pairing.take()
-                                    && let Ok(client) = this.state.build_control_plane_client()
-                                {
-                                    this.state.tokio_rt.spawn(async move {
-                                        let guard = sess_arc.lock().await;
-                                        let _ = client.close_pairing(&guard).await;
-                                    });
-                                }
-                                this.state.active_pairing_display = None;
-                                this.state.claimed_ticket_ids.lock().clear();
-                                this.state.pairing_qr_path = None;
-                                this.state.pairing_state = None;
-                                this.state.dynamic_svgs.clear();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_totp_unlock: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| this.trigger_totp_unlock(cx));
-                        })
-                    },
-                    on_sync_now: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.trigger_cloud_sync();
-                                cx.notify();
-                            });
-                        })
-                    },
-                },
-            ),
-            NavTab::Settings => render_settings_view(
-                &theme,
-                &self.state,
-                &self.set_new_col_name,
-                &self.set_backup_pass,
-                SettingsViewCallbacks {
-                    on_open_studio: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.appearance_studio_open = true;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_set_close_behavior: {
-                        let e = me.clone();
-                        Box::new(move |beh, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.close_behavior = beh;
-                                this.state.save_desktop_prefs();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_update_rdp_defaults: {
-                        let e = me.clone();
-                        Box::new(move |opts: RdpOptions, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Ok(mut st) = this.state.vault.settings().cloned() {
-                                    st.default_rdp_options = opts;
-                                    let _ = this.state.vault.update_settings(st);
-                                    this.state.persist_vault_if_local();
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_set_idle_lock_secs: {
-                        let e = me.clone();
-                        Box::new(move |secs, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Ok(mut st) = this.state.vault.settings().cloned() {
-                                    st.idle_lock_seconds = secs;
-                                    let _ = this.state.vault.update_settings(st);
-                                    this.state.persist_vault_if_local();
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_set_privacy_default: {
-                        let e = me.clone();
-                        Box::new(move |val, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Ok(mut st) = this.state.vault.settings().cloned() {
-                                    st.privacy_mode_default = val;
-                                    let _ = this.state.vault.update_settings(st);
-                                    this.state.persist_vault_if_local();
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_column_visible: {
-                        let e = me.clone();
-                        Box::new(move |cid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Ok(cols) = this.state.vault.columns() {
-                                    let mut next = cols.to_vec();
-                                    if let Some(c) = next.iter_mut().find(|c| c.id == cid) {
-                                        c.visible = !c.visible;
-                                    }
-                                    let _ = this.state.vault.set_columns(next);
-                                    this.state.persist_vault_if_local();
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_add_custom_column: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                let name =
-                                    this.set_new_col_name.read(cx).value().trim().to_string();
-                                if name.is_empty() {
-                                    return;
-                                }
-                                let next_order = this
-                                    .state
-                                    .vault
-                                    .columns()
-                                    .map(|c| c.len() as i64)
-                                    .unwrap_or(10);
-                                let col = ColumnDef {
-                                    id: Uuid::new_v4(),
-                                    key: name.clone(),
-                                    name,
-                                    width_px: 140,
-                                    visible: true,
-                                    pinned: false,
-                                    built_in_kind: None,
-                                    sort_order: next_order,
-                                };
-                                let _ = this.state.vault.upsert_column(col);
-                                this.state.persist_vault_if_local();
-                                this.set_new_col_name.update(cx, |i, cx| i.clear(cx));
-                                this.state.push_toast(
-                                    SemanticTone::Emerald,
-                                    "已添加自定义列",
-                                    None,
-                                );
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_delete_column: {
-                        let e = me.clone();
-                        Box::new(move |cid, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let _ = this.state.vault.remove_column(cid);
-                                this.state.persist_vault_if_local();
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_reset_columns: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                let _ = this.state.vault.set_columns(ColumnDef::default_columns());
-                                this.state.persist_vault_if_local();
-                                this.state.push_toast(
-                                    SemanticTone::Accent,
-                                    "已重置为默认表格列",
-                                    None,
-                                );
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_create_snapshot: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Err(msg) =
-                                    this.state.ensure_disk_write_allowed("创建本地加密快照")
-                                {
-                                    this.set_backup_pass.update(cx, |i, cx| i.clear(cx));
-                                    this.state.push_toast(SemanticTone::Amber, msg, None);
-                                    cx.notify();
-                                    return;
-                                }
-                                let secret =
-                                    this.set_backup_pass.update(cx, |i, cx| i.take_secret(cx));
-                                if secret.expose_secret().len() < 6 {
-                                    this.state.push_toast(
-                                        SemanticTone::Amber,
-                                        "请先输入至少 6 位备份加密口令",
-                                        None,
-                                    );
-                                    cx.notify();
-                                    return;
-                                }
-                                match this.state.vault.create_auto_backup(
-                                    &this.state.backup_manager,
-                                    &secret,
-                                    Some("手动快照".to_string()),
-                                ) {
-                                    Ok(SnapshotWriteOutcome::Created(meta)) => {
-                                        this.state.backup_snapshots = this
-                                            .state
-                                            .backup_manager
-                                            .list_snapshots()
-                                            .unwrap_or_default();
-                                        this.state.push_toast(
-                                            SemanticTone::Emerald,
-                                            "去重加密快照创建成功",
-                                            Some(meta.file_name),
-                                        );
-                                    }
-                                    Ok(SnapshotWriteOutcome::SkippedUnchanged { .. }) => {
-                                        this.state.push_toast(
-                                            SemanticTone::Accent,
-                                            "资产内容未变化，已跳过重复快照",
-                                            None,
-                                        );
-                                    }
-                                    Err(err) => {
-                                        this.state.push_toast(
-                                            SemanticTone::Rose,
-                                            "快照写入失败",
-                                            Some(err.to_string()),
-                                        );
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_export_ocbackup: {
-                        let e = me.clone();
-                        Box::new(move |w, cx| {
-                            let mut blocked = false;
-                            e.update(cx, |this, cx| {
-                                if let Err(msg) =
-                                    this.state.ensure_disk_write_allowed("导出加密备份包")
-                                {
-                                    this.set_backup_pass.update(cx, |i, cx| i.clear(cx));
-                                    this.state.push_toast(SemanticTone::Amber, msg, None);
-                                    cx.notify();
-                                    blocked = true;
-                                }
-                            });
-                            if blocked {
-                                return;
-                            }
-                            let dir =
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                            let rx = cx.prompt_for_new_path(&dir, Some("owncore-vault.ocbackup"));
-                            let ent = e.clone();
-                            w.spawn(cx, async move |cx| {
-                                if let Ok(Ok(Some(dest))) = rx.await {
-                                    let _ = cx.update(|_w, cx| {
-                                        ent.update(cx, |this, cx| {
-                                            if let Err(msg) = this
-                                                .state
-                                                .ensure_disk_write_allowed("导出加密备份包")
-                                            {
-                                                this.set_backup_pass
-                                                    .update(cx, |i, cx| i.clear(cx));
-                                                this.state.push_toast(
-                                                    SemanticTone::Amber,
-                                                    msg,
-                                                    None,
-                                                );
-                                                cx.notify();
-                                                return;
-                                            }
-                                            let secret = this
-                                                .set_backup_pass
-                                                .update(cx, |i, cx| i.take_secret(cx));
-                                            if secret.expose_secret().len() < 6 {
-                                                this.state.push_toast(
-                                                    SemanticTone::Amber,
-                                                    "请先输入至少 6 位备份口令",
-                                                    None,
-                                                );
-                                                cx.notify();
-                                                return;
-                                            }
-                                            if let Ok(snap) = this.state.vault.to_snapshot(true) {
-                                                let opts = OcBackupExportOptions {
-                                                    kdf: CryptoKdfParams::argon2id_production(),
-                                                    include_secrets: true,
-                                                    note: Some(
-                                                        "OwnCore.RDP 加密备份包".to_string(),
-                                                    ),
-                                                };
-                                                match export_ocbackup_to_file(
-                                                    this.state.vault.mode(),
-                                                    &dest,
-                                                    &snap,
-                                                    &secret,
-                                                    &opts,
-                                                ) {
-                                                    Ok(_) => this.state.push_toast(
-                                                        SemanticTone::Emerald,
-                                                        "已导出 .ocbackup 加密备份包",
-                                                        Some(dest.display().to_string()),
-                                                    ),
-                                                    Err(err) => this.state.push_toast(
-                                                        SemanticTone::Rose,
-                                                        "导出备份失败",
-                                                        Some(err.to_string()),
-                                                    ),
-                                                }
-                                            }
-                                            cx.notify();
-                                        });
-                                    });
-                                }
-                            })
-                            .detach();
-                        })
-                    },
-                    on_restore_ocbackup_file: {
-                        let e = me.clone();
-                        Box::new(move |w, cx| {
-                            let rx = cx.prompt_for_paths(PathPromptOptions {
-                                files: true,
-                                directories: false,
-                                multiple: false,
-                                prompt: Some("选择 .ocbackup 加密备份文件".into()),
-                            });
-                            let ent = e.clone();
-                            w.spawn(cx, async move |cx| {
-                                if let Ok(Ok(Some(paths))) = rx.await
-                                    && let Some(path) = paths.into_iter().next()
-                                {
-                                    let _ = cx.update(|_w, cx| {
-                                        ent.update(cx, |this, cx| {
-                                            let secret = this
-                                                .set_backup_pass
-                                                .update(cx, |i, cx| i.take_secret(cx));
-                                            match restore_ocbackup_from_file(&path, &secret) {
-                                                Ok((snap, _hdr)) => {
-                                                    if this
-                                                        .state
-                                                        .vault
-                                                        .restore_snapshot(snap, true)
-                                                        .is_ok()
-                                                    {
-                                                        this.state
-                                                            .secret_resolver
-                                                            .sync_from_vault(&this.state.vault);
-                                                        this.state.persist_vault_if_local();
-                                                        this.state.push_toast(
-                                                            SemanticTone::Emerald,
-                                                            "已从 .ocbackup 成功还原资产快照",
-                                                            None,
-                                                        );
-                                                    }
-                                                }
-                                                Err(err) => this.state.push_toast(
-                                                    SemanticTone::Rose,
-                                                    "解密还原失败",
-                                                    Some(err.to_string()),
-                                                ),
-                                            }
-                                            cx.notify();
-                                        });
-                                    });
-                                }
-                            })
-                            .detach();
-                        })
-                    },
-                    on_export_redacted_csv: {
-                        let e = me.clone();
-                        Box::new(move |w, cx| {
-                            let mut blocked = false;
-                            e.update(cx, |this, cx| {
-                                if let Err(msg) =
-                                    this.state.ensure_disk_write_allowed("导出 CSV 文件")
-                                {
-                                    this.state.push_toast(SemanticTone::Amber, msg, None);
-                                    cx.notify();
-                                    blocked = true;
-                                }
-                            });
-                            if blocked {
-                                return;
-                            }
-                            let dir =
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                            let rx =
-                                cx.prompt_for_new_path(&dir, Some("owncore-hosts-redacted.csv"));
-                            let ent = e.clone();
-                            w.spawn(cx, async move |cx| {
-                                if let Ok(Ok(Some(dest))) = rx.await {
-                                    let _ = cx.update(|_w, cx| {
-                                        ent.update(cx, |this, cx| {
-                                            if let Err(msg) = this
-                                                .state
-                                                .ensure_disk_write_allowed("导出 CSV 文件")
-                                            {
-                                                this.state.push_toast(
-                                                    SemanticTone::Amber,
-                                                    msg,
-                                                    None,
-                                                );
-                                                cx.notify();
-                                                return;
-                                            }
-                                            if let Ok(snap) = this.state.vault.to_snapshot(false) {
-                                                match export_csv_to_file(
-                                                    this.state.vault.mode(),
-                                                    &dest,
-                                                    &snap,
-                                                    &CsvExportOptions::default(),
-                                                ) {
-                                                    Ok(_) => this.state.push_toast(
-                                                        SemanticTone::Emerald,
-                                                        "已导出脱敏 CSV（不含任何明文密码）",
-                                                        Some(dest.display().to_string()),
-                                                    ),
-                                                    Err(err) => this.state.push_toast(
-                                                        SemanticTone::Rose,
-                                                        "导出 CSV 失败",
-                                                        Some(err.to_string()),
-                                                    ),
-                                                }
-                                            }
-                                            cx.notify();
-                                        });
-                                    });
-                                }
-                            })
-                            .detach();
-                        })
-                    },
-                    on_restore_snapshot: {
-                        let e = me.clone();
-                        Box::new(move |path, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                let secret =
-                                    this.set_backup_pass.update(cx, |i, cx| i.take_secret(cx));
-                                match this.state.backup_manager.restore_snapshot(&path, &secret) {
-                                    Ok(snap) => {
-                                        if this.state.vault.restore_snapshot(snap, true).is_ok() {
-                                            this.state
-                                                .secret_resolver
-                                                .sync_from_vault(&this.state.vault);
-                                            this.state.persist_vault_if_local();
-                                            this.state.push_toast(
-                                                SemanticTone::Emerald,
-                                                "快照还原成功",
-                                                None,
-                                            );
-                                        }
-                                    }
-                                    Err(err) => {
-                                        this.state.push_toast(
-                                            SemanticTone::Rose,
-                                            "快照解密失败（请核对备份口令）",
-                                            Some(err.to_string()),
-                                        );
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_delete_snapshot: {
-                        let e = me.clone();
-                        Box::new(move |path, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Err(msg) =
-                                    this.state.ensure_disk_write_allowed("删除本地备份快照")
-                                {
-                                    this.state.push_toast(SemanticTone::Amber, msg, None);
-                                    cx.notify();
-                                    return;
-                                }
-                                match this
-                                    .state
-                                    .backup_manager
-                                    .delete_snapshot(this.state.vault.mode(), &path)
-                                {
-                                    Ok(()) => {
-                                        this.state.backup_snapshots = this
-                                            .state
-                                            .backup_manager
-                                            .list_snapshots()
-                                            .unwrap_or_default();
-                                        this.state.push_toast(
-                                            SemanticTone::Amber,
-                                            "快照已删除",
-                                            None,
-                                        );
-                                    }
-                                    Err(err) => {
-                                        this.state.push_toast(
-                                            SemanticTone::Rose,
-                                            "删除快照失败",
-                                            Some(err.to_string()),
-                                        );
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })
-                    },
-                },
-            ),
-        };
-
-        // 4. 底部可折叠日志抽屉
-        let log_drawer = if self.state.log_drawer_open {
-            let log_q = self.log_search_input.read(cx).value().to_string();
-            let e_lvl = me.clone();
-            let e_clr = me.clone();
-            let e_cls = me.clone();
-            Some(render_log_drawer(
-                &theme,
-                &self.state,
-                &self.log_search_input,
-                &log_q,
-                move |lvl: Option<LogLevel>, _w, cx| {
-                    e_lvl.update(cx, |this, cx| {
-                        this.state.log_filter_level = lvl;
-                        cx.notify();
-                    });
-                },
-                move |_w, cx| {
-                    e_clr.update(cx, |this, cx| {
-                        this.state.log_store.clear();
-                        cx.notify();
-                    });
-                },
-                move |_w, cx| {
-                    e_cls.update(cx, |this, cx| {
-                        this.state.log_drawer_open = false;
-                        cx.notify();
-                    });
-                },
-            ))
-        } else {
-            None
-        };
-
-        // 5. 右侧 416px 非阻塞外观工坊
-        let studio_overlay = if self.state.appearance_studio_open {
-            Some(render_appearance_studio(
-                &theme,
-                &self.state,
-                &self.export_skin_name_input,
-                &self.export_skin_author_input,
-                AppearanceStudioCallbacks {
-                    on_close: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.appearance_studio_open = false;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_switch_tab: {
-                        let e = me.clone();
-                        Box::new(move |tab: AppearanceStudioTab, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.appearance_studio_tab = tab;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_theme: {
-                        let e = me.clone();
-                        Box::new(move |w, cx| {
-                            e.update(cx, |this, cx| this.toggle_theme_mode(w, cx));
-                        })
-                    },
-                    on_set_material: {
-                        let e = me.clone();
-                        Box::new(move |mat: WindowMaterial, w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.appearance.window_material = mat;
-                                this.refresh_theme_and_backdrop(w, cx);
-                            });
-                        })
-                    },
-                    on_set_reduced_transparency: {
-                        let e = me.clone();
-                        Box::new(move |val, w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.appearance.reduced_transparency = val;
-                                this.refresh_theme_and_backdrop(w, cx);
-                            });
-                        })
-                    },
-                    on_set_separate_wallpaper: {
-                        let e = me.clone();
-                        Box::new(move |sep, w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.appearance.custom_wallpaper.separate_by_theme = sep;
-                                this.refresh_theme_and_backdrop(w, cx);
-                            });
-                        })
-                    },
-                    on_pick_wallpaper: {
-                        let e = me.clone();
-                        Box::new(move |slot, w, cx| {
-                            e.update(cx, |this, cx| this.pick_wallpaper_slot(slot, w, cx));
-                        })
-                    },
-                    on_clear_wallpaper: {
-                        let e = me.clone();
-                        Box::new(move |_slot, w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Err(msg) = this
-                                    .state
-                                    .ensure_disk_write_allowed("删除或修改磁盘壁纸文件")
-                                {
-                                    this.state.push_toast(SemanticTone::Amber, msg, None);
-                                    cx.notify();
-                                    return;
-                                }
-                                this.state.appearance.custom_wallpaper = Default::default();
-                                this.state.appearance.use_custom_wallpaper = false;
-                                let _ = this
-                                    .state
-                                    .skin_manager
-                                    .prune_unused_wallpapers_for_settings(&this.state.appearance);
-                                this.refresh_theme_and_backdrop(w, cx);
-                            });
-                        })
-                    },
-                    on_apply_preset: {
-                        let e = me.clone();
-                        Box::new(move |preset: GlassPreset, w, cx| {
-                            e.update(cx, |this, cx| {
-                                let fit = this.state.appearance.glass.fit;
-                                this.state.appearance.glass = GlassTuning {
-                                    fit,
-                                    ..preset.tuning()
-                                };
-                                this.refresh_theme_and_backdrop(w, cx);
-                            });
-                        })
-                    },
-                    on_change_blur: {
-                        let e = me.clone();
-                        Box::new(move |val, w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.appearance.glass.wallpaper_blur_px = val;
-                                this.state.appearance.glass.preset = GlassPreset::Custom;
-                                this.refresh_theme_and_backdrop(w, cx);
-                            });
-                        })
-                    },
-                    on_change_scrim: {
-                        let e = me.clone();
-                        Box::new(move |val, w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.appearance.glass.scrim_opacity = val;
-                                this.state.appearance.glass.preset = GlassPreset::Custom;
-                                this.refresh_theme_and_backdrop(w, cx);
-                            });
-                        })
-                    },
-                    on_change_transparency: {
-                        let e = me.clone();
-                        Box::new(move |val, w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.appearance.glass.glass_transparency = val;
-                                this.state.appearance.glass.preset = GlassPreset::Custom;
-                                this.refresh_theme_and_backdrop(w, cx);
-                            });
-                        })
-                    },
-                    on_change_fit: {
-                        let e = me.clone();
-                        Box::new(move |fit: WallpaperFit, w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.appearance.glass.fit = fit;
-                                this.refresh_theme_and_backdrop(w, cx);
-                            });
-                        })
-                    },
-                    on_select_skin: {
-                        let e = me.clone();
-                        Box::new(move |sid, w, cx| {
-                            e.update(cx, |this, cx| this.apply_skin_by_id(sid, w, cx));
-                        })
-                    },
-                    on_reload_skins: {
-                        let e = me.clone();
-                        Box::new(move |w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Ok(list) = this.state.skin_manager.reload_skins() {
-                                    this.state.skins = list;
-                                    this.state.backdrop_cache.clear();
-                                    this.state.push_toast(
-                                        SemanticTone::Emerald,
-                                        "已热重载皮肤插件目录",
-                                        None,
-                                    );
-                                    this.refresh_theme_and_backdrop(w, cx);
-                                }
-                            });
-                        })
-                    },
-                    on_import_skin_zip: {
-                        let e = me.clone();
-                        Box::new(move |w, cx| {
-                            e.update(cx, |this, cx| this.import_skin_zip_dialog(w, cx));
-                        })
-                    },
-                    on_toggle_export_form: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.export_skin_expanded = !this.state.export_skin_expanded;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_submit_export_zip: {
-                        let e = me.clone();
-                        Box::new(move |w, cx| {
-                            e.update(cx, |this, cx| this.export_current_skin_zip(w, cx));
-                        })
-                    },
-                    on_create_sample_template: {
-                        let e = me.clone();
-                        Box::new(move |w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Err(msg) =
-                                    this.state.ensure_disk_write_allowed("生成示例皮肤模板")
-                                {
-                                    this.state.push_toast(SemanticTone::Amber, msg, None);
-                                    cx.notify();
-                                    return;
-                                }
-                                match this.state.skin_manager.create_sample_template() {
-                                    Ok(pkg) => {
-                                        this.state.skins = this.state.skin_manager.list_summaries();
-                                        this.state.push_toast(
-                                            SemanticTone::Emerald,
-                                            "已生成可编辑示例皮肤模板",
-                                            Some(pkg.manifest.id.clone()),
-                                        );
-                                        this.apply_skin_by_id(pkg.manifest.id, w, cx);
-                                    }
-                                    Err(err) => {
-                                        this.state.push_toast(
-                                            SemanticTone::Rose,
-                                            "生成示例皮肤失败",
-                                            Some(err.to_string()),
-                                        );
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        })
-                    },
-                    on_open_skins_dir: {
-                        let e = me.clone();
-                        Box::new(move |_w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Err(msg) = this
-                                    .state
-                                    .ensure_disk_write_allowed("创建或打开本地皮肤目录")
-                                {
-                                    this.state.push_toast(SemanticTone::Amber, msg, None);
-                                    cx.notify();
-                                    return;
-                                }
-                                let dir = this.state.skin_manager.skins_dir().to_path_buf();
-                                let _ = std::fs::create_dir_all(&dir);
-                                cx.reveal_path(&dir);
-                            });
-                        })
-                    },
-                    on_request_delete_skin: {
-                        let e = me.clone();
-                        Box::new(move |sid_opt, _w, cx| {
-                            e.update(cx, |this, cx| {
-                                this.state.confirm_delete_skin_id = sid_opt;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_confirm_delete_skin: {
-                        let e = me.clone();
-                        Box::new(move |sid, w, cx| {
-                            e.update(cx, |this, cx| {
-                                if let Err(msg) =
-                                    this.state.ensure_disk_write_allowed("卸载本地皮肤插件")
-                                {
-                                    this.state.confirm_delete_skin_id = None;
-                                    this.state.push_toast(SemanticTone::Amber, msg, None);
-                                    cx.notify();
-                                    return;
-                                }
-                                match this.state.skin_manager.delete_skin(&sid) {
-                                    Ok(()) => {
-                                        this.state.confirm_delete_skin_id = None;
-                                        this.state.skins = this.state.skin_manager.list_summaries();
-                                        if this.state.appearance.active_skin_id == sid {
-                                            this.state.reset_skin_to_default();
-                                        }
-                                        this.state.push_toast(
-                                            SemanticTone::Amber,
-                                            format!("已卸载外部皮肤：{sid}"),
-                                            None,
-                                        );
-                                        this.refresh_theme_and_backdrop(w, cx);
-                                    }
-                                    Err(err) => {
-                                        this.state.push_toast(
-                                            SemanticTone::Rose,
-                                            "卸载皮肤失败",
-                                            Some(err.to_string()),
-                                        );
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        })
-                    },
-                },
-            ))
-        } else {
-            None
-        };
-
-        // 6. 各类模态弹窗与命令面板
-        let command_palette_overlay = if self.state.command_palette_open {
-            let query = self.cmd_palette_input.read(cx).value().to_string();
-            let entries = build_palette_entries(&self.state, &query);
-            let e_exec = me.clone();
-            let e_cls = me.clone();
-            Some(render_command_palette(
-                &theme,
-                &self.state,
-                &self.cmd_palette_input,
-                &entries,
-                move |cmd, w, cx| {
-                    e_exec.update(cx, |this, cx| {
-                        this.execute_palette_command(cmd, w, cx);
-                    });
-                },
-                move |_w, cx| {
-                    e_cls.update(cx, |this, cx| {
-                        this.state.command_palette_open = false;
-                        cx.notify();
-                    });
-                },
-            ))
-        } else {
-            None
-        };
-
-        let host_modal_overlay = self.state.host_modal.as_ref().map(|mode| {
-            let e_tier = me.clone();
-            let e_mark = me.clone();
-            let e_grp = me.clone();
-            let e_prx = me.clone();
-            let e_fav = me.clone();
-            let e_save = me.clone();
-            let e_cls = me.clone();
-            render_host_editor_modal(
-                &theme,
-                &self.state,
-                mode,
-                HostModalInputs {
-                    name: &self.hm_name,
-                    host: &self.hm_host,
-                    port: &self.hm_port,
-                    domain: &self.hm_domain,
-                    username: &self.hm_user,
-                    password: &self.hm_pass,
-                    notes: &self.hm_notes,
-                },
-                move |t, _w, cx| {
-                    e_tier.update(cx, |this, cx| {
-                        this.state.host_modal_security_tier = t;
-                        if let Some(HostModalMode::BatchEdit { editor }) =
-                            &mut this.state.host_modal
-                        {
-                            editor.set_security_tier(t);
-                        }
-                        cx.notify();
-                    });
-                },
-                move |mk, _w, cx| {
-                    e_mark.update(cx, |this, cx| {
-                        this.state.host_modal_mark = mk;
-                        if let Some(HostModalMode::BatchEdit { editor }) =
-                            &mut this.state.host_modal
-                        {
-                            editor.set_mark(mk);
-                        }
-                        cx.notify();
-                    });
-                },
-                move |gid, _w, cx| {
-                    e_grp.update(cx, |this, cx| {
-                        this.state.host_modal_group_id = gid;
-                        if let Some(HostModalMode::BatchEdit { editor }) =
-                            &mut this.state.host_modal
-                        {
-                            editor.set_group_id(gid);
-                        }
-                        cx.notify();
-                    });
-                },
-                move |prx, _w, cx| {
-                    e_prx.update(cx, |this, cx| {
-                        this.state.host_modal_proxy = prx;
-                        if let Some(HostModalMode::BatchEdit { editor }) =
-                            &mut this.state.host_modal
-                        {
-                            editor.set_proxy_override(prx);
-                        }
-                        cx.notify();
-                    });
-                },
-                move |fav, _w, cx| {
-                    e_fav.update(cx, |this, cx| {
-                        this.state.host_modal_favorite = fav;
-                        if let Some(HostModalMode::BatchEdit { editor }) =
-                            &mut this.state.host_modal
-                        {
-                            editor.set_favorite(fav);
-                        }
-                        cx.notify();
-                    });
-                },
-                move |_w, cx| {
-                    e_save.update(cx, |this, cx| this.save_host_modal(cx));
-                },
-                move |_w, cx| {
-                    e_cls.update(cx, |this, cx| {
-                        this.state.host_modal = None;
-                        this.hm_pass.update(cx, |i, cx| i.clear(cx));
-                        cx.notify();
-                    });
-                },
-            )
-        });
-
-        let import_modal_overlay = if self.state.import_modal.is_some() {
-            let e_tab = me.clone();
-            let e_rx = me.clone();
-            let e_dd = me.clone();
-            let e_rep = me.clone();
-            let e_prev = me.clone();
-            let e_col = me.clone();
-            let e_com = me.clone();
-            let e_csv = me.clone();
-            let e_rdp = me.clone();
-            let e_cls = me.clone();
-
-            Some(render_import_modal(
-                &theme,
-                &self.state,
-                ImportModalInputs {
-                    raw_text: &self.imp_raw_text,
-                    find: &self.imp_find,
-                    replace: &self.imp_replace,
-                    row_sep: &self.imp_row_sep,
-                    col_sep: &self.imp_col_sep,
-                },
-                move |tab: ImportSourceTab, _w, cx| {
-                    e_tab.update(cx, |this, cx| {
-                        if let Some(m) = &mut this.state.import_modal {
-                            m.tab = tab;
-                        }
-                        cx.notify();
-                    });
-                },
-                move |use_re, _w, cx| {
-                    e_rx.update(cx, |this, cx| {
-                        if let Some(m) = &mut this.state.import_modal {
-                            m.find_replace.use_regex = use_re;
-                            m.parse_opts.use_regex = use_re;
-                        }
-                        cx.notify();
-                    });
-                },
-                move |pol: DuplicatePolicy, _w, cx| {
-                    e_dd.update(cx, |this, cx| {
-                        if let Some(m) = &mut this.state.import_modal {
-                            m.duplicate_policy = pol;
-                        }
-                        cx.notify();
-                    });
-                },
-                move |_w, cx| {
-                    e_rep.update(cx, |this, cx| {
-                        let raw = this.imp_raw_text.read(cx).value().to_string();
-                        let find = this.imp_find.read(cx).value().to_string();
-                        let replace = this.imp_replace.read(cx).value().to_string();
-                        if let Some(m) = &mut this.state.import_modal {
-                            m.find_replace.find = find;
-                            m.find_replace.replace = replace;
-                            match apply_find_replace(&raw, &m.find_replace) {
-                                Ok((next, count)) => {
-                                    this.imp_raw_text.update(cx, |i, cx| i.set_value(next, cx));
-                                    m.last_status = Some(format!("已执行查找替换 {count} 处"));
-                                }
-                                Err(err) => {
-                                    m.last_status = Some(format!("替换正则错误: {err}"));
-                                }
-                            }
-                        }
-                        cx.notify();
-                    });
-                },
-                move |_w, cx| {
-                    let clip_text = cx.read_from_clipboard().and_then(|c| c.text());
-                    e_prev.update(cx, |this, cx| {
-                        let current_text = this.imp_raw_text.read(cx).value().to_string();
-                        let source = if current_text.trim().is_empty() {
-                            if let Some(ct) = clip_text {
-                                this.imp_raw_text
-                                    .update(cx, |i, cx| i.set_value(ct.clone(), cx));
-                                ct
-                            } else {
-                                current_text
-                            }
-                        } else {
-                            current_text
-                        };
-                        let row_sep = this.imp_row_sep.read(cx).value().to_string();
-                        let col_sep = this.imp_col_sep.read(cx).value().to_string();
-                        if let Some(m) = &mut this.state.import_modal {
-                            m.parse_opts.row_separator = row_sep;
-                            m.parse_opts.cell_separator = col_sep;
-                            match parse_clipboard_preview(&source, &m.parse_opts) {
-                                Ok(preview) => {
-                                    m.column_mapping = preview.suggested_mapping.clone();
-                                    m.last_status = Some(format!(
-                                        "解析预览完成：{} 行有效记录，{} 列",
-                                        preview.rows.len(),
-                                        preview.max_columns
-                                    ));
-                                    m.preview = Some(preview);
-                                }
-                                Err(err) => {
-                                    m.last_status = Some(format!("分列解析失败: {err}"));
-                                }
-                            }
-                        }
-                        cx.notify();
-                    });
-                },
-                move |col_idx, _w, cx| {
-                    e_col.update(cx, |this, cx| {
-                        if let Some(m) = &mut this.state.import_modal
-                            && let Some(slot) = m.column_mapping.get_mut(col_idx)
-                        {
-                            *slot = cycle_import_field_target(slot);
-                        }
-                        cx.notify();
-                    });
-                },
-                move |_w, cx| {
-                    e_com.update(cx, |this, cx| {
-                        let existing: Vec<HostEntry> = this
-                            .state
-                            .vault
-                            .hosts()
-                            .map(|m| m.values().cloned().collect())
-                            .unwrap_or_default();
-                        if let Some(m) = &mut this.state.import_modal
-                            && let Some(prev) = &m.preview
-                        {
-                            match import_from_clipboard_preview(
-                                prev,
-                                &m.column_mapping,
-                                &existing,
-                                m.duplicate_policy,
-                                DEFAULT_RDP_PORT,
-                            ) {
-                                Ok(outcome) => {
-                                    let dup_cnt = outcome.duplicates.total();
-                                    match this.state.vault.commit_import(outcome) {
-                                        Ok(rep) => {
-                                            this.state.persist_vault_if_local();
-                                            this.state.import_modal = None;
-                                            this.state.push_toast(
-                                                SemanticTone::Emerald,
-                                                format!(
-                                                    "成功导入 {} 台主机（跳过重复 {dup_cnt} 台）",
-                                                    rep.imported_host_ids.len()
-                                                ),
-                                                None,
-                                            );
-                                        }
-                                        Err(err) => {
-                                            this.state.push_toast(
-                                                SemanticTone::Rose,
-                                                "入库失败",
-                                                Some(err.to_string()),
-                                            );
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    m.last_status = Some(format!("导入解析失败: {err}"));
-                                }
-                            }
-                        }
-                        cx.notify();
-                    });
-                },
-                move |w, cx| {
-                    let rx = cx.prompt_for_paths(PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: false,
-                        prompt: Some("选择 RFC-4180 CSV 服务器列表文件".into()),
-                    });
-                    let ent = e_csv.clone();
-                    w.spawn(cx, async move |cx| {
-                        if let Ok(Ok(Some(paths))) = rx.await
-                            && let Some(path) = paths.into_iter().next()
-                        {
-                            let _ = cx.update(|_w, cx| {
-                                ent.update(cx, |this, cx| {
-                                    let Ok(bytes) = std::fs::read(&path) else {
-                                        return;
-                                    };
-                                    let existing: Vec<HostEntry> = this
-                                        .state
-                                        .vault
-                                        .hosts()
-                                        .map(|m| m.values().cloned().collect())
-                                        .unwrap_or_default();
-                                    let pol = this
-                                        .state
-                                        .import_modal
-                                        .as_ref()
-                                        .map(|m| m.duplicate_policy)
-                                        .unwrap_or(DuplicatePolicy::AutoDeduplicate);
-                                    match import_from_csv(&bytes, &existing, pol, DEFAULT_RDP_PORT)
-                                    {
-                                        Ok(outcome) => {
-                                            if let Ok(rep) = this.state.vault.commit_import(outcome)
-                                            {
-                                                this.state.persist_vault_if_local();
-                                                this.state.import_modal = None;
-                                                this.state.push_toast(
-                                                    SemanticTone::Emerald,
-                                                    format!(
-                                                        "CSV 导入成功：新增 {} 台主机",
-                                                        rep.imported_host_ids.len()
-                                                    ),
-                                                    None,
-                                                );
-                                            }
-                                        }
-                                        Err(err) => {
-                                            this.state.push_toast(
-                                                SemanticTone::Rose,
-                                                "CSV 导入失败",
-                                                Some(err.to_string()),
-                                            );
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                            });
-                        }
-                    })
-                    .detach();
-                },
-                move |w, cx| {
-                    let rx = cx.prompt_for_paths(PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: true,
-                        prompt: Some("选择一个或多个微软 .rdp 文件".into()),
-                    });
-                    let ent = e_rdp.clone();
-                    w.spawn(cx, async move |cx| {
-                        if let Ok(Ok(Some(paths))) = rx.await {
-                            let _ = cx.update(|_w, cx| {
-                                ent.update(cx, |this, cx| {
-                                    let existing: Vec<HostEntry> = this
-                                        .state
-                                        .vault
-                                        .hosts()
-                                        .map(|m| m.values().cloned().collect())
-                                        .unwrap_or_default();
-                                    let pol = this
-                                        .state
-                                        .import_modal
-                                        .as_ref()
-                                        .map(|m| m.duplicate_policy)
-                                        .unwrap_or(DuplicatePolicy::AutoDeduplicate);
-                                    let mut rdp_payloads: Vec<(String, Vec<u8>)> = Vec::new();
-                                    for path in &paths {
-                                        if let Ok(bytes) = std::fs::read(path) {
-                                            let fname = path
-                                                .file_name()
-                                                .map(|s| s.to_string_lossy().into_owned())
-                                                .unwrap_or_else(|| "imported.rdp".to_string());
-                                            rdp_payloads.push((fname, bytes));
-                                        }
-                                    }
-                                    match import_from_rdp_files(&rdp_payloads, &existing, pol) {
-                                        Ok(outcome) => {
-                                            if let Ok(rep) = this.state.vault.commit_import(outcome)
-                                            {
-                                                this.state.persist_vault_if_local();
-                                                this.state.import_modal = None;
-                                                this.state.push_toast(
-                                                    SemanticTone::Emerald,
-                                                    format!(
-                                                        ".rdp 批量导入完成：新增 {} 台主机",
-                                                        rep.imported_host_ids.len()
-                                                    ),
-                                                    None,
-                                                );
-                                            }
-                                        }
-                                        Err(err) => {
-                                            this.state.push_toast(
-                                                SemanticTone::Rose,
-                                                ".rdp 导入失败",
-                                                Some(err.to_string()),
-                                            );
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                            });
-                        }
-                    })
-                    .detach();
-                },
-                move |_w, cx| {
-                    e_cls.update(cx, |this, cx| {
-                        this.state.import_modal = None;
-                        cx.notify();
-                    });
-                },
-            ))
-        } else {
-            None
-        };
-
-        let proxy_modal_overlay = self.state.proxy_modal.as_ref().map(|pm| {
-            let e_k = me.clone();
-            let e_tls = me.clone();
-            let e_dns = me.clone();
-            let e_sk = me.clone();
-            let e_sv = me.clone();
-            let e_cl = me.clone();
-            render_proxy_editor_modal(
-                &theme,
-                pm,
-                ProxyModalInputs {
-                    name: &self.pm_name,
-                    host: &self.pm_host,
-                    port: &self.pm_port,
-                    username: &self.pm_user,
-                    secret: &self.pm_secret,
-                    ssh_fingerprint: &self.pm_ssh_fp,
-                    timeout_ms: &self.pm_timeout,
-                },
-                move |k, _w, cx| {
-                    e_k.update(cx, |this, cx| {
-                        if let Some(m) = &mut this.state.proxy_modal {
-                            m.kind = k;
-                            let dp = k.default_port();
-                            if dp > 0 {
-                                this.pm_port
-                                    .update(cx, |i, cx| i.set_value(dp.to_string(), cx));
-                            }
-                        }
-                        cx.notify();
-                    });
-                },
-                move |v, _w, cx| {
-                    e_tls.update(cx, |this, cx| {
-                        if let Some(m) = &mut this.state.proxy_modal {
-                            m.use_tls = v;
-                        }
-                        cx.notify();
-                    });
-                },
-                move |v, _w, cx| {
-                    e_dns.update(cx, |this, cx| {
-                        if let Some(m) = &mut this.state.proxy_modal {
-                            m.remote_dns = v;
-                        }
-                        cx.notify();
-                    });
-                },
-                move |v, _w, cx| {
-                    e_sk.update(cx, |this, cx| {
-                        if let Some(m) = &mut this.state.proxy_modal {
-                            m.ssh_use_private_key = v;
-                        }
-                        cx.notify();
-                    });
-                },
-                move |_w, cx| {
-                    e_sv.update(cx, |this, cx| this.save_proxy_modal(cx));
-                },
-                move |_w, cx| {
-                    e_cl.update(cx, |this, cx| {
-                        this.state.proxy_modal = None;
-                        this.pm_secret.update(cx, |i, cx| i.clear(cx));
-                        cx.notify();
-                    });
-                },
-            )
-        });
-
-        let tofu_overlay = self.state.pending_tofu_prompt.as_ref().map(|p| {
-            let e_ok = me.clone();
-            let e_no = me.clone();
-            render_tofu_cert_modal(
-                &theme,
-                p,
-                move |_w, cx| {
-                    e_ok.update(cx, |this, cx| this.trust_and_pin_tofu_cert(cx));
-                },
-                move |_w, cx| {
-                    e_no.update(cx, |this, cx| {
-                        this.state.pending_tofu_prompt = None;
-                        this.state.push_toast(
-                            SemanticTone::Amber,
-                            "已拒绝不信任的服务器证书",
-                            None,
-                        );
-                        cx.notify();
-                    });
-                },
-            )
-        });
-
-        let password_overlay = self.state.password_prompt.as_ref().map(|p| {
-            let hid = p.host_id;
-            let e_ok = me.clone();
-            let e_no = me.clone();
-            render_password_prompt_modal(
-                &theme,
-                p,
-                &self.ask_password_input,
-                move |w, cx| {
-                    e_ok.update(cx, |this, cx| {
-                        let pw = this
-                            .ask_password_input
-                            .update(cx, |i, cx| i.take_secret(cx));
-                        this.state.password_prompt = None;
-                        this.initiate_host_connection(hid, Some(pw), w, cx);
-                    });
-                },
-                move |_w, cx| {
-                    e_no.update(cx, |this, cx| {
-                        this.ask_password_input.update(cx, |i, cx| i.clear(cx));
-                        this.state.password_prompt = None;
-                        cx.notify();
-                    });
-                },
-            )
-        });
-
-        let conflict_overlay = if !self.state.sync_conflicts.is_empty() {
-            let e_res = me.clone();
-            let e_cls = me.clone();
-            Some(render_sync_conflict_modal(
-                &theme,
-                &self.state.sync_conflicts,
-                move |cid, strategy, _w, cx| {
-                    e_res.update(cx, |this, cx| {
-                        if let Some(pos) =
-                            this.state.sync_conflicts.iter().position(|c| c.id == cid)
-                        {
-                            let c = this.state.sync_conflicts.remove(pos);
-                            let _ = VaultSyncEngine::resolve_conflict(
-                                &mut this.state.vault,
-                                &c,
-                                strategy,
-                            );
-                            this.state.persist_vault_if_local();
-                            this.state.push_toast(
-                                SemanticTone::Emerald,
-                                "冲突条目已合并处理",
-                                None,
-                            );
-                        }
-                        cx.notify();
-                    });
-                },
-                move |_w, cx| {
-                    e_cls.update(cx, |this, cx| {
-                        this.state.sync_conflicts.clear();
-                        cx.notify();
-                    });
-                },
-            ))
-        } else {
-            None
-        };
-
-        let group_overlay = self
-            .state
-            .group_modal
-            .is_some()
-            .then(|| self.render_group_modal(&theme, cx));
-
-        let close_overlay = self
-            .state
-            .close_confirm_open
-            .then(|| self.render_close_confirm_modal(&theme, cx));
-
-        // 7. 右下角通知栈（外观工坊打开时自动左移避让）
-        let e_toast = me.clone();
-        let toasts_overlay = (!self.state.toasts.is_empty()).then(|| {
-            render_toast_stack(
-                &theme,
-                &self.state.toasts,
-                self.state.appearance_studio_open,
-                move |id, _w, cx| {
-                    e_toast.update(cx, |this, cx| {
-                        this.state.toasts.retain(|t| t.id != id);
-                        cx.notify();
-                    });
-                },
-            )
-        });
-
-        // 根容器：3 层液态玻璃合成管线 + 完整键盘动作监听
-        div()
-            .relative()
-            .size_full()
-            .font_family(theme.fonts.ui_family.clone())
-            .text_color(theme.text_primary)
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_action_open_palette))
-            .on_action(cx.listener(Self::on_action_focus_search))
-            .on_action(cx.listener(Self::on_action_lock_vault))
-            .on_action(cx.listener(Self::on_action_emergency_stop))
-            .on_action(cx.listener(Self::on_action_dismiss))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
-                // 兜底捕获 Ctrl+Alt+Pause（兼容某些键盘将 Pause 报告为 Break）
-                if ev.keystroke.modifiers.control
-                    && ev.keystroke.modifiers.alt
-                    && matches!(ev.keystroke.key.as_str(), "pause" | "break")
-                {
-                    this.trigger_emergency_stop_broadcast();
-                    cx.notify();
-                }
-            }))
-            // Layer 0 + Layer 1: 预模糊壁纸/光学渐变网格 + 自适应护眼暗角遮罩
-            .child(render_backdrop_layers(
-                &theme,
-                self.state.backdrop_image.clone(),
-                self.state.appearance.glass.fit,
-            ))
-            // Layer 2: 半透明液态玻璃外壳（38px 标题栏 + 224px 侧边栏 + 业务视图 + 底部日志抽屉）
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .bg(theme.shell_bg)
-                    .flex()
-                    .flex_col()
-                    .when(!is_fullscreen, |el| el.child(titlebar))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .flex()
-                            .when(!is_fullscreen, |el| el.child(sidebar))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().flex_1().min_h_0().w_full().child(active_view))
-                                    .when_some(log_drawer, |el, drawer| el.child(drawer)),
-                            ),
-                    ),
-            )
-            // 非阻塞右侧外观与皮肤工坊抽屉
-            .when_some(studio_overlay, |el, s| el.child(s))
-            // 右下角浮窗通知栈
-            .when_some(toasts_overlay, |el, t| el.child(t))
-            // 各类交互模态层
-            .when_some(host_modal_overlay, |el, m| el.child(m))
-            .when_some(import_modal_overlay, |el, m| el.child(m))
-            .when_some(group_overlay, |el, m| el.child(m))
-            .when_some(proxy_modal_overlay, |el, m| el.child(m))
-            .when_some(tofu_overlay, |el, m| el.child(m))
-            .when_some(password_overlay, |el, m| el.child(m))
-            .when_some(conflict_overlay, |el, m| el.child(m))
-            .when_some(close_overlay, |el, m| el.child(m))
-            .when_some(command_palette_overlay, |el, cp| el.child(cp))
-    }
-}
+#[path = "app_ui.rs"]
+mod ui_render;
 
 /// 将请求材质与暗黑状态同步到 GPUI `WindowBackgroundAppearance` 和 Win32 `DwmSetWindowAttribute`。
+///
+/// 关键防发灰与防冲突策略：
+/// - GPUI 0.2.2 的 `WindowBackgroundAppearance::Transparent` 会调用无模糊 `ACCENT_ENABLE_TRANSPARENTGRADIENT` 与 DWM 冲突，
+///   故先统一置 `Opaque`（`ACCENT_DISABLED`）；
+/// - 存在壁纸或内置光学渐变网格（`has_backdrop == true`）时保持 `Opaque` + `DWMSBT_NONE`，完全规避 Win32 预乘发灰；
+/// - 仅在无壁纸透出模式（`default` 皮肤）且 Win11 22H2+ 下叠加 `DwmExtendFrameIntoClientArea(-1)` + `DWMSBT_*`。
 pub fn apply_window_material_to_gpui(
     window: &Window,
     requested: WindowMaterial,
     is_dark: bool,
     reduced_transparency: bool,
+    has_backdrop: bool,
 ) {
-    let target = if reduced_transparency {
+    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+    let target = if reduced_transparency || has_backdrop {
         WindowMaterial::Solid
     } else {
         requested
     };
-    let effective = apply_main_window_material(target, is_dark);
-    let bg_app = match effective {
-        WindowMaterial::Solid => WindowBackgroundAppearance::Opaque,
-        WindowMaterial::Glass | WindowMaterial::Mica => WindowBackgroundAppearance::Transparent,
-    };
-    window.set_background_appearance(bg_app);
+    let _effective = apply_main_window_material(target, is_dark);
 }
 
 fn cycle_import_field_target(current: &ImportFieldTarget) -> ImportFieldTarget {
@@ -6078,14 +3512,17 @@ pub const fn main_window_title() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{PersistedDesktopPrefs, SortDirection};
+    use crate::state::{
+        PersistedDesktopPrefs, SecondaryModal, SortDirection, is_server_url_configured,
+    };
     use crate::ui::icons::contains_emoji;
-    use crate::views::proxies::proxy_kind_label;
+    use crate::views::modals::proxy_kind_label;
+    use crate::views::pairing_home::format_pairing_code_grouped;
 
     #[test]
     fn desktop_labels_and_commands_contain_zero_emoji() {
-        for &tab in NavTab::ALL {
-            assert!(!contains_emoji(tab.label_zh()));
+        for &modal in SecondaryModal::ALL {
+            assert!(!contains_emoji(modal.title_zh()));
         }
         for beh in [
             CloseBehavior::Ask,
@@ -6357,5 +3794,82 @@ mod tests {
             .expect("replay pull should succeed without network");
         assert_eq!(report.latest_cursor, 42);
         assert_eq!(mgr.sync_cursor(), 42);
+    }
+
+    #[test]
+    fn dual_state_home_pairing_code_and_liquid_glass_defaults_work() {
+        assert_eq!(format_pairing_code_grouped("482916"), "482 916");
+        assert_eq!(format_pairing_code_grouped(" 123456 "), "123 456");
+        assert!(!is_server_url_configured(""));
+        assert!(!is_server_url_configured("https://owncore.example.com"));
+        assert!(!is_server_url_configured("ftp://invalid.example"));
+        assert!(is_server_url_configured("https://rdp.mycorp.dev"));
+        assert!(is_server_url_configured("http://127.0.0.1:8080"));
+
+        let log_store = StructuredLogStore::new(32);
+        let dyn_svgs = DynamicSvgRegistry::new();
+        let mut state = DesktopState::initialize(log_store, dyn_svgs, false);
+
+        // 首帧默认进入极光琉璃液态玻璃皮肤（绝非空白平板），浮层不透明度强制 >= 0.95 防透字
+        let theme = state.resolve_theme();
+        assert!(theme.modal_surface.a >= 0.95);
+        assert_eq!(theme.titlebar_height_px, 40.0);
+
+        // 模拟进入已解锁 + 远程工作台 + 二级弹窗 + 下拉菜单后，一键锁定应彻底清零并退回状态 A 二维码主页
+        state.switch_runtime_mode(VaultRuntimeMode::GuestZeroDisk);
+        state.in_session_workspace = true;
+        state.active_modal = Some(SecondaryModal::Appearance);
+        state.open_menu = ToolbarMenu::MoreMenu;
+        state.lock_vault_and_clear_secrets("测试退回状态 A");
+        assert!(!state.vault.is_unlocked());
+        assert!(!state.in_session_workspace);
+        assert_eq!(state.active_modal, None);
+        assert_eq!(state.open_menu, ToolbarMenu::None);
+    }
+
+    #[test]
+    fn win10_keeps_liquid_glass_for_backdrop_skins_and_degrades_default_to_solid() {
+        let log_store = StructuredLogStore::new(32);
+        let dyn_svgs = DynamicSvgRegistry::new();
+        let mut state = DesktopState::initialize(log_store, dyn_svgs, false);
+
+        // 模拟 Windows 10（Build 19045，不支持 Win11 DWM SystemBackdrop）
+        state.dwm_support = crate::platform::DwmSupportInfo {
+            os_build: 19045,
+            supports_backdrop_material: false,
+            supports_dark_border: true,
+        };
+        state.appearance.window_material = WindowMaterial::Glass;
+
+        // 1. 内置光学液态玻璃皮肤（aurora-glass，has_backdrop == true）在 Win10 下保持真液态玻璃
+        state.appearance.active_skin_id = "aurora-glass".to_string();
+        state.appearance.theme_mode = ThemeMode::Light;
+        state.appearance.glass.glass_transparency = 20;
+        let light_dense = state.resolve_theme();
+        assert!(light_dense.has_backdrop);
+        assert_eq!(light_dense.effective_material, WindowMaterial::Glass);
+        assert!(light_dense.card_bg.a < 0.95);
+        assert!(light_dense.titlebar_bg.a < 0.90);
+        assert!(light_dense.specular_top.a > 0.70);
+        assert!(light_dense.modal_surface.a >= 0.95);
+
+        // 通透度滑块在 Win10 下仍应生效
+        state.appearance.glass.glass_transparency = 90;
+        let light_clear = state.resolve_theme();
+        assert!(light_clear.card_bg.a < light_dense.card_bg.a);
+
+        // 深色极光皮肤在 Win10 下同样保持通透暗琉璃
+        state.appearance.theme_mode = ThemeMode::Dark;
+        let dark_glass = state.resolve_theme();
+        assert!(dark_glass.has_backdrop);
+        assert_eq!(dark_glass.effective_material, WindowMaterial::Glass);
+        assert!(dark_glass.card_bg.a < 0.90);
+        assert!(dark_glass.modal_surface.a >= 0.95);
+
+        // 2. 无底图的 default 皮肤（has_backdrop == false）在 Win10 下优雅降级为 Solid
+        state.appearance.active_skin_id = "default".to_string();
+        let win10_default = state.resolve_theme();
+        assert!(!win10_default.has_backdrop);
+        assert_eq!(win10_default.effective_material, WindowMaterial::Solid);
     }
 }

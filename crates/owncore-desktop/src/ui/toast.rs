@@ -1,26 +1,23 @@
-//! 右下角浮窗通知栈（外观工坊打开时自动向左避让 432px，零 Emoji）。
+//! 右下角浮窗通知栈（高不透明度 >= 0.97 + 柔和投影，彻底杜绝底层透字，零 Emoji）。
 
 use gpui::{App, Div, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px};
 use owncore_skin::{ResolvedTheme, SemanticTone};
 
 use crate::state::ToastItem;
 use crate::ui::icons::{IconName, icon};
-use crate::ui::primitives::tone_colors;
+use crate::ui::primitives::{glass_floating_shadow, tone_colors};
 
-/// 渲染右下角浮窗通知栈。
+/// 渲染右下角高清晰浮窗通知栈。
 pub fn render_toast_stack(
     theme: &ResolvedTheme,
     toasts: &[ToastItem],
-    studio_open: bool,
     on_dismiss: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
-    let right_offset = if studio_open { px(440.0) } else { px(16.0) };
-
     let mut stack = div()
         .absolute()
-        .bottom(px(16.0))
-        .right(right_offset)
-        .w(px(340.0))
+        .bottom(px(36.0))
+        .right(px(16.0))
+        .w(px(336.0))
         .flex()
         .flex_col()
         .gap(px(8.0));
@@ -42,11 +39,13 @@ pub fn render_toast_stack(
             div()
                 .id(("toast-item", id as usize))
                 .w_full()
-                .p(px(11.0))
+                .flex_shrink_0()
+                .p(px(12.0))
                 .rounded(px(12.0))
                 .bg(theme.modal_surface)
                 .border_1()
                 .border_color(set.border)
+                .shadow(glass_floating_shadow(theme.is_dark))
                 .flex()
                 .items_start()
                 .justify_between()

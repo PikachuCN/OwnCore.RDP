@@ -1,4 +1,4 @@
-//! `Ctrl+K` 全局命令面板（检索主机、分组、代理、快捷动作与一键换肤 `切换皮肤：<名称>`，严格遵循隐私脱敏）。
+//! `Ctrl+K` 全局命令面板（检索主机、分组、代理、快捷动作、二级弹窗与一键换肤，严格遵循隐私脱敏与零透字高不透明度）。
 
 use gpui::{
     App, Div, Entity, FontWeight, MouseButton, SharedString, Stateful, Window, div, prelude::*, px,
@@ -7,23 +7,23 @@ use owncore_protocol::{mask_host, mask_if_private};
 use owncore_skin::{ResolvedTheme, SemanticTone};
 use uuid::Uuid;
 
-use crate::state::{DesktopState, NavTab};
+use crate::state::{DesktopState, SecondaryModal};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::primitives::{TabularNumsExt, badge};
+use crate::ui::primitives::{TabularNumsExt, badge, glass_floating_shadow};
 use crate::ui::text_input::TextInput;
 
 /// 命令面板可执行命令项。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteCommand {
-    Navigate(NavTab),
+    OpenWorkspace,
+    ReturnToHosts,
+    OpenModal(SecondaryModal),
     ConnectHost(Uuid),
     FilterGroup(Uuid),
     ProbeProxy(Uuid),
     SwitchSkin(String),
     TogglePrivacy,
     ToggleTheme,
-    OpenAppearanceStudio,
-    ToggleLogDrawer,
     LockVault,
     EmergencyStopBroadcast,
 }
@@ -54,82 +54,121 @@ pub fn build_palette_entries(state: &DesktopState, raw_query: &str) -> Vec<Palet
     };
 
     let mut out = Vec::new();
+    let unlocked = state.vault.is_unlocked();
 
-    // 1. 快捷操作与页面导航
-    let quick_actions = [
+    // 1. 快捷操作与二级弹窗
+    let mut quick_actions: Vec<(&'static str, &'static str, IconName, PaletteCommand)> = vec![
         (
-            "前往仪表盘",
-            "总览 KPI、快捷直连与 2FA 状态",
-            IconName::Home,
-            PaletteCommand::Navigate(NavTab::Dashboard),
-        ),
-        (
-            "前往服务器资产",
-            "主机表、分组管理、多选批量编辑与导入",
-            IconName::Server,
-            PaletteCommand::Navigate(NavTab::Hosts),
-        ),
-        (
-            "前往远程工作台",
-            "多标签页、实时网格监控墙与协议层群控",
-            IconName::Monitor,
-            PaletteCommand::Navigate(NavTab::Sessions),
-        ),
-        (
-            "前往代理中心",
-            "SOCKS5 / HTTP CONNECT / SSH 跳板机与探活",
-            IconName::Network,
-            PaletteCommand::Navigate(NavTab::Proxies),
-        ),
-        (
-            "前往安全与配对",
-            "二维码扫码配对、TOTP 解锁与 E2EE 同步",
-            IconName::ShieldCheck,
-            PaletteCommand::Navigate(NavTab::Security),
-        ),
-        (
-            "前往系统设置",
-            "全局 RDP 参数、自定义列、加密备份快照",
-            IconName::Settings,
-            PaletteCommand::Navigate(NavTab::Settings),
-        ),
-        (
-            "打开外观与皮肤工坊",
-            "壁纸模糊滑块、Win11 DWM 材质与皮肤插件库",
+            "外观与液态玻璃皮肤",
+            "明暗模式、Win11 材质、4 套内置光学皮肤与 ClashTest .zip 导入",
             IconName::Palette,
-            PaletteCommand::OpenAppearanceStudio,
+            PaletteCommand::OpenModal(SecondaryModal::Appearance),
         ),
         (
-            "切换隐私脱敏模式",
-            "隐藏所有 IP 地址、域名、端口与用户名",
-            IconName::EyeOff,
-            PaletteCommand::TogglePrivacy,
+            "服务端与控制面代理",
+            "配置 Vercel / 自托管服务端地址与控制面独立代理",
+            IconName::Globe,
+            PaletteCommand::OpenModal(SecondaryModal::ServerAndProxy),
         ),
         (
             "切换深色 / 浅色外观",
-            "实时切换工作台明暗视觉主题",
+            "实时切换液态玻璃明暗主题",
             IconName::Moon,
             PaletteCommand::ToggleTheme,
         ),
         (
-            "切换底部运行日志抽屉",
-            "查看实时脱敏结构化客户端运行日志",
+            "查看运行日志",
+            "查看脱敏结构化客户端运行日志",
             IconName::ScrollText,
-            PaletteCommand::ToggleLogDrawer,
-        ),
-        (
-            "立即锁定保险库",
-            "Ctrl+Shift+L 立即清零内存凭据与会话",
-            IconName::Lock,
-            PaletteCommand::LockVault,
-        ),
-        (
-            "紧急中止群控广播",
-            "Ctrl+Alt+Pause 停止群控并释放修饰键",
-            IconName::Broadcast,
-            PaletteCommand::EmergencyStopBroadcast,
+            PaletteCommand::OpenModal(SecondaryModal::Logs),
         ),
     ];
+
+    if unlocked {
+        quick_actions.extend([
+            (
+                "进入远程会话工作台",
+                "多标签页、实时监控墙、独立窗与协议层群控",
+                IconName::Monitor,
+                PaletteCommand::OpenWorkspace,
+            ),
+            (
+                "返回服务器列表",
+                "回到精简主机列表主界面",
+                IconName::Server,
+                PaletteCommand::ReturnToHosts,
+            ),
+            (
+                "代理服务器与控制面代理",
+                "SOCKS5 / HTTP CONNECT / SSH 跳板机与一键测速",
+                IconName::Network,
+                PaletteCommand::OpenModal(SecondaryModal::Proxies),
+            ),
+            (
+                "分组管理",
+                "新建、排序或编辑主机分组及安全/代理继承策略",
+                IconName::Folder,
+                PaletteCommand::OpenModal(SecondaryModal::Groups),
+            ),
+            (
+                "自定义列管理",
+                "自定义表格显示列与新增自定义字段",
+                IconName::Columns,
+                PaletteCommand::OpenModal(SecondaryModal::CustomColumns),
+            ),
+            (
+                "加密备份与快照还原",
+                "导出/还原 .ocbackup 与自动去重快照管理",
+                IconName::HardDrive,
+                PaletteCommand::OpenModal(SecondaryModal::Backups),
+            ),
+            (
+                "系统设置",
+                "全局默认 RDP 参数、闲置锁屏与托盘关闭策略",
+                IconName::Settings,
+                PaletteCommand::OpenModal(SecondaryModal::SystemSettings),
+            ),
+            (
+                "切换隐私脱敏模式",
+                "隐藏所有 IP 地址、域名、端口与用户名",
+                IconName::EyeOff,
+                PaletteCommand::TogglePrivacy,
+            ),
+            (
+                "二维码配对 / 切换运行模式",
+                "扫码配对审批或切换云端 2FA / 本地库 / 访客零落地",
+                IconName::QrCode,
+                PaletteCommand::OpenModal(SecondaryModal::PairingAndMode),
+            ),
+            (
+                "立即锁定保险库",
+                "Ctrl+Shift+L 清零内存凭据并返回二维码主页",
+                IconName::Lock,
+                PaletteCommand::LockVault,
+            ),
+            (
+                "紧急中止群控广播",
+                "Ctrl+Alt+Pause 停止群控并释放修饰键",
+                IconName::Broadcast,
+                PaletteCommand::EmergencyStopBroadcast,
+            ),
+        ]);
+    } else {
+        quick_actions.extend([
+            (
+                "TOTP 动态码解锁",
+                "输入账号名与 6 位 TOTP 动态码快速解锁",
+                IconName::Key,
+                PaletteCommand::OpenModal(SecondaryModal::TotpUnlock),
+            ),
+            (
+                "打开 / 新建本地离线库 (.ocdb)",
+                "使用主口令离线使用 Argon2id + AES-256-GCM 加密库",
+                IconName::HardDrive,
+                PaletteCommand::OpenModal(SecondaryModal::LocalVault),
+            ),
+        ]);
+    }
 
     for (title, subtitle, ic, cmd) in quick_actions {
         if matches(&format!("{title} {subtitle}")) {
@@ -214,7 +253,7 @@ pub fn build_palette_entries(state: &DesktopState, raw_query: &str) -> Vec<Palet
                 out.push(PaletteEntry {
                     group: "主机分组",
                     title: format!("筛选分组：{}", group.name),
-                    subtitle: "跳转服务器资产并仅显示该分组下主机".to_string(),
+                    subtitle: "回到服务器列表并仅显示该分组下主机".to_string(),
                     icon: IconName::Folder,
                     badge_text: None,
                     badge_tone: SemanticTone::Neutral,
@@ -268,18 +307,12 @@ pub fn render_command_palette(
         .command_palette_selected
         .min(entries.len().saturating_sub(1));
 
-    let mut list_box = div()
-        .id("cmd-palette-list")
-        .max_h(px(380.0))
-        .overflow_y_scroll()
-        .p(px(8.0))
-        .flex()
-        .flex_col()
-        .gap(px(2.0));
+    let mut list_inner = div().w_full().p(px(8.0)).flex().flex_col().gap(px(2.0));
 
     if entries.is_empty() {
-        list_box = list_box.child(
+        list_inner = list_inner.child(
             div()
+                .flex_shrink_0()
                 .py(px(28.0))
                 .text_center()
                 .text_size(px(12.5))
@@ -291,8 +324,9 @@ pub fn render_command_palette(
         for (idx, item) in entries.iter().enumerate() {
             if item.group != last_group {
                 last_group = item.group;
-                list_box = list_box.child(
+                list_inner = list_inner.child(
                     div()
+                        .flex_shrink_0()
                         .px(px(8.0))
                         .pt(px(6.0))
                         .pb(px(3.0))
@@ -308,10 +342,11 @@ pub fn render_command_palette(
             let cb = on_execute.clone();
             let hover_bg = theme.inset_bg_hover;
 
-            list_box = list_box.child(
+            list_inner = list_inner.child(
                 div()
                     .id(("cmd-item", idx))
                     .w_full()
+                    .flex_shrink_0()
                     .px(px(10.0))
                     .py(px(7.0))
                     .rounded(px(9.0))
@@ -381,19 +416,19 @@ pub fn render_command_palette(
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(76.0))
+        .pt(px(64.0))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             close_bg(window, cx);
         })
         .child(
             div()
                 .id("cmd-palette-card")
-                .w(px(580.0))
+                .w(px(540.0))
                 .rounded(px(theme.card_radius_px))
                 .bg(theme.modal_surface)
                 .border_1()
                 .border_color(theme.border_strong)
-                .overflow_hidden()
+                .shadow(glass_floating_shadow(theme.is_dark))
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -402,6 +437,7 @@ pub fn render_command_palette(
                 .child(
                     div()
                         .w_full()
+                        .flex_shrink_0()
                         .px(px(12.0))
                         .py(px(10.0))
                         .border_b_1()
@@ -424,10 +460,17 @@ pub fn render_command_palette(
                                 .child("ESC"),
                         ),
                 )
-                .child(list_box)
+                .child(
+                    div()
+                        .id("cmd-palette-list")
+                        .max_h(px(340.0))
+                        .overflow_y_scroll()
+                        .child(list_inner),
+                )
                 .child(
                     div()
                         .w_full()
+                        .flex_shrink_0()
                         .px(px(12.0))
                         .py(px(7.0))
                         .border_t_1()
@@ -437,7 +480,7 @@ pub fn render_command_palette(
                         .justify_between()
                         .text_size(px(10.5))
                         .text_color(theme.text_muted)
-                        .child("输入关键词检索主机、分组、代理或输入“切换皮肤”快速换肤")
+                        .child("输入关键词检索主机、分组、代理或输入「切换皮肤」快速换肤")
                         .child(
                             div()
                                 .tabular_nums()

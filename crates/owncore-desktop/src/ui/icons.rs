@@ -17,6 +17,7 @@ pub enum IconName {
     Activity,
     AlertTriangle,
     ArrowDown,
+    ArrowLeft,
     ArrowUp,
     Broadcast,
     Check,
@@ -43,10 +44,12 @@ pub enum IconName {
     LayoutGrid,
     Lock,
     Maximize2,
+    Menu,
     Minimize2,
     Minus,
     Monitor,
     Moon,
+    MoreHorizontal,
     Network,
     Palette,
     Pause,
@@ -82,6 +85,7 @@ impl IconName {
         Self::Activity,
         Self::AlertTriangle,
         Self::ArrowDown,
+        Self::ArrowLeft,
         Self::ArrowUp,
         Self::Broadcast,
         Self::Check,
@@ -108,10 +112,12 @@ impl IconName {
         Self::LayoutGrid,
         Self::Lock,
         Self::Maximize2,
+        Self::Menu,
         Self::Minimize2,
         Self::Minus,
         Self::Monitor,
         Self::Moon,
+        Self::MoreHorizontal,
         Self::Network,
         Self::Palette,
         Self::Pause,
@@ -148,6 +154,7 @@ impl IconName {
             Self::Activity => "icons/activity.svg",
             Self::AlertTriangle => "icons/alert-triangle.svg",
             Self::ArrowDown => "icons/arrow-down.svg",
+            Self::ArrowLeft => "icons/arrow-left.svg",
             Self::ArrowUp => "icons/arrow-up.svg",
             Self::Broadcast => "icons/broadcast.svg",
             Self::Check => "icons/check.svg",
@@ -174,10 +181,12 @@ impl IconName {
             Self::LayoutGrid => "icons/layout-grid.svg",
             Self::Lock => "icons/lock.svg",
             Self::Maximize2 => "icons/maximize-2.svg",
+            Self::Menu => "icons/menu.svg",
             Self::Minimize2 => "icons/minimize-2.svg",
             Self::Minus => "icons/minus.svg",
             Self::Monitor => "icons/monitor.svg",
             Self::Moon => "icons/moon.svg",
+            Self::MoreHorizontal => "icons/more-horizontal.svg",
             Self::Network => "icons/network.svg",
             Self::Palette => "icons/palette.svg",
             Self::Pause => "icons/pause.svg",
@@ -219,6 +228,7 @@ impl IconName {
                 r#"<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>"#
             }
             Self::ArrowDown => r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#,
+            Self::ArrowLeft => r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#,
             Self::ArrowUp => r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#,
             Self::Broadcast => {
                 r#"<path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>"#
@@ -289,6 +299,9 @@ impl IconName {
             Self::Maximize2 => {
                 r#"<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>"#
             }
+            Self::Menu => {
+                r#"<line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/>"#
+            }
             Self::Minimize2 => {
                 r#"<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/>"#
             }
@@ -297,6 +310,9 @@ impl IconName {
                 r#"<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#
             }
             Self::Moon => r#"<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>"#,
+            Self::MoreHorizontal => {
+                r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#
+            }
             Self::Network => {
                 r#"<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/>"#
             }

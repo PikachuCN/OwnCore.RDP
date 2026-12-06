@@ -1,10 +1,8 @@
-//! 服务器资产管理视图（复刻并升级 RemoteDesktopManager）：
-//! - 左侧分组管理栏（全部 / 未分组 / 自定义分组增删改排）；
-//! - 右侧 `uniform_list` 虚拟滚动高密度主机表（自定义列、3 态表头排序、同组上移/下移、5 色圆点标记、
-//!   可点击 `标签|https://...` URL 单元格、中键复制单元格、隐私脱敏、`Ctrl+F` 高亮检索、Shift 范围多选）；
-//! - 多选滑入式批量操作条：批量连接、**多选局部批量编辑（`（多个值）`，直接驱动 `BatchHostEditor`）**、
-//!   批量移分组 / 设标记 / 设代理 / 设安全等级 / 批量删除；
-//! - 主机新增/单机编辑/批量编辑弹窗 + 剪贴板正则双栏/CSV/`.rdp` 批量导入弹窗。
+//! 状态 B — 配对 / 解锁成功主页（RemoteDesktopManager 极简清爽风格）：
+//! - 顶部单行 `44px` 液态玻璃工具栏（连接/添加/编辑/删除 + 检索框 + 分组下拉 + 会话按钮 + 更多二级菜单）；
+//! - 可选多选批量条（仅勾选 >= 2 台时平滑显示，单行 `38px`，完整驱动 `BatchHostEditor`）；
+//! - 占满剩余视口的单一高通透液态玻璃 `uniform_list` 服务器列表（3 态排序、双击即连、中键复制、可点击 URL、隐私脱敏）；
+//! - 底部 `26px` 极简 RDM 状态栏 + 主机编辑/局部批量编辑弹窗 + 批量导入弹窗。
 
 use std::rc::Rc;
 
@@ -14,7 +12,7 @@ use gpui::{
 };
 use owncore_protocol::{
     BuiltInColumnKind, ColumnDef, CredentialSource, GroupEntry, HostEntry, HostMark, ProxyBinding,
-    SecurityTier, mask_host, mask_if_private, mask_username, parse_url_cell,
+    SecurityTier, VaultRuntimeMode, mask_host, mask_if_private, mask_username, parse_url_cell,
 };
 use owncore_skin::{ResolvedTheme, SemanticTone};
 use owncore_vault::{DuplicatePolicy, ImportFieldTarget, MULTI_VALUE_PLACEHOLDER};
@@ -22,47 +20,60 @@ use uuid::Uuid;
 
 use crate::platform::validate_safe_external_url;
 use crate::state::{
-    DesktopState, GroupFilter, HostModalMode, ImportSourceTab, SortDirection, format_unix_ts,
+    DesktopState, GroupFilter, HostModalMode, ImportSourceTab, SortDirection, ToolbarMenu,
+    format_unix_ts,
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::primitives::{
-    ButtonSize, ButtonVariant, CheckState, SegmentOption, SurfacePadding, SurfaceTone,
-    TabularNumsExt, badge, button, checkbox, empty_state, field_label, host_mark_color,
-    modal_shell, page_header, segmented_control, surface_card, toggle_switch,
+    ButtonSize, ButtonVariant, CheckState, SegmentOption, TabularNumsExt, badge, button, checkbox,
+    empty_state, field_label, glass_card_shadow, host_mark_color, modal_shell, segmented_control,
+    toggle_switch,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::{UiAction, UiCallback, UiCallback2};
 
-/// 服务器资产视图交互回调集合。
+/// 状态 B 主页（RDM 精简服务器列表）交互回调集合。
 pub struct HostsViewCallbacks {
-    pub on_select_group: UiCallback<GroupFilter>,
-    pub on_toggle_group_sidebar: UiAction,
-    pub on_open_group_modal: UiCallback<Option<Uuid>>,
-    pub on_delete_group: UiCallback<Uuid>,
-    pub on_move_group: UiCallback2<Uuid, i32>,
+    pub on_connect_selected: UiAction,
+    pub on_open_new_host: UiAction,
+    pub on_edit_selected: UiAction,
+    pub on_delete_selected: UiAction,
+    pub on_toggle_group_menu: UiAction,
+    pub on_open_sessions: UiAction,
+    pub on_toggle_sessions_menu: UiAction,
+    pub on_toggle_more_menu: UiAction,
     pub on_cycle_sort: UiCallback<String>,
     pub on_toggle_select_all: UiAction,
     pub on_toggle_select_host: UiCallback2<Uuid, bool>,
+    pub on_select_only_host: UiCallback<Uuid>,
     pub on_clear_selection: UiAction,
     pub on_connect_host: UiCallback<Uuid>,
-    pub on_batch_connect: UiAction,
-    pub on_open_new_host: UiAction,
     pub on_open_edit_host: UiCallback<Uuid>,
     pub on_open_batch_edit: UiAction,
-    pub on_move_host_order: UiCallback2<Uuid, i32>,
-    pub on_probe_host_port: UiCallback<Uuid>,
+    pub on_toggle_batch_move_menu: UiAction,
     pub on_batch_set_mark: UiCallback<Option<HostMark>>,
-    pub on_batch_set_tier: UiCallback<SecurityTier>,
-    pub on_batch_move_group: UiCallback<Option<Uuid>>,
-    pub on_batch_set_proxy: UiCallback<ProxyBinding>,
-    pub on_batch_delete: UiAction,
+    pub on_move_host_order: UiCallback2<Uuid, i32>,
     pub on_open_import_modal: UiAction,
+    pub on_sync_now: UiAction,
+    pub on_open_palette: UiAction,
     pub on_copy_cell_toast: UiCallback<String>,
     pub on_open_safe_url: UiCallback<String>,
-    pub on_open_security: UiAction,
 }
 
-/// 渲染服务器资产管理主视图。
+/// 根据紧凑 980px 窗口优化单列基础宽度，让常用默认列一屏完整呈现不拥挤。
+fn compact_col_width(col: &ColumnDef) -> f32 {
+    match col.built_in_kind {
+        Some(BuiltInColumnKind::Name) => 148.0,
+        Some(BuiltInColumnKind::HostAddress) => 162.0,
+        Some(BuiltInColumnKind::Username) => 104.0,
+        Some(BuiltInColumnKind::SecurityTier) => 92.0,
+        Some(BuiltInColumnKind::Proxy) => 94.0,
+        Some(BuiltInColumnKind::Notes) => 140.0,
+        _ => f32::from(col.width_px.clamp(84, 180)),
+    }
+}
+
+/// 渲染状态 B（已配对/已解锁）RemoteDesktopManager 极简液态玻璃主机工作台。
 pub fn render_hosts_view(
     theme: &ResolvedTheme,
     state: &DesktopState,
@@ -70,78 +81,33 @@ pub fn render_hosts_view(
     list_scroll: &UniformListScrollHandle,
     cb: HostsViewCallbacks,
 ) -> Stateful<Div> {
-    let unlocked = state.vault.is_unlocked();
-    let on_open_sec = cb.on_open_security;
-
-    if !unlocked {
-        return div()
-            .id("view-hosts-locked")
-            .size_full()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(page_header(
-                theme,
-                "服务器资产",
-                Some("请先解锁保险库以加载主机、分组、自定义列与 E2EE 凭据".into()),
-                Some("02".into()),
-                vec![],
-                vec![],
-            ))
-            .child(
-                surface_card(theme, SurfacePadding::Lg, SurfaceTone::Default).child(empty_state(
-                    theme,
-                    IconName::Lock,
-                    "资产库已锁定",
-                    "请前往「安全与配对」完成 2FA 解锁、打开本地离线库，或进入访客零落地模式。",
-                    Some(
-                        button(
-                            "hosts-locked-goto-sec",
-                            theme,
-                            "前往解锁",
-                            Some(IconName::Unlock),
-                            ButtonVariant::Accent,
-                            ButtonSize::Sm,
-                            false,
-                        )
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            on_open_sec(window, cx);
-                        })
-                        .into_any_element(),
-                    ),
-                )),
-            );
-    }
-
-    let on_select_group = Rc::new(cb.on_select_group);
-    let on_toggle_sidebar = cb.on_toggle_group_sidebar;
-    let on_open_group_modal = Rc::new(cb.on_open_group_modal);
-    let on_del_group = Rc::new(cb.on_delete_group);
-    let on_move_group = Rc::new(cb.on_move_group);
+    let on_conn_sel = cb.on_connect_selected;
+    let on_new_host = Rc::new(cb.on_open_new_host);
+    let on_edit_sel = cb.on_edit_selected;
+    let on_del_sel = cb.on_delete_selected;
+    let on_grp_menu = cb.on_toggle_group_menu;
+    let on_open_sess = cb.on_open_sessions;
+    let on_sess_menu = cb.on_toggle_sessions_menu;
+    let on_more_menu = cb.on_toggle_more_menu;
     let on_cycle_sort = Rc::new(cb.on_cycle_sort);
     let on_toggle_all = cb.on_toggle_select_all;
     let on_toggle_host = Rc::new(cb.on_toggle_select_host);
+    let on_select_only = Rc::new(cb.on_select_only_host);
     let on_clear_sel = cb.on_clear_selection;
     let on_connect = Rc::new(cb.on_connect_host);
-    let on_batch_connect = cb.on_batch_connect;
-    let on_new_host = cb.on_open_new_host;
     let on_edit_host = Rc::new(cb.on_open_edit_host);
     let on_batch_edit = cb.on_open_batch_edit;
-    let on_move_host = Rc::new(cb.on_move_host_order);
-    let on_probe_host = Rc::new(cb.on_probe_host_port);
+    let on_batch_move_menu = cb.on_toggle_batch_move_menu;
     let on_batch_mark = Rc::new(cb.on_batch_set_mark);
-    let on_batch_tier = Rc::new(cb.on_batch_set_tier);
-    let on_batch_move_grp = Rc::new(cb.on_batch_move_group);
-    let on_batch_proxy = Rc::new(cb.on_batch_set_proxy);
-    let on_batch_del = cb.on_batch_delete;
-    let on_open_import = cb.on_open_import_modal;
+    let on_move_host = Rc::new(cb.on_move_host_order);
+    let on_open_import = Rc::new(cb.on_open_import_modal);
+    let on_sync_now = cb.on_sync_now;
+    let on_open_palette = cb.on_open_palette;
     let on_copy_toast = Rc::new(cb.on_copy_cell_toast);
     let on_open_url = Rc::new(cb.on_open_safe_url);
 
     let all_hosts = state.vault.hosts_sorted().unwrap_or_default();
     let total_hosts = all_hosts.len();
-    let ungrouped_count = all_hosts.iter().filter(|h| h.group_id.is_none()).count();
     let mut groups: Vec<GroupEntry> = state
         .vault
         .groups()
@@ -160,256 +126,294 @@ pub fn render_hosts_view(
         .cloned()
         .collect();
 
-    // 顶部 Header
-    let header = page_header(
-        theme,
-        "服务器资产",
-        Some("支持分组继承、自定义列、中键复制单元格、可点击 URL、多选局部批量编辑（多个值）与正则/CSV/.rdp 导入".into()),
-        Some("02".into()),
-        vec![badge(
-            theme,
-            format!("{visible_count} / {total_hosts} 台主机"),
-            SemanticTone::Neutral,
-            false,
-        )
-        .into_any_element()],
-        vec![
-            button(
-                "hosts-btn-import",
-                theme,
-                "批量导入",
-                Some(IconName::Upload),
-                ButtonVariant::Secondary,
-                ButtonSize::Sm,
-                false,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                on_open_import(window, cx);
-            })
-            .into_any_element(),
-            button(
-                "hosts-btn-add",
-                theme,
-                "新增主机",
-                Some(IconName::Plus),
-                ButtonVariant::Accent,
-                ButtonSize::Sm,
-                false,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                on_new_host(window, cx);
-            })
-            .into_any_element(),
-        ],
-    );
-
-    // 左侧分组管理栏
-    let mut group_sidebar = div();
-    if !state.groups_sidebar_collapsed {
-        let hover_bg = theme.inset_bg_hover;
-        let sel_all = Rc::clone(&on_select_group);
-        let sel_ungroup = Rc::clone(&on_select_group);
-        let add_grp_cb = Rc::clone(&on_open_group_modal);
-
-        let mut grp_list = div()
-            .id("hosts-groups-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .child(group_item_row(
-                "grp-all",
-                theme,
-                "全部主机",
-                total_hosts,
-                state.group_filter == GroupFilter::All,
-                move |w, cx| sel_all(GroupFilter::All, w, cx),
-            ))
-            .child(group_item_row(
-                "grp-ungrouped",
-                theme,
-                "未分组",
-                ungrouped_count,
-                state.group_filter == GroupFilter::Ungrouped,
-                move |w, cx| sel_ungroup(GroupFilter::Ungrouped, w, cx),
-            ));
-
-        for (idx, grp) in groups.iter().enumerate() {
-            let gid = grp.id;
-            let cnt = all_hosts.iter().filter(|h| h.group_id == Some(gid)).count();
-            let active = state.group_filter == GroupFilter::Group(gid);
-            let sel_cb = Rc::clone(&on_select_group);
-            let edit_cb = Rc::clone(&on_open_group_modal);
-            let del_cb = Rc::clone(&on_del_group);
-            let up_cb = Rc::clone(&on_move_group);
-            let down_cb = Rc::clone(&on_move_group);
-
-            grp_list = grp_list.child(
-                div()
-                    .id(("grp-row", idx))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.0))
-                    .cursor_pointer()
-                    .when(active, |el| {
-                        el.bg(theme.row_selected)
-                            .border_1()
-                            .border_color(theme.accent.border)
-                    })
-                    .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        sel_cb(GroupFilter::Group(gid), window, cx);
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon(
-                                IconName::Folder,
-                                px(13.0),
-                                if active {
-                                    theme.accent.fg
-                                } else {
-                                    theme.text_muted
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_size(px(12.0))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(theme.text_primary)
-                                    .child(SharedString::from(grp.name.clone())),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme.fonts.mono_family.clone())
-                                    .tabular_nums()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_muted)
-                                    .child(cnt.to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .id(("grp-up", idx))
-                                    .p(px(2.0))
-                                    .rounded(px(4.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                        up_cb(gid, -1, w, cx);
-                                    })
-                                    .child(icon(IconName::ArrowUp, px(10.5), theme.text_muted)),
-                            )
-                            .child(
-                                div()
-                                    .id(("grp-dn", idx))
-                                    .p(px(2.0))
-                                    .rounded(px(4.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                        down_cb(gid, 1, w, cx);
-                                    })
-                                    .child(icon(IconName::ArrowDown, px(10.5), theme.text_muted)),
-                            )
-                            .child(
-                                div()
-                                    .id(("grp-edit", idx))
-                                    .p(px(2.0))
-                                    .rounded(px(4.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                        edit_cb(Some(gid), w, cx);
-                                    })
-                                    .child(icon(IconName::Edit, px(10.5), theme.text_muted)),
-                            )
-                            .child(
-                                div()
-                                    .id(("grp-del", idx))
-                                    .p(px(2.0))
-                                    .rounded(px(4.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                        del_cb(gid, w, cx);
-                                    })
-                                    .child(icon(IconName::Trash2, px(10.5), theme.rose.fg)),
-                            ),
-                    ),
-            );
-        }
-
-        group_sidebar = surface_card(theme, SurfacePadding::Sm, SurfaceTone::Default)
-            .w(px(216.0))
-            .h_full()
-            .flex_shrink_0()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_secondary)
-                            .child("资产分组"),
-                    )
-                    .child(
-                        button(
-                            "hosts-add-group",
-                            theme,
-                            "新建",
-                            Some(IconName::FolderPlus),
-                            ButtonVariant::Ghost,
-                            ButtonSize::Xs,
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, w, cx| {
-                                add_grp_cb(None, w, cx);
-                            },
-                        ),
-                    ),
-            )
-            .child(grp_list);
-    }
-
-    // 滑入式多选批量操作条
     let selected_count = state.selected_host_ids.len();
-    let mut batch_bar = div();
-    if selected_count > 0 {
-        let mut mark_dots = div().flex().items_center().gap(px(4.0));
+    let active_sessions = state
+        .sessions
+        .iter()
+        .filter(|s| s.state.is_active())
+        .count();
+    let total_sessions = state.sessions.len();
+
+    let group_filter_label: SharedString = match state.group_filter {
+        GroupFilter::All => "全部分组".into(),
+        GroupFilter::Ungrouped => "未分组".into(),
+        GroupFilter::Group(gid) => groups
+            .iter()
+            .find(|g| g.id == gid)
+            .map(|g| SharedString::from(g.name.clone()))
+            .unwrap_or_else(|| "全部分组".into()),
+    };
+
+    // ------------------------------------------------------------------------
+    // 1. 顶部单行 RDM 精简液态玻璃工具栏（44px）
+    // ------------------------------------------------------------------------
+    let add_toolbar_cb = Rc::clone(&on_new_host);
+    let can_act_selected = selected_count > 0;
+    let connect_btn_cb = Rc::new(on_conn_sel);
+    let connect_batch_cb = Rc::clone(&connect_btn_cb);
+
+    let toolbar = div()
+        .relative()
+        .flex_shrink_0()
+        .mx(px(12.0))
+        .mt(px(10.0))
+        .h(px(44.0))
+        .px(px(10.0))
+        .rounded(px(12.0))
+        .bg(theme.titlebar_bg)
+        .border_1()
+        .border_color(theme.border_hairline)
+        .shadow(glass_card_shadow(theme.is_dark))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        // 顶部 1px 镜面高光
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left(px(12.0))
+                .right(px(12.0))
+                .h(px(1.0))
+                .bg(theme.specular_top),
+        )
+        // 左侧高频主操作：连接 / 添加 / 编辑 / 删除
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    button(
+                        "rdm-tb-connect",
+                        theme,
+                        "连接",
+                        Some(IconName::Play),
+                        ButtonVariant::Accent,
+                        ButtonSize::Sm,
+                        !can_act_selected,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        if can_act_selected {
+                            connect_btn_cb(w, cx);
+                        }
+                    }),
+                )
+                .child(
+                    button(
+                        "rdm-tb-add",
+                        theme,
+                        "添加",
+                        Some(IconName::Plus),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        false,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        add_toolbar_cb(w, cx);
+                    }),
+                )
+                .child(
+                    button(
+                        "rdm-tb-edit",
+                        theme,
+                        "编辑",
+                        Some(IconName::Edit),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        !can_act_selected,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        if can_act_selected {
+                            on_edit_sel(w, cx);
+                        }
+                    }),
+                )
+                .child(
+                    button(
+                        "rdm-tb-delete",
+                        theme,
+                        "删除",
+                        Some(IconName::Trash2),
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        !can_act_selected,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        if can_act_selected {
+                            on_del_sel(w, cx);
+                        }
+                    }),
+                ),
+        )
+        // 中部：实时检索框 + 紧凑分组下拉筛选
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .max_w(px(360.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(icon(IconName::Search, px(13.5), theme.text_muted))
+                        .child(div().flex_1().min_w_0().child(search_input.clone())),
+                )
+                .child(
+                    button(
+                        "rdm-tb-group-filter",
+                        theme,
+                        group_filter_label,
+                        Some(IconName::ChevronDown),
+                        if state.open_menu == ToolbarMenu::GroupFilter
+                            || state.group_filter != GroupFilter::All
+                        {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        },
+                        ButtonSize::Sm,
+                        false,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        cx.stop_propagation();
+                        on_grp_menu(w, cx);
+                    }),
+                ),
+        )
+        // 右侧：会话 (N) + 更多 ▾
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("rdm-tb-sessions")
+                                .h(px(31.0))
+                                .px(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(if active_sessions > 0 {
+                                    theme.emerald.bg
+                                } else {
+                                    theme.inset_bg
+                                })
+                                .border_1()
+                                .border_color(if active_sessions > 0 {
+                                    theme.emerald.border
+                                } else {
+                                    theme.border_hairline
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    on_open_sess(w, cx);
+                                })
+                                .when(active_sessions > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded(px(99.0))
+                                            .bg(theme.emerald.fg),
+                                    )
+                                })
+                                .child(icon(
+                                    IconName::Monitor,
+                                    px(13.5),
+                                    if active_sessions > 0 {
+                                        theme.emerald.fg
+                                    } else {
+                                        theme.text_secondary
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .tabular_nums()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if active_sessions > 0 {
+                                            theme.emerald.fg
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .child(format!("会话 ({total_sessions})")),
+                                ),
+                        )
+                        .when(total_sessions > 0, |el| {
+                            el.child(
+                                button(
+                                    "rdm-tb-sessions-drop",
+                                    theme,
+                                    "",
+                                    Some(IconName::ChevronDown),
+                                    if state.open_menu == ToolbarMenu::SessionsMenu {
+                                        ButtonVariant::Secondary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    },
+                                    ButtonSize::Xs,
+                                    false,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        on_sess_menu(w, cx);
+                                    },
+                                ),
+                            )
+                        }),
+                )
+                .child(
+                    button(
+                        "rdm-tb-more",
+                        theme,
+                        "更多",
+                        Some(IconName::ChevronDown),
+                        if state.open_menu == ToolbarMenu::MoreMenu {
+                            ButtonVariant::Accent
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        ButtonSize::Sm,
+                        false,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        cx.stop_propagation();
+                        on_more_menu(w, cx);
+                    }),
+                ),
+        );
+
+    // ------------------------------------------------------------------------
+    // 2. 多选批量条（仅勾选 >= 2 台时平滑显示，单行 38px）
+    // ------------------------------------------------------------------------
+    let batch_bar = if selected_count >= 2 {
+        let mut mark_dots = div().flex().items_center().gap(px(5.0));
         for &mk in &HostMark::ALL {
             let cb_mk = Rc::clone(&on_batch_mark);
             mark_dots = mark_dots.child(
                 div()
                     .id(("batch-mark", usize::from(mk.index())))
-                    .w(px(14.0))
-                    .h(px(14.0))
+                    .w(px(13.0))
+                    .h(px(13.0))
                     .rounded(px(99.0))
                     .bg(host_mark_color(theme, mk))
                     .border_1()
@@ -436,222 +440,125 @@ pub fn render_hosts_view(
             }),
         );
 
-        let cb_tier_fast = Rc::clone(&on_batch_tier);
-        let cb_tier_strict = Rc::clone(&on_batch_tier);
-        let cb_proxy_dir = Rc::clone(&on_batch_proxy);
-        let cb_proxy_inh = Rc::clone(&on_batch_proxy);
-        let cb_move_ung = Rc::clone(&on_batch_move_grp);
-        let first_group = groups.first().map(|g| (g.id, g.name.clone()));
-        let cb_move_first = Rc::clone(&on_batch_move_grp);
-
-        batch_bar = div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(11.0))
-            .bg(theme.accent.bg)
-            .border_1()
-            .border_color(theme.accent.border)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(badge(
-                        theme,
-                        format!("已选 {selected_count} 台"),
-                        SemanticTone::Accent,
-                        true,
-                    ))
-                    .child(
-                        button(
-                            "batch-connect",
+        Some(
+            div()
+                .flex_shrink_0()
+                .mx(px(12.0))
+                .mt(px(8.0))
+                .h(px(38.0))
+                .px(px(12.0))
+                .rounded(px(10.0))
+                .bg(theme.card_bg)
+                .border_1()
+                .border_color(theme.accent.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(badge(
                             theme,
-                            "批量连接",
-                            Some(IconName::Play),
-                            ButtonVariant::Accent,
-                            ButtonSize::Xs,
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, w, cx| {
-                                on_batch_connect(w, cx);
-                            },
-                        ),
-                    )
-                    .child(
-                        button(
-                            "batch-edit",
-                            theme,
-                            "局部批量编辑",
-                            Some(IconName::Edit),
-                            ButtonVariant::Primary,
-                            ButtonSize::Xs,
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, w, cx| {
-                                on_batch_edit(w, cx);
-                            },
-                        ),
-                    )
-                    .child(mark_dots)
-                    .child(
-                        button(
-                            "batch-tier-strict",
-                            theme,
-                            "设高敏强审批",
-                            Some(IconName::ShieldAlert),
-                            ButtonVariant::Secondary,
-                            ButtonSize::Xs,
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, w, cx| {
-                                cb_tier_strict(SecurityTier::RequirePhoneApproval, w, cx);
-                            },
-                        ),
-                    )
-                    .child(
-                        button(
-                            "batch-tier-fast",
-                            theme,
-                            "设快连",
-                            None,
-                            ButtonVariant::Ghost,
-                            ButtonSize::Xs,
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, w, cx| {
-                                cb_tier_fast(SecurityTier::FastSession, w, cx);
-                            },
-                        ),
-                    )
-                    .child(
-                        button(
-                            "batch-proxy-inherit",
-                            theme,
-                            "代理继承",
-                            None,
-                            ButtonVariant::Ghost,
-                            ButtonSize::Xs,
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, w, cx| {
-                                cb_proxy_inh(ProxyBinding::Inherit, w, cx);
-                            },
-                        ),
-                    )
-                    .child(
-                        button(
-                            "batch-proxy-direct",
-                            theme,
-                            "代理直连",
-                            None,
-                            ButtonVariant::Ghost,
-                            ButtonSize::Xs,
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, w, cx| {
-                                cb_proxy_dir(ProxyBinding::Direct, w, cx);
-                            },
-                        ),
-                    )
-                    .when_some(first_group, |el, (gid, gname)| {
-                        el.child(
+                            format!("已选 {selected_count} 台"),
+                            SemanticTone::Accent,
+                            true,
+                        ))
+                        .child(
                             button(
-                                "batch-move-grp1",
+                                "batch-connect",
                                 theme,
-                                format!("移至:{gname}"),
-                                Some(IconName::Folder),
-                                ButtonVariant::Ghost,
+                                "批量连接",
+                                Some(IconName::Play),
+                                ButtonVariant::Accent,
                                 ButtonSize::Xs,
                                 false,
                             )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 move |_, w, cx| {
-                                    cb_move_first(Some(gid), w, cx);
+                                    connect_batch_cb(w, cx);
                                 },
                             ),
                         )
-                    })
-                    .child(
-                        button(
-                            "batch-move-ungrouped",
-                            theme,
-                            "移出分组",
-                            None,
-                            ButtonVariant::Ghost,
-                            ButtonSize::Xs,
-                            false,
+                        .child(
+                            button(
+                                "batch-edit",
+                                theme,
+                                "批量编辑 (多个值)",
+                                Some(IconName::Edit),
+                                ButtonVariant::Secondary,
+                                ButtonSize::Xs,
+                                false,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_, w, cx| {
+                                    on_batch_edit(w, cx);
+                                },
+                            ),
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, w, cx| {
-                                cb_move_ung(None, w, cx);
-                            },
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        button(
-                            "batch-delete",
-                            theme,
-                            "批量删除",
-                            Some(IconName::Trash2),
-                            ButtonVariant::Danger,
-                            ButtonSize::Xs,
-                            false,
+                        .child(
+                            button(
+                                "batch-move-grp-btn",
+                                theme,
+                                "移动分组",
+                                Some(IconName::ChevronDown),
+                                if state.open_menu == ToolbarMenu::BatchMoveGroup {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                ButtonSize::Xs,
+                                false,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    on_batch_move_menu(w, cx);
+                                },
+                            ),
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, w, cx| {
-                                on_batch_del(w, cx);
-                            },
+                        .child(
+                            div()
+                                .ml(px(4.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("设标记"),
+                                )
+                                .child(mark_dots),
                         ),
+                )
+                .child(
+                    button(
+                        "batch-clear-sel",
+                        theme,
+                        "取消全选",
+                        None,
+                        ButtonVariant::Ghost,
+                        ButtonSize::Xs,
+                        false,
                     )
-                    .child(
-                        button(
-                            "batch-clear-sel",
-                            theme,
-                            "取消选择",
-                            None,
-                            ButtonVariant::Ghost,
-                            ButtonSize::Xs,
-                            false,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, w, cx| {
-                                on_clear_sel(w, cx);
-                            },
-                        ),
-                    ),
-            );
-    }
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        on_clear_sel(w, cx);
+                    }),
+                ),
+        )
+    } else {
+        None
+    };
 
-    // 表格表头（三态全选框 + 3 态列排序）
+    // ------------------------------------------------------------------------
+    // 3. 主画布：单一高通透液态玻璃服务器列表
+    // ------------------------------------------------------------------------
     let selected_visible_count = visible_hosts
         .iter()
         .filter(|h| state.selected_host_ids.contains(&h.id))
@@ -664,17 +571,19 @@ pub fn render_hosts_view(
         CheckState::Indeterminate
     };
 
+    let last_col_idx = visible_cols.len().saturating_sub(1);
     let mut table_header = div()
         .w_full()
         .h(px(34.0))
-        .px(px(10.0))
-        .bg(theme.inset_bg)
+        .flex_shrink_0()
+        .px(px(12.0))
+        .bg(theme.card_subtle_bg)
         .border_b_1()
         .border_color(theme.border_hairline)
         .flex()
         .items_center()
         .gap(px(8.0))
-        .child(div().w(px(28.0)).flex_shrink_0().child(checkbox(
+        .child(div().w(px(24.0)).flex_shrink_0().child(checkbox(
             "hosts-select-all",
             theme,
             header_check_state,
@@ -689,47 +598,53 @@ pub fn render_hosts_view(
             .and_then(|(k, d)| (k == &col.key).then_some(*d));
         let col_key = col.key.clone();
         let sort_cb = Rc::clone(&on_cycle_sort);
+        let is_flex = cidx == last_col_idx;
+        let col_w = px(compact_col_width(col));
 
-        table_header = table_header.child(
-            div()
-                .id(("host-col-hdr", cidx))
-                .w(px(f32::from(col.width_px.max(84))))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                    sort_cb(col_key.clone(), w, cx);
-                })
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if sort_dir.is_some() {
-                            theme.accent.fg
-                        } else {
-                            theme.text_muted
-                        })
-                        .child(SharedString::from(col.name.clone())),
-                )
-                .when_some(sort_dir, |el, dir| {
-                    el.child(icon(
-                        match dir {
-                            SortDirection::Asc => IconName::ArrowUp,
-                            SortDirection::Desc => IconName::ArrowDown,
-                        },
-                        px(11.0),
-                        theme.accent.fg,
-                    ))
-                }),
-        );
+        let mut hdr = div()
+            .id(("host-col-hdr", cidx))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                sort_cb(col_key.clone(), w, cx);
+            })
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if sort_dir.is_some() {
+                        theme.accent.fg
+                    } else {
+                        theme.text_muted
+                    })
+                    .child(SharedString::from(col.name.clone())),
+            )
+            .when_some(sort_dir, |el, dir| {
+                el.child(icon(
+                    match dir {
+                        SortDirection::Asc => IconName::ArrowUp,
+                        SortDirection::Desc => IconName::ArrowDown,
+                    },
+                    px(11.0),
+                    theme.accent.fg,
+                ))
+            });
+
+        hdr = if is_flex {
+            hdr.flex_1().min_w(px(110.0))
+        } else {
+            hdr.w(col_w).flex_shrink_0()
+        };
+
+        table_header = table_header.child(hdr);
     }
 
     table_header = table_header.child(
         div()
-            .flex_1()
-            .min_w(px(138.0))
+            .w(px(124.0))
+            .flex_shrink_0()
             .text_right()
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
@@ -737,7 +652,6 @@ pub fn render_hosts_view(
             .child("操作"),
     );
 
-    // 虚拟滚动主机行（uniform_list）
     let theme_rows = theme.clone();
     let rows_data = Rc::new(visible_hosts);
     let cols_data = Rc::new(visible_cols);
@@ -754,470 +668,497 @@ pub fn render_hosts_view(
             .unwrap_or_default(),
     );
     let target_probes = Rc::new(state.target_probes.clone());
+    let can_cloud_sync = state.vault.user_id().is_some() && state.vault.session_token().is_some();
 
-    let table_body =
-        if visible_count == 0 {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(empty_state(
+    let table_body = if visible_count == 0 {
+        let add_empty_cb = Rc::clone(&on_new_host);
+        let imp_empty_cb = Rc::clone(&on_open_import);
+
+        let empty_actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .child(
+                button(
+                    "hosts-empty-add",
                     theme,
-                    IconName::Server,
-                    "当前分组或筛选条件下暂无主机",
-                    "可点击右上角「新增主机」或「批量导入」快速创建服务器资产。",
-                    None,
-                ))
-                .into_any_element()
-        } else {
-            let rows_ref = Rc::clone(&rows_data);
-            let cols_ref = Rc::clone(&cols_data);
-            let sel_ref = Rc::clone(&selected_set);
-            let grp_map = Rc::clone(&groups_lookup);
-            let prx_map = Rc::clone(&proxies_lookup);
-            let probe_map = Rc::clone(&target_probes);
+                    "添加第一台服务器",
+                    Some(IconName::Plus),
+                    ButtonVariant::Accent,
+                    ButtonSize::Sm,
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| add_empty_cb(w, cx)),
+            )
+            .child(
+                button(
+                    "hosts-empty-import",
+                    theme,
+                    "批量导入",
+                    Some(IconName::Upload),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| imp_empty_cb(w, cx)),
+            )
+            .when(can_cloud_sync, |el| {
+                el.child(
+                    button(
+                        "hosts-empty-sync",
+                        theme,
+                        "从云端同步",
+                        Some(IconName::RefreshCw),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        state.sync_busy,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| on_sync_now(w, cx)),
+                )
+            });
 
-            uniform_list(
-                "hosts-virtual-table",
-                visible_count,
-                move |range, _window, _cx| {
-                    range
-                        .map(|row_idx| {
-                            let host = &rows_ref[row_idx];
-                            let hid = host.id;
-                            let is_selected = sel_ref.contains(&hid);
-                            let highlighted = !query_lower.is_empty()
-                                && (host.name.to_ascii_lowercase().contains(&query_lower)
-                                    || host.host.to_ascii_lowercase().contains(&query_lower));
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(empty_state(
+                theme,
+                IconName::Server,
+                if total_hosts == 0 {
+                    "还没有可连接的远程服务器"
+                } else {
+                    "当前分组或搜索条件下无匹配主机"
+                },
+                if total_hosts == 0 {
+                    "添加服务器或从剪贴板、CSV、.rdp 批量导入；双击任意行即可发起原生 IronRDP 连接。"
+                } else {
+                    "尝试清空关键词或切换回「全部分组」查看所有主机。"
+                },
+                Some(empty_actions.into_any_element()),
+            ))
+            .into_any_element()
+    } else {
+        let rows_ref = Rc::clone(&rows_data);
+        let cols_ref = Rc::clone(&cols_data);
+        let sel_ref = Rc::clone(&selected_set);
+        let grp_map = Rc::clone(&groups_lookup);
+        let prx_map = Rc::clone(&proxies_lookup);
+        let probe_map = Rc::clone(&target_probes);
 
-                            let toggle_cb = Rc::clone(&on_toggle_host);
-                            let connect_row_cb = Rc::clone(&on_connect);
-                            let connect_btn_cb = Rc::clone(&on_connect);
-                            let edit_btn_cb = Rc::clone(&on_edit_host);
-                            let up_cb = Rc::clone(&on_move_host);
-                            let down_cb = Rc::clone(&on_move_host);
-                            let probe_cb = Rc::clone(&on_probe_host);
-                            let hover_bg = theme_rows.card_bg_hover;
+        uniform_list(
+            "hosts-virtual-table",
+            visible_count,
+            move |range, _window, _cx| {
+                let last_idx = cols_ref.len().saturating_sub(1);
+                range
+                    .map(|row_idx| {
+                        let host = &rows_ref[row_idx];
+                        let hid = host.id;
+                        let is_selected = sel_ref.contains(&hid);
+                        let highlighted = !query_lower.is_empty()
+                            && (host.name.to_ascii_lowercase().contains(&query_lower)
+                                || host.host.to_ascii_lowercase().contains(&query_lower));
 
-                            let mut row = div()
-                                .id(("host-row", row_idx))
-                                .w_full()
-                                .h(px(38.0))
-                                .px(px(10.0))
-                                .border_b_1()
-                                .border_color(theme_rows.border_subtle)
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .when(is_selected, |el| el.bg(theme_rows.row_selected))
-                                .when(!is_selected && highlighted, |el| {
-                                    el.bg(theme_rows.accent.bg)
-                                })
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    move |ev: &MouseDownEvent, w, cx| {
-                                        if ev.click_count >= 2 {
-                                            connect_row_cb(hid, w, cx);
-                                        }
-                                    },
-                                )
-                                .child(
+                        let toggle_cb = Rc::clone(&on_toggle_host);
+                        let sel_only_cb = Rc::clone(&on_select_only);
+                        let toggle_row_cb = Rc::clone(&on_toggle_host);
+                        let connect_row_cb = Rc::clone(&on_connect);
+                        let connect_btn_cb = Rc::clone(&on_connect);
+                        let edit_btn_cb = Rc::clone(&on_edit_host);
+                        let up_cb = Rc::clone(&on_move_host);
+                        let down_cb = Rc::clone(&on_move_host);
+                        let hover_bg = theme_rows.card_bg_hover;
+
+                        let mut row = div()
+                            .id(("host-row", row_idx))
+                            .w_full()
+                            .h(px(36.0))
+                            .px(px(12.0))
+                            .border_b_1()
+                            .border_color(theme_rows.border_subtle)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(is_selected, |el| el.bg(theme_rows.row_selected))
+                            .when(!is_selected && highlighted, |el| {
+                                el.bg(theme_rows.accent.bg)
+                            })
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, w, cx| {
+                                if ev.click_count >= 2 {
+                                    connect_row_cb(hid, w, cx);
+                                } else if ev.modifiers.shift || ev.modifiers.control {
+                                    toggle_row_cb(hid, ev.modifiers.shift, w, cx);
+                                } else {
+                                    sel_only_cb(hid, w, cx);
+                                }
+                            })
+                            .child(
+                                div()
+                                    .w(px(24.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(checkbox(
+                                        ("host-chk", row_idx),
+                                        &theme_rows,
+                                        if is_selected {
+                                            CheckState::Checked
+                                        } else {
+                                            CheckState::Unchecked
+                                        },
+                                        None,
+                                        move |shift, w, cx| toggle_cb(hid, shift, w, cx),
+                                    )),
+                            );
+
+                        for (cidx, col) in cols_ref.iter().enumerate() {
+                            let is_flex = cidx == last_idx;
+                            let cell_w = px(compact_col_width(col));
+                            let raw_val = render_host_cell_text(
+                                host,
+                                col,
+                                privacy,
+                                &grp_map,
+                                &prx_map,
+                                probe_map.get(&hid),
+                            );
+
+                            let url_cell = if col.built_in_kind.is_none()
+                                || matches!(col.built_in_kind, Some(BuiltInColumnKind::Notes))
+                            {
+                                parse_url_cell(&raw_val)
+                            } else {
+                                None
+                            };
+
+                            let copy_text = raw_val.clone();
+                            let copy_cb = Rc::clone(&on_copy_toast);
+
+                            let cell_inner =
+                                if matches!(col.built_in_kind, Some(BuiltInColumnKind::Name)) {
                                     div()
-                                        .w(px(28.0))
-                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .overflow_hidden()
+                                        .when_some(host.mark, |el, mk| {
+                                            el.child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(host_mark_color(&theme_rows, mk))
+                                                    .flex_shrink_0(),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme_rows.text_primary)
+                                                .child(SharedString::from(raw_val)),
+                                        )
+                                        .into_any_element()
+                                } else if matches!(
+                                    col.built_in_kind,
+                                    Some(BuiltInColumnKind::SecurityTier)
+                                ) {
+                                    div()
+                                        .child(badge(
+                                            &theme_rows,
+                                            raw_val,
+                                            match host.security_tier {
+                                                SecurityTier::FastSession => SemanticTone::Emerald,
+                                                SecurityTier::RequirePhoneApproval => {
+                                                    SemanticTone::Amber
+                                                }
+                                            },
+                                            true,
+                                        ))
+                                        .into_any_element()
+                                } else if let Some(link) = url_cell {
+                                    let url_open = link.url.clone();
+                                    let open_cb = Rc::clone(&on_open_url);
+                                    div()
+                                        .id(("host-url-cell", row_idx * 100 + cidx))
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .child(checkbox(
-                                            ("host-chk", row_idx),
-                                            &theme_rows,
-                                            if is_selected {
-                                                CheckState::Checked
-                                            } else {
-                                                CheckState::Unchecked
-                                            },
-                                            None,
-                                            move |shift, w, cx| toggle_cb(hid, shift, w, cx),
-                                        )),
-                                );
-
-                            for (cidx, col) in cols_ref.iter().enumerate() {
-                                let cell_w = px(f32::from(col.width_px.max(84)));
-                                let raw_val = render_host_cell_text(
-                                    host,
-                                    col,
-                                    privacy,
-                                    &grp_map,
-                                    &prx_map,
-                                    probe_map.get(&hid),
-                                );
-
-                                // 可点击 URL 单元格检测（仅针对备注或自定义列）
-                                let url_cell = if col.built_in_kind.is_none()
-                                    || matches!(col.built_in_kind, Some(BuiltInColumnKind::Notes))
-                                {
-                                    parse_url_cell(&raw_val)
-                                } else {
-                                    None
-                                };
-
-                                let copy_text = raw_val.clone();
-                                let copy_cb = Rc::clone(&on_copy_toast);
-
-                                let cell_inner =
-                                    if matches!(col.built_in_kind, Some(BuiltInColumnKind::Name)) {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .overflow_hidden()
-                                            .when_some(host.mark, |el, mk| {
-                                                el.child(
-                                                    div()
-                                                        .w(px(7.0))
-                                                        .h(px(7.0))
-                                                        .rounded(px(99.0))
-                                                        .bg(host_mark_color(&theme_rows, mk))
-                                                        .flex_shrink_0(),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme_rows.text_primary)
-                                                    .child(SharedString::from(raw_val)),
-                                            )
-                                            .into_any_element()
-                                    } else if matches!(
-                                        col.built_in_kind,
-                                        Some(BuiltInColumnKind::SecurityTier)
-                                    ) {
-                                        div()
-                                            .child(badge(
-                                                &theme_rows,
-                                                raw_val,
-                                                match host.security_tier {
-                                                    SecurityTier::FastSession => {
-                                                        SemanticTone::Emerald
-                                                    }
-                                                    SecurityTier::RequirePhoneApproval => {
-                                                        SemanticTone::Amber
-                                                    }
-                                                },
-                                                true,
-                                            ))
-                                            .into_any_element()
-                                    } else if let Some(link) = url_cell {
-                                        let url_open = link.url.clone();
-                                        let open_cb = Rc::clone(&on_open_url);
-                                        div()
-                                            .id(("host-url-cell", row_idx * 100 + cidx))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .cursor_pointer()
-                                            .text_size(px(12.0))
-                                            .text_color(theme_rows.accent.fg)
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                if let Some(safe) =
-                                                    validate_safe_external_url(&url_open)
-                                                {
-                                                    open_cb(safe, w, cx);
-                                                }
-                                            })
-                                            .child(icon(
-                                                IconName::ExternalLink,
-                                                px(11.0),
-                                                theme_rows.accent.fg,
-                                            ))
-                                            .child(SharedString::from(link.label))
-                                            .into_any_element()
-                                    } else {
-                                        let is_mono = matches!(
-                                            col.built_in_kind,
-                                            Some(
-                                                BuiltInColumnKind::HostAddress
-                                                    | BuiltInColumnKind::LastConnected
-                                                    | BuiltInColumnKind::SessionStatus
-                                            )
-                                        );
-                                        div()
-                                            .overflow_hidden()
-                                            .when(is_mono, |el| {
-                                                el.font_family(theme_rows.fonts.mono_family.clone())
-                                                    .tabular_nums()
-                                            })
-                                            .text_size(px(12.0))
-                                            .text_color(theme_rows.text_secondary)
-                                            .child(SharedString::from(raw_val))
-                                            .into_any_element()
-                                    };
-
-                                row = row.child(
-                                    div()
-                                        .id(("host-cell", row_idx * 100 + cidx))
-                                        .w(cell_w)
-                                        .flex_shrink_0()
-                                        .overflow_hidden()
-                                        // 中键单击快速复制单元格内容（复刻 RDM 标志性高效操作）
-                                        .on_mouse_down(MouseButton::Middle, move |_, w, cx| {
-                                            if !copy_text.is_empty() && copy_text != "--" {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_text.clone(),
-                                                ));
-                                                copy_cb(copy_text.clone(), w, cx);
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .text_color(theme_rows.accent.fg)
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(safe) =
+                                                validate_safe_external_url(&url_open)
+                                            {
+                                                open_cb(safe, w, cx);
                                             }
                                         })
-                                        .child(cell_inner),
-                                );
-                            }
-
-                            // 右侧行操作区（直连 / 探活 / 上移 / 下移 / 编辑）
-                            row =
-                                row.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(138.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(3.0))
-                                        .child(
-                                            button(
-                                                ("host-act-conn", row_idx),
-                                                &theme_rows,
-                                                "连接",
-                                                Some(IconName::Play),
-                                                ButtonVariant::Accent,
-                                                ButtonSize::Xs,
-                                                false,
-                                            )
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                connect_btn_cb(hid, w, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            button(
-                                                ("host-act-probe", row_idx),
-                                                &theme_rows,
-                                                "",
-                                                Some(IconName::Wifi),
-                                                ButtonVariant::Ghost,
-                                                ButtonSize::Xs,
-                                                false,
-                                            )
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                probe_cb(hid, w, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            button(
-                                                ("host-act-up", row_idx),
-                                                &theme_rows,
-                                                "",
-                                                Some(IconName::ArrowUp),
-                                                ButtonVariant::Ghost,
-                                                ButtonSize::Xs,
-                                                false,
-                                            )
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                up_cb(hid, -1, w, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            button(
-                                                ("host-act-dn", row_idx),
-                                                &theme_rows,
-                                                "",
-                                                Some(IconName::ArrowDown),
-                                                ButtonVariant::Ghost,
-                                                ButtonSize::Xs,
-                                                false,
-                                            )
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                down_cb(hid, 1, w, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            button(
-                                                ("host-act-edit", row_idx),
-                                                &theme_rows,
-                                                "",
-                                                Some(IconName::Edit),
-                                                ButtonVariant::Ghost,
-                                                ButtonSize::Xs,
-                                                false,
-                                            )
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                edit_btn_cb(hid, w, cx);
-                                            }),
-                                        ),
-                                );
-
-                            row
-                        })
-                        .collect()
-                },
-            )
-            .flex_1()
-            .track_scroll(list_scroll.clone())
-            .into_any_element()
-        };
-
-    // 右侧搜索工具条 + 主机表卡片
-    let table_card = surface_card(theme, SurfacePadding::None, SurfaceTone::Default)
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .child(
-            div()
-                .w_full()
-                .px(px(12.0))
-                .py(px(10.0))
-                .border_b_1()
-                .border_color(theme.border_hairline)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            button(
-                                "hosts-toggle-grp-pane",
-                                theme,
-                                if state.groups_sidebar_collapsed {
-                                    "展开分组"
+                                        .child(icon(
+                                            IconName::ExternalLink,
+                                            px(11.0),
+                                            theme_rows.accent.fg,
+                                        ))
+                                        .child(SharedString::from(link.label))
+                                        .into_any_element()
                                 } else {
-                                    "收起分组"
-                                },
-                                Some(IconName::Columns),
-                                ButtonVariant::Ghost,
-                                ButtonSize::Xs,
-                                false,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_, w, cx| {
-                                    on_toggle_sidebar(w, cx);
-                                },
-                            ),
-                        )
-                        .child(
+                                    let is_mono = matches!(
+                                        col.built_in_kind,
+                                        Some(
+                                            BuiltInColumnKind::HostAddress
+                                                | BuiltInColumnKind::LastConnected
+                                                | BuiltInColumnKind::SessionStatus
+                                        )
+                                    );
+                                    div()
+                                        .overflow_hidden()
+                                        .when(is_mono, |el| {
+                                            el.font_family(theme_rows.fonts.mono_family.clone())
+                                                .tabular_nums()
+                                        })
+                                        .text_size(px(12.0))
+                                        .text_color(theme_rows.text_secondary)
+                                        .child(SharedString::from(raw_val))
+                                        .into_any_element()
+                                };
+
+                            let mut cell = div()
+                                .id(("host-cell", row_idx * 100 + cidx))
+                                .overflow_hidden()
+                                .on_mouse_down(MouseButton::Middle, move |_, w, cx| {
+                                    if !copy_text.is_empty() && copy_text != "--" {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.clone(),
+                                        ));
+                                        copy_cb(copy_text.clone(), w, cx);
+                                    }
+                                })
+                                .child(cell_inner);
+
+                            cell = if is_flex {
+                                cell.flex_1().min_w(px(110.0))
+                            } else {
+                                cell.w(cell_w).flex_shrink_0()
+                            };
+
+                            row = row.child(cell);
+                        }
+
+                        // 右侧精简行操作区：连接 / 上移 / 下移 / 编辑
+                        row = row.child(
                             div()
-                                .w(px(280.0))
+                                .w(px(124.0))
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .child(icon(IconName::Search, px(13.5), theme.text_muted))
-                                .child(div().flex_1().child(search_input.clone())),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_muted)
-                        .child("双击直连 · 中键复制单元格 · Shift 范围多选"),
-                ),
+                                .justify_end()
+                                .gap(px(2.0))
+                                .child(
+                                    button(
+                                        ("host-act-conn", row_idx),
+                                        &theme_rows,
+                                        "连接",
+                                        Some(IconName::Play),
+                                        ButtonVariant::Accent,
+                                        ButtonSize::Xs,
+                                        false,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            connect_btn_cb(hid, w, cx);
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    button(
+                                        ("host-act-up", row_idx),
+                                        &theme_rows,
+                                        "",
+                                        Some(IconName::ArrowUp),
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Xs,
+                                        false,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            up_cb(hid, -1, w, cx);
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    button(
+                                        ("host-act-dn", row_idx),
+                                        &theme_rows,
+                                        "",
+                                        Some(IconName::ArrowDown),
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Xs,
+                                        false,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            down_cb(hid, 1, w, cx);
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    button(
+                                        ("host-act-edit", row_idx),
+                                        &theme_rows,
+                                        "",
+                                        Some(IconName::Edit),
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Xs,
+                                        false,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            edit_btn_cb(hid, w, cx);
+                                        },
+                                    ),
+                                ),
+                        );
+
+                        row
+                    })
+                    .collect()
+            },
+        )
+        .flex_1()
+        .track_scroll(list_scroll.clone())
+        .into_any_element()
+    };
+
+    let table_card = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .mx(px(12.0))
+        .my(px(8.0))
+        .rounded(px(theme.card_radius_px))
+        .bg(theme.card_bg)
+        .border_1()
+        .border_color(theme.border_hairline)
+        .shadow(glass_card_shadow(theme.is_dark))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left(px(14.0))
+                .right(px(14.0))
+                .h(px(1.0))
+                .bg(theme.specular_top),
         )
         .child(table_header)
         .child(table_body);
 
-    div()
-        .id("view-hosts")
-        .size_full()
-        .p(px(20.0))
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(header)
-        .when(selected_count > 0, |el| el.child(batch_bar))
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .gap(px(12.0))
-                .when(!state.groups_sidebar_collapsed, |el| {
-                    el.child(group_sidebar)
-                })
-                .child(table_card),
-        )
-}
+    // ------------------------------------------------------------------------
+    // 4. 底部 26px 极简 RDM 状态栏
+    // ------------------------------------------------------------------------
+    let proxy_summary = state
+        .vault
+        .settings()
+        .ok()
+        .and_then(|s| s.global_default_proxy_id)
+        .and_then(|pid| proxies_lookup.get(&pid).cloned())
+        .unwrap_or_else(|| "直连".to_string());
 
-fn group_item_row(
-    id: &'static str,
-    theme: &ResolvedTheme,
-    label: &'static str,
-    count: usize,
-    active: bool,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> gpui::Stateful<Div> {
-    let hover_bg = theme.inset_bg_hover;
-    div()
-        .id(id)
+    let mode_sync_text = match state.vault.mode() {
+        VaultRuntimeMode::CloudSession => {
+            if state.sync_busy {
+                "云端会话 · 同步中...".to_string()
+            } else if !state.sync_conflicts.is_empty() {
+                format!("云端会话 · {} 项冲突待裁决", state.sync_conflicts.len())
+            } else if state.vault.sync_cursor() > 0 {
+                format!("云端会话 · 已同步 #{}", state.vault.sync_cursor())
+            } else {
+                "云端会话 · 内存安全模式".to_string()
+            }
+        }
+        VaultRuntimeMode::LocalOffline => "本地离线加密库 (.ocdb)".to_string(),
+        VaultRuntimeMode::GuestZeroDisk => "访客零落地模式（禁止写盘）".to_string(),
+    };
+
+    let status_bar = div()
         .w_full()
-        .px(px(8.0))
-        .py(px(6.5))
-        .rounded(px(8.0))
+        .h(px(26.0))
+        .flex_shrink_0()
+        .px(px(14.0))
+        .bg(theme.titlebar_bg)
+        .border_t_1()
+        .border_color(theme.border_hairline)
         .flex()
         .items_center()
         .justify_between()
-        .cursor_pointer()
-        .when(active, |el| {
-            el.bg(theme.row_selected)
-                .border_1()
-                .border_color(theme.accent.border)
-        })
-        .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
-        .on_mouse_down(MouseButton::Left, move |_, w, cx| on_click(w, cx))
+        .text_size(px(11.0))
+        .text_color(theme.text_muted)
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .child(icon(
-                    IconName::Layers,
-                    px(13.0),
-                    if active {
-                        theme.accent.fg
-                    } else {
-                        theme.text_muted
-                    },
+                .gap(px(10.0))
+                .tabular_nums()
+                .child(format!(
+                    "共 {total_hosts} 台主机 · 已连接 {active_sessions} 台"
                 ))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(theme.text_primary)
-                        .child(label),
-                ),
+                .child(format!("默认代理：{proxy_summary}"))
+                .when(state.privacy_mode, |el| {
+                    el.child(
+                        div()
+                            .text_color(theme.amber.fg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("隐私脱敏已开启"),
+                    )
+                }),
         )
         .child(
             div()
-                .font_family(theme.fonts.mono_family.clone())
-                .tabular_nums()
-                .text_size(px(10.5))
-                .text_color(theme.text_muted)
-                .child(count.to_string()),
-        )
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(SharedString::from(mode_sync_text))
+                .child(
+                    div()
+                        .id("statusbar-ctrl-k")
+                        .cursor_pointer()
+                        .font_family(theme.fonts.mono_family.clone())
+                        .text_color(theme.text_secondary)
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| on_open_palette(w, cx))
+                        .child("Ctrl+K 快捷命令"),
+                ),
+        );
+
+    div()
+        .id("view-hosts")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(toolbar)
+        .when_some(batch_bar, |el, bar| el.child(bar))
+        .child(table_card)
+        .child(status_bar)
 }
 
 fn render_host_cell_text(
@@ -1332,8 +1273,8 @@ pub fn render_host_editor_modal(
 ) -> Stateful<Div> {
     let (title, subtitle, is_batch) = match mode {
         HostModalMode::Create => (
-            "新增 RDP 服务器".to_string(),
-            "凭据将按当前保险库模式经 AES-256-GCM 加密保护，绝不明文落盘".to_string(),
+            "添加 RDP 服务器".to_string(),
+            "凭据按当前保险库模式经 AES-256-GCM 加密保护，绝不明文落盘".to_string(),
             false,
         ),
         HostModalMode::EditSingle(_) => (
@@ -1342,7 +1283,7 @@ pub fn render_host_editor_modal(
             false,
         ),
         HostModalMode::BatchEdit { editor } => (
-            format!("局部批量编辑（已选 {} 台主机）", editor.target_ids().len()),
+            format!("批量编辑（已选 {} 台主机）", editor.target_ids().len()),
             format!(
                 "显示「{MULTI_VALUE_PLACEHOLDER}」的字段未修改时将原样保留各自原值；主机地址在多选模式下只读防误覆写"
             ),
@@ -1361,7 +1302,7 @@ pub fn render_host_editor_modal(
         .map(|m| m.values().cloned().collect())
         .unwrap_or_default();
 
-    let mut mark_row = div().flex().items_center().gap(px(8.0));
+    let mut mark_row = div().flex().flex_wrap().items_center().gap(px(6.0));
     let clear_mk = on_set_mark.clone();
     mark_row = mark_row.child(
         button(
@@ -1420,7 +1361,6 @@ pub fn render_host_editor_modal(
         );
     }
 
-    // 分组选择按钮条
     let mut group_chips = div().flex().flex_wrap().items_center().gap(px(5.0));
     let cb_g_none = on_set_group.clone();
     group_chips = group_chips.child(
@@ -1461,7 +1401,6 @@ pub fn render_host_editor_modal(
         );
     }
 
-    // 代理绑定选择条
     let mut proxy_chips = div().flex().flex_wrap().items_center().gap(px(5.0));
     let cb_p_inh = on_set_proxy.clone();
     let cb_p_dir = on_set_proxy.clone();
@@ -1528,11 +1467,14 @@ pub fn render_host_editor_modal(
 
     let fav = state.host_modal_favorite;
     let body = div()
+        .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(px(12.0))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .gap(px(10.0))
                 .child(
@@ -1546,7 +1488,7 @@ pub fn render_host_editor_modal(
                 )
                 .child(
                     div()
-                        .w(px(110.0))
+                        .w(px(104.0))
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -1556,12 +1498,13 @@ pub fn render_host_editor_modal(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
                 .child(field_label(
                     theme,
-                    "主机地址（IPv4 / IPv6 / 单段主机名 / 域名）",
+                    "主机地址（IPv4 / IPv6 / 主机名 / 域名）",
                     if is_batch {
                         Some("多选模式只读保护".into())
                     } else {
@@ -1572,6 +1515,7 @@ pub fn render_host_editor_modal(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .gap(px(10.0))
                 .child(
@@ -1585,7 +1529,7 @@ pub fn render_host_editor_modal(
                 )
                 .child(
                     div()
-                        .w(px(160.0))
+                        .w(px(156.0))
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -1595,6 +1539,7 @@ pub fn render_host_editor_modal(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -1607,6 +1552,7 @@ pub fn render_host_editor_modal(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1645,7 +1591,7 @@ pub fn render_host_editor_modal(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(theme.text_secondary)
-                                .child("置顶至总览收藏"),
+                                .child("收藏标记"),
                         )
                         .child(
                             toggle_switch("hm-fav", theme, fav, false)
@@ -1657,6 +1603,7 @@ pub fn render_host_editor_modal(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -1665,6 +1612,7 @@ pub fn render_host_editor_modal(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -1673,6 +1621,7 @@ pub fn render_host_editor_modal(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -1681,6 +1630,7 @@ pub fn render_host_editor_modal(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -1697,7 +1647,7 @@ pub fn render_host_editor_modal(
     modal_shell(
         "modal-host-editor",
         theme,
-        px(620.0),
+        px(580.0),
         title,
         Some(subtitle.into()),
         body,
@@ -1717,9 +1667,9 @@ pub fn render_host_editor_modal(
                 "hm-save",
                 theme,
                 if is_batch {
-                    "应用局部修改"
+                    "应用批量修改"
                 } else {
-                    "保存主机"
+                    "保存服务器"
                 },
                 Some(IconName::Check),
                 ButtonVariant::Accent,
@@ -1767,59 +1717,69 @@ pub fn render_import_modal(
     let use_regex = modal.find_replace.use_regex;
     let dedup = modal.duplicate_policy;
 
-    let mut content = div().flex().flex_col().gap(px(12.0)).child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(segmented_control(
-                "imp-tabs",
-                theme,
-                tab,
-                vec![
-                    SegmentOption {
-                        value: ImportSourceTab::ClipboardRegex,
-                        label: "剪贴板正则分列".into(),
-                        icon: Some(IconName::Clipboard),
-                    },
-                    SegmentOption {
-                        value: ImportSourceTab::CsvFile,
-                        label: "CSV 文件".into(),
-                        icon: Some(IconName::Columns),
-                    },
-                    SegmentOption {
-                        value: ImportSourceTab::RdpFiles,
-                        label: "微软 .rdp 文件".into(),
-                        icon: Some(IconName::Monitor),
-                    },
-                ],
-                move |t, w, cx| on_switch_tab(t, w, cx),
-            ))
-            .child(segmented_control(
-                "imp-dedup",
-                theme,
-                dedup,
-                vec![
-                    SegmentOption {
-                        value: DuplicatePolicy::AutoDeduplicate,
-                        label: "自动去重".into(),
-                        icon: None,
-                    },
-                    SegmentOption {
-                        value: DuplicatePolicy::ImportAll,
-                        label: "导入全部".into(),
-                        icon: None,
-                    },
-                ],
-                move |p, w, cx| on_toggle_dedup(p, w, cx),
-            )),
-    );
+    let mut content = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(segmented_control(
+                    "imp-tabs",
+                    theme,
+                    tab,
+                    vec![
+                        SegmentOption {
+                            value: ImportSourceTab::ClipboardRegex,
+                            label: "剪贴板正则分列".into(),
+                            icon: Some(IconName::Clipboard),
+                        },
+                        SegmentOption {
+                            value: ImportSourceTab::CsvFile,
+                            label: "CSV 文件".into(),
+                            icon: Some(IconName::Columns),
+                        },
+                        SegmentOption {
+                            value: ImportSourceTab::RdpFiles,
+                            label: "微软 .rdp 文件".into(),
+                            icon: Some(IconName::Monitor),
+                        },
+                    ],
+                    move |t, w, cx| on_switch_tab(t, w, cx),
+                ))
+                .child(segmented_control(
+                    "imp-dedup",
+                    theme,
+                    dedup,
+                    vec![
+                        SegmentOption {
+                            value: DuplicatePolicy::AutoDeduplicate,
+                            label: "自动去重".into(),
+                            icon: None,
+                        },
+                        SegmentOption {
+                            value: DuplicatePolicy::ImportAll,
+                            label: "导入全部".into(),
+                            icon: None,
+                        },
+                    ],
+                    move |p, w, cx| on_toggle_dedup(p, w, cx),
+                )),
+        );
 
     match tab {
         ImportSourceTab::ClipboardRegex => {
             content = content
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -1860,6 +1820,7 @@ pub fn render_import_modal(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -1903,6 +1864,7 @@ pub fn render_import_modal(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -1915,7 +1877,12 @@ pub fn render_import_modal(
                 );
 
             if let Some(preview) = &modal.preview {
-                let mut col_map_bar = div().flex().flex_wrap().items_center().gap(px(6.0));
+                let mut col_map_bar = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0));
                 for (col_idx, target) in modal.column_mapping.iter().enumerate() {
                     let cb_col = on_cycle_col_map.clone();
                     col_map_bar = col_map_bar.child(
@@ -1937,7 +1904,7 @@ pub fn render_import_modal(
                     );
                 }
 
-                let mut prev_rows = div().flex().flex_col().gap(px(3.0));
+                let mut prev_rows = div().flex_shrink_0().flex().flex_col().gap(px(3.0));
                 for row in preview.rows.iter().take(6) {
                     let line = row
                         .iter()
@@ -1946,6 +1913,7 @@ pub fn render_import_modal(
                         .join("  |  ");
                     prev_rows = prev_rows.child(
                         div()
+                            .flex_shrink_0()
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
@@ -1998,12 +1966,12 @@ pub fn render_import_modal(
                 theme,
                 IconName::Monitor,
                 "批量选择微软标准 .rdp 文件导入",
-                "支持同时多选多个 .rdp 文件，自动解析地址、端口、用户名、分辨率、色深与音频/剪贴板策略。",
+                "自动解析 full address、username、domain、desktopwidth/height、screen mode id 等参数（支持 UTF-8 与 UTF-16LE）。",
                 Some(
                     button(
                         "imp-pick-rdp",
                         theme,
-                        "选择 .rdp 文件（可多选）",
+                        "选择 .rdp 文件（支持多选）",
                         Some(IconName::Upload),
                         ButtonVariant::Accent,
                         ButtonSize::Sm,
@@ -2016,17 +1984,18 @@ pub fn render_import_modal(
         }
     }
 
-    if let Some(status) = &modal.last_status {
+    if let Some(st) = &modal.last_status {
         content = content.child(
             div()
-                .p(px(8.0))
+                .flex_shrink_0()
+                .p(px(9.0))
                 .rounded(px(8.0))
                 .bg(theme.emerald.bg)
                 .border_1()
                 .border_color(theme.emerald.border)
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .text_color(theme.emerald.fg)
-                .child(SharedString::from(status.clone())),
+                .child(SharedString::from(st.clone())),
         );
     }
 
@@ -2044,20 +2013,22 @@ pub fn render_import_modal(
         .on_mouse_down(MouseButton::Left, move |_, w, cx| close_btn(w, cx))
         .into_any_element(),
     ];
-
     if tab == ImportSourceTab::ClipboardRegex {
+        let can_commit = modal.preview.as_ref().is_some_and(|p| !p.rows.is_empty());
         footer.push(
             button(
-                "imp-commit-clip",
+                "imp-commit",
                 theme,
-                "确认导入预览主机",
+                "确认导入至服务器列表",
                 Some(IconName::Check),
                 ButtonVariant::Accent,
                 ButtonSize::Sm,
-                modal.preview.is_none(),
+                !can_commit,
             )
             .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                on_commit_clipboard(w, cx)
+                if can_commit {
+                    on_commit_clipboard(w, cx);
+                }
             })
             .into_any_element(),
         );
@@ -2066,28 +2037,28 @@ pub fn render_import_modal(
     modal_shell(
         "modal-batch-import",
         theme,
-        px(720.0),
+        px(680.0),
         "批量导入服务器资产",
-        Some("支持剪贴板正则预处理、RFC-4180 CSV 与微软标准 .rdp 配置文件".into()),
+        Some("支持剪贴板正则双栏预处理、RFC-4180 CSV 与微软标准 .rdp 批量导入".into()),
         content.into_any_element(),
         footer,
         on_close,
     )
 }
 
-fn format_import_target(t: &ImportFieldTarget) -> String {
+fn format_import_target(t: &ImportFieldTarget) -> &'static str {
     match t {
-        ImportFieldTarget::Ignore => "忽略".to_string(),
-        ImportFieldTarget::Name => "名称".to_string(),
-        ImportFieldTarget::Host => "主机地址".to_string(),
-        ImportFieldTarget::Port => "端口".to_string(),
-        ImportFieldTarget::Domain => "域".to_string(),
-        ImportFieldTarget::Username => "用户名".to_string(),
-        ImportFieldTarget::Password => "密码".to_string(),
-        ImportFieldTarget::Group => "分组".to_string(),
-        ImportFieldTarget::Notes => "备注".to_string(),
-        ImportFieldTarget::Tags => "标签".to_string(),
-        ImportFieldTarget::Resolution => "分辨率".to_string(),
-        ImportFieldTarget::CustomField(k) => format!("自定义:{k}"),
+        ImportFieldTarget::Ignore => "忽略",
+        ImportFieldTarget::Name => "名称",
+        ImportFieldTarget::Host => "主机",
+        ImportFieldTarget::Port => "端口",
+        ImportFieldTarget::Username => "用户名",
+        ImportFieldTarget::Password => "密码",
+        ImportFieldTarget::Domain => "域",
+        ImportFieldTarget::Group => "分组",
+        ImportFieldTarget::Notes => "备注",
+        ImportFieldTarget::Tags => "标签",
+        ImportFieldTarget::Resolution => "分辨率",
+        ImportFieldTarget::CustomField(_) => "自定义",
     }
 }

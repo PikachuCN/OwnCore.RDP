@@ -22,8 +22,8 @@ use owncore_protocol::{
 use owncore_proxy::{ProxyDialer, ProxySecretResolver, ResolvedSecret};
 use owncore_rdp::{FrameBuffer, FramePixelFormat, RdpError, RdpEvent, SessionManager};
 use owncore_skin::{
-    AppearanceSettings, BackdropCache, DEFAULT_SKIN_ID, EffectiveBackdrop, ResolvedTheme,
-    SkinDirWatcher, SkinManager, SkinSummary,
+    AppearanceSettings, BackdropCache, EffectiveBackdrop, ResolvedTheme, SkinDirWatcher,
+    SkinManager, SkinSummary,
 };
 use owncore_vault::{
     ActivePairingSession, BackupManager, BackupSnapshotMetadata, BatchHostEditor, ClaimedRdpTicket,
@@ -48,47 +48,84 @@ pub const DESKTOP_PREFS_REL_PATH: &str = "./data/desktop-prefs.json";
 /// 默认控制面服务端地址占位。
 pub const DEFAULT_CONTROL_PLANE_URL: &str = "https://owncore.example.com";
 
-/// 6 大核心业务导航页枚举。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum NavTab {
-    #[default]
-    Dashboard,
-    Hosts,
-    Sessions,
+/// 二级菜单收纳的居中功能弹窗枚举（同一时间最多打开一个主二级弹窗，保持界面极简清爽）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SecondaryModal {
+    TotpUnlock,
+    LocalVault,
+    ServerAndProxy,
+    PairingAndMode,
+    Groups,
+    CustomColumns,
     Proxies,
-    Security,
-    Settings,
+    Appearance,
+    Backups,
+    SystemSettings,
+    Logs,
 }
 
-impl NavTab {
+#[cfg(test)]
+impl SecondaryModal {
     pub const ALL: &'static [Self] = &[
-        Self::Dashboard,
-        Self::Hosts,
-        Self::Sessions,
+        Self::TotpUnlock,
+        Self::LocalVault,
+        Self::ServerAndProxy,
+        Self::PairingAndMode,
+        Self::Groups,
+        Self::CustomColumns,
         Self::Proxies,
-        Self::Security,
-        Self::Settings,
+        Self::Appearance,
+        Self::Backups,
+        Self::SystemSettings,
+        Self::Logs,
     ];
 
     #[must_use]
-    pub const fn label_zh(self) -> &'static str {
+    pub const fn title_zh(self) -> &'static str {
         match self {
-            Self::Dashboard => "仪表盘",
-            Self::Hosts => "服务器资产",
-            Self::Sessions => "远程工作台",
-            Self::Proxies => "代理中心",
-            Self::Security => "安全与配对",
-            Self::Settings => "系统设置",
+            Self::TotpUnlock => "TOTP 动态码解锁",
+            Self::LocalVault => "本地离线加密库",
+            Self::ServerAndProxy => "服务端与控制面代理",
+            Self::PairingAndMode => "二维码配对与运行模式",
+            Self::Groups => "分组管理",
+            Self::CustomColumns => "自定义列管理",
+            Self::Proxies => "代理服务器与控制面代理",
+            Self::Appearance => "外观与液态玻璃皮肤",
+            Self::Backups => "加密备份与快照还原",
+            Self::SystemSettings => "系统设置",
+            Self::Logs => "运行日志",
         }
     }
 }
 
-/// 外观工坊抽屉标签页。
+/// 顶栏与 RDM 工具栏下拉二级菜单状态（互斥展开，点击空白或 Esc 立即关闭）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolbarMenu {
+    #[default]
+    None,
+    TopMenu,
+    GroupFilter,
+    SessionsMenu,
+    MoreMenu,
+    BatchMoveGroup,
+}
+
+/// 外观弹窗标签页。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AppearanceStudioTab {
     #[default]
-    Wallpaper,
     Skins,
+    Wallpaper,
+}
+
+/// 校验控制面服务端地址是否已被用户有效配置（非空且非示例占位域名）。
+#[must_use]
+pub fn is_server_url_configured(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_CONTROL_PLANE_URL) {
+        return false;
+    }
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
 }
 
 /// 资产分组过滤条件。
@@ -506,6 +543,7 @@ impl PersistedDesktopPrefs {
 /// 当前扫码配对会话的 UI 只读展示元数据（避免异步心跳轮询时闪烁或阻塞主线程）。
 #[derive(Clone, Debug)]
 pub struct PairingDisplayMeta {
+    #[allow(dead_code)]
     pub pairing_id: String,
     pub verification_code: String,
     pub expires_at: i64,
@@ -532,18 +570,18 @@ pub struct DesktopState {
     pub effective_backdrop: EffectiveBackdrop,
     pub backdrop_image: Option<Arc<RenderImage>>,
 
-    // 导航与全局外壳 UI 状态
-    pub active_tab: NavTab,
+    // 极简双态外壳与二级菜单/弹窗状态
+    pub in_session_workspace: bool,
+    pub active_modal: Option<SecondaryModal>,
+    pub open_menu: ToolbarMenu,
     pub privacy_mode: bool,
     pub close_behavior: CloseBehavior,
     pub close_confirm_open: bool,
     pub command_palette_open: bool,
     pub command_palette_selected: usize,
-    pub appearance_studio_open: bool,
     pub appearance_studio_tab: AppearanceStudioTab,
     pub confirm_delete_skin_id: Option<String>,
     pub export_skin_expanded: bool,
-    pub log_drawer_open: bool,
     pub log_filter_level: Option<LogLevel>,
     pub toasts: Vec<ToastItem>,
     pub next_toast_id: u64,
@@ -555,6 +593,8 @@ pub struct DesktopState {
     pub backup_snapshots: Vec<BackupSnapshotMetadata>,
     pub control_plane_url: String,
     pub pairing_mode_request: PairingSessionMode,
+    pub pairing_connecting: bool,
+    pub pairing_last_error: Option<String>,
     pub active_pairing: Option<Arc<tokio::sync::Mutex<ActivePairingSession>>>,
     pub active_pairing_display: Option<PairingDisplayMeta>,
     pub claimed_ticket_ids: Arc<Mutex<HashSet<String>>>,
@@ -566,9 +606,8 @@ pub struct DesktopState {
     pub sync_conflicts: Vec<SyncConflict>,
     pub last_sync_note: Option<String>,
 
-    // 资产管理视图状态
+    // 资产列表视图状态（RDM 极简单一列表）
     pub group_filter: GroupFilter,
-    pub groups_sidebar_collapsed: bool,
     pub selected_host_ids: HashSet<Uuid>,
     pub last_selected_host_id: Option<Uuid>,
     pub host_sort: Option<(String, SortDirection)>,
@@ -677,17 +716,17 @@ impl DesktopState {
             window_focused: true,
             effective_backdrop: EffectiveBackdrop::None,
             backdrop_image: None,
-            active_tab: NavTab::Dashboard,
+            in_session_workspace: false,
+            active_modal: None,
+            open_menu: ToolbarMenu::None,
             privacy_mode: false,
             close_behavior: prefs.close_behavior,
             close_confirm_open: false,
             command_palette_open: false,
             command_palette_selected: 0,
-            appearance_studio_open: false,
-            appearance_studio_tab: AppearanceStudioTab::Wallpaper,
+            appearance_studio_tab: AppearanceStudioTab::Skins,
             confirm_delete_skin_id: None,
             export_skin_expanded: false,
-            log_drawer_open: false,
             log_filter_level: None,
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -697,6 +736,8 @@ impl DesktopState {
             backup_snapshots,
             control_plane_url: prefs.control_plane_url,
             pairing_mode_request: PairingSessionMode::FastSession,
+            pairing_connecting: false,
+            pairing_last_error: None,
             active_pairing: None,
             active_pairing_display: None,
             claimed_ticket_ids: Arc::new(Mutex::new(HashSet::new())),
@@ -708,7 +749,6 @@ impl DesktopState {
             sync_conflicts: Vec::new(),
             last_sync_note: None,
             group_filter: GroupFilter::All,
-            groups_sidebar_collapsed: false,
             selected_host_ids: HashSet::new(),
             last_selected_host_id: None,
             host_sort: None,
@@ -743,12 +783,23 @@ impl DesktopState {
     }
 
     /// 结合系统深浅模式、Win11 DWM 支持与当前激活皮肤生成完整 `ResolvedTheme`。
+    ///
+    /// 关键策略：仅当当前皮肤无进程内光学渐变/壁纸（`!has_backdrop`，即 `default` 透出桌面模式）时，
+    /// 才按 Win10 DWM 能力降级为 `Solid`；内置光学液态玻璃皮肤（`aurora-glass` 等）与自定义壁纸皮肤
+    /// 均在进程内 GPU 渲染柔光背景，故在 Win10 / Win11 全平台上完整保留磨砂玻璃、1px 镜面高光与通透度滑块。
     #[must_use]
     pub fn resolve_theme(&self) -> ResolvedTheme {
         let mut effective_settings = self.appearance.clone();
-        effective_settings.window_material = self
-            .dwm_support
-            .effective_material(effective_settings.window_material);
+        let is_dark = self.is_dark();
+        let has_backdrop = self
+            .skin_manager
+            .resolve_effective_backdrop(&effective_settings, is_dark)
+            .is_active();
+        if !has_backdrop {
+            effective_settings.window_material = self
+                .dwm_support
+                .effective_material(effective_settings.window_material);
+        }
         self.skin_manager.resolve_theme(
             &effective_settings,
             self.system_is_dark,
@@ -839,10 +890,15 @@ impl DesktopState {
         }
     }
 
-    /// 立即锁定保险库并清零全部敏感内存、凭据缓存、配对二维码与选中状态。
+    /// 立即锁定保险库并清零全部敏感内存、凭据缓存、配对二维码与选中状态，自动退回状态 A 二维码主页。
     pub fn lock_vault_and_clear_secrets(&mut self, reason: &str) {
         self.vault.lock();
         self.secret_resolver.clear();
+        self.in_session_workspace = false;
+        self.active_modal = None;
+        self.open_menu = ToolbarMenu::None;
+        self.pairing_connecting = false;
+        self.pairing_last_error = None;
         self.active_pairing = None;
         self.active_pairing_display = None;
         self.claimed_ticket_ids.lock().clear();
@@ -1073,9 +1129,10 @@ impl DesktopState {
             .map_err(|e| e.to_string())
     }
 
-    /// 重置当前激活皮肤至 `default`。
+    /// 重置当前激活皮肤至默认液态玻璃皮肤（`aurora-glass`）。
+    #[allow(dead_code)]
     pub fn reset_skin_to_default(&mut self) {
-        self.appearance.active_skin_id = DEFAULT_SKIN_ID.to_string();
+        self.appearance.active_skin_id = AppearanceSettings::default().active_skin_id;
         self.recompute_backdrop_image();
         self.save_desktop_prefs();
     }

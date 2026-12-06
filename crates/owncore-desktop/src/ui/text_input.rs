@@ -543,6 +543,7 @@ impl Render for TextInput {
             .relative()
             .w_full()
             .min_h(min_h)
+            .flex_shrink_0()
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(theme.control_radius_px))

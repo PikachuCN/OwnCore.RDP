@@ -24,8 +24,12 @@ pub fn render_backdrop_layers(
         .when_some(backdrop_image, |el, image| {
             el.child(img(image).size_full().object_fit(object_fit))
         })
-        // Layer 1: 护眼暗角/浅色遮罩（scrimOpacity 0..85%）
+        // Layer 1: 护眼暗角/浅色遮罩（scrimOpacity）或无壁纸透出模式下的冷白/深暗底釉（防止浅色发灰）
         .when(theme.has_backdrop, |el| {
             el.child(div().absolute().inset_0().bg(theme.scrim_overlay))
         })
+        .when(
+            !theme.has_backdrop && theme.effective_material.is_translucent(),
+            |el| el.child(div().absolute().inset_0().bg(theme.shell_bg)),
+        )
 }

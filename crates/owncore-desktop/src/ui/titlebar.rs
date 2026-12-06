@@ -1,43 +1,44 @@
-//! 38px 无边框自绘标题栏（拖拽区、品牌图标、版本胶囊、2FA/运行态胶囊、失焦镜面高光调暗与原生三键）。
+//! 40px 极简液态玻璃无边框标题栏：
+//! 左侧：几何品牌标 + `OwnCore.RDP` + 单枚精简状态胶囊；
+//! 右侧：一键明暗切换图标按钮 + `菜单` 二级菜单按钮 + 原生最小化/最大化/关闭三键。
 
 use gpui::{App, Div, FontWeight, MouseButton, Window, WindowControlArea, div, prelude::*, px};
 use owncore_protocol::VaultRuntimeMode;
 use owncore_skin::{ResolvedTheme, SemanticTone};
 
 use crate::platform::toggle_main_window_maximize;
-use crate::state::{DesktopState, format_countdown};
+use crate::state::{DesktopState, ToolbarMenu, format_countdown};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::primitives::badge;
+use crate::ui::primitives::{ButtonSize, ButtonVariant, badge, button};
 
-/// 渲染 38px 无边框自绘标题栏。
+/// 渲染 40px 唯一常驻液态玻璃无边框标题栏。
+#[allow(clippy::too_many_arguments)]
 pub fn render_titlebar(
     theme: &ResolvedTheme,
     state: &DesktopState,
     window: &Window,
-    on_open_security: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_theme: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_top_menu: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_sessions: impl Fn(&mut Window, &mut App) + 'static,
     on_request_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Div {
-    let active_sessions = state
-        .sessions
-        .iter()
-        .filter(|s| s.state.is_active())
-        .count();
-
-    let (mode_label, mode_tone) = match state.vault.mode() {
-        VaultRuntimeMode::CloudSession => ("云端会话", SemanticTone::Accent),
-        VaultRuntimeMode::LocalOffline => ("本地加密库", SemanticTone::Emerald),
-        VaultRuntimeMode::GuestZeroDisk => ("访客零落地", SemanticTone::Amber),
-    };
-
-    let (auth_label, auth_tone) = if !state.vault.is_unlocked() {
-        ("已锁定".to_string(), SemanticTone::Rose)
-    } else if let Some(rem) = state.session_remaining_secs() {
-        (
-            format!("2FA {}", format_countdown(rem)),
-            SemanticTone::Emerald,
-        )
+    let (status_label, status_tone) = if !state.vault.is_unlocked() {
+        ("等待扫码配对".to_string(), SemanticTone::Amber)
     } else {
-        ("已解锁".to_string(), SemanticTone::Emerald)
+        match state.vault.mode() {
+            VaultRuntimeMode::CloudSession => {
+                if let Some(rem) = state.session_remaining_secs() {
+                    (
+                        format!("已配对 · {}", format_countdown(rem)),
+                        SemanticTone::Emerald,
+                    )
+                } else {
+                    ("已配对".to_string(), SemanticTone::Emerald)
+                }
+            }
+            VaultRuntimeMode::LocalOffline => ("本地离线库".to_string(), SemanticTone::Accent),
+            VaultRuntimeMode::GuestZeroDisk => ("访客零落地".to_string(), SemanticTone::Violet),
+        }
     };
 
     let is_max = window.is_maximized();
@@ -56,7 +57,7 @@ pub fn render_titlebar(
         .flex()
         .items_center()
         .justify_between()
-        // 顶部 1px 镜面高光（窗口失焦时随 `ResolvedTheme::specular_titlebar` 自动调暗）
+        // 顶部 1px 镜面高光（失焦自动调暗）
         .child(
             div()
                 .absolute()
@@ -66,26 +67,27 @@ pub fn render_titlebar(
                 .h(px(1.0))
                 .bg(theme.specular_titlebar),
         )
-        // 左侧品牌 + 拖拽区域
+        // 左侧品牌 + 单枚状态胶囊 + 窗口拖拽区
         .child(
             div()
                 .id("titlebar-drag-region")
                 .flex_1()
                 .h_full()
-                .px(px(12.0))
+                .px(px(14.0))
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(9.0))
                 .window_control_area(WindowControlArea::Drag)
                 .child(
                     div()
                         .w(px(22.0))
                         .h(px(22.0))
-                        .rounded(px(6.5))
+                        .rounded(px(7.0))
                         .bg(theme.accent.solid_fill)
                         .flex()
                         .items_center()
                         .justify_center()
+                        .flex_shrink_0()
                         .child(icon(
                             IconName::ShieldCheck,
                             px(13.0),
@@ -94,53 +96,78 @@ pub fn render_titlebar(
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .child("OwnCore.RDP"),
                 )
-                .child(badge(
-                    theme,
-                    format!("v{}", env!("CARGO_PKG_VERSION")),
-                    SemanticTone::Neutral,
-                    false,
-                ))
-                .child(badge(theme, mode_label, mode_tone, true))
-                .when(active_sessions > 0, |el| {
-                    el.child(badge(
-                        theme,
-                        format!("活跃会话 {active_sessions}"),
-                        SemanticTone::Violet,
-                        true,
-                    ))
-                })
+                .child(badge(theme, status_label, status_tone, true))
                 .when(state.broadcast_state.active, |el| {
-                    el.child(badge(
-                        theme,
-                        "群控广播中 (Ctrl+Alt+Pause 熔断)",
-                        SemanticTone::Rose,
-                        true,
-                    ))
-                })
-                .when(state.privacy_mode, |el| {
-                    el.child(badge(theme, "隐私脱敏", SemanticTone::Amber, false))
+                    el.child(
+                        div()
+                            .id("titlebar-bcast-pill")
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                on_open_sessions(w, cx);
+                            })
+                            .child(badge(
+                                theme,
+                                "群控广播中 (Ctrl+Alt+Pause)",
+                                SemanticTone::Rose,
+                                true,
+                            )),
+                    )
                 }),
         )
-        // 右侧 2FA 胶囊与原生窗口三键
+        // 右侧明暗切换 + 菜单入口 + 原生三键
         .child(
             div()
                 .h_full()
                 .flex()
                 .items_center()
+                .gap(px(4.0))
                 .child(
-                    div()
-                        .id("titlebar-2fa-pill")
-                        .mr(px(8.0))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            on_open_security(window, cx);
-                        })
-                        .child(badge(theme, auth_label, auth_tone, true)),
+                    button(
+                        "titlebar-theme-toggle",
+                        theme,
+                        "",
+                        Some(if theme.is_dark {
+                            IconName::Sun
+                        } else {
+                            IconName::Moon
+                        }),
+                        ButtonVariant::Ghost,
+                        ButtonSize::Xs,
+                        false,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        cx.stop_propagation();
+                        on_toggle_theme(w, cx);
+                    }),
+                )
+                .child(
+                    div().mr(px(6.0)).child(
+                        button(
+                            "titlebar-menu-btn",
+                            theme,
+                            "菜单",
+                            Some(IconName::Menu),
+                            if state.open_menu == ToolbarMenu::TopMenu {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Ghost
+                            },
+                            ButtonSize::Xs,
+                            false,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, w, cx| {
+                                cx.stop_propagation();
+                                on_toggle_top_menu(w, cx);
+                            },
+                        ),
+                    ),
                 )
                 // 最小化
                 .child(

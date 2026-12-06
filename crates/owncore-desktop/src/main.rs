@@ -5,7 +5,7 @@
 //! 2. 获取 Windows 单实例互斥锁（若已有实例运行则唤醒既有窗口后立即退出）；
 //! 3. 初始化零写盘结构化内存环形日志收集层（供底部日志抽屉检索，绝不记录凭据）；
 //! 4. 挂载零外部文件 Lucide SVG 图标与动态二维码 `OwnCoreAssetSource`；
-//! 5. 注册全局快捷键并以 38px 无边框液态玻璃窗口启动 `OwnCoreApp`。
+//! 5. 注册全局快捷键并以 40px 无边框液态玻璃窗口（980x640）启动 `OwnCoreApp`。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -69,22 +69,18 @@ fn main() {
         .run(move |cx: &mut App| {
             register_global_keybindings(cx);
 
-            let bounds = Bounds::centered(None, size(px(1340.0), px(840.0)), cx);
-            let dwm = query_dwm_support();
-            let window_background = if dwm.supports_backdrop_material {
-                WindowBackgroundAppearance::Transparent
-            } else {
-                WindowBackgroundAppearance::Opaque
-            };
+            let bounds = Bounds::centered(None, size(px(980.0), px(640.0)), cx);
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(780.0), px(520.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from(main_window_title())),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                window_background,
+                // 初始保持 Opaque 避免 GPUI 0.2.2 的 ACCENT_ENABLE_TRANSPARENTGRADIENT 与 Win11 DWM 冲突及浅色预乘发灰
+                window_background: WindowBackgroundAppearance::Opaque,
                 focus: true,
                 show: true,
                 ..Default::default()

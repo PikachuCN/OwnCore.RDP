@@ -17,11 +17,11 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Div, ElementId, FontFeatures, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    Pixels, SharedString, Stateful, Styled, Window, div, prelude::*, px,
+    AnyElement, App, BoxShadow, Div, ElementId, FontFeatures, FontWeight, Hsla, MouseButton,
+    MouseDownEvent, Pixels, SharedString, Stateful, Styled, Window, div, point, prelude::*, px,
 };
 use owncore_protocol::HostMark;
-use owncore_skin::{ResolvedTheme, SemanticColorSet, SemanticTone};
+use owncore_skin::{ResolvedTheme, SemanticColorSet, SemanticTone, rgba_u8};
 
 use super::icons::{IconName, icon};
 
@@ -67,6 +67,7 @@ pub fn tone_colors(theme: &ResolvedTheme, tone: SemanticTone) -> SemanticColorSe
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum SurfacePadding {
     None,
     Sm,
@@ -87,7 +88,79 @@ pub enum SurfaceTone {
     Danger,
 }
 
-/// 原语 1：液态玻璃卡片容器（1px Hairline 描边 + 顶部 1px 镜面高光 + 可选语态微彩）。
+/// 液态玻璃常规卡片柔和投影（层次通透、轻盈悬浮感）。
+#[must_use]
+pub fn glass_card_shadow(is_dark: bool) -> Vec<BoxShadow> {
+    if is_dark {
+        vec![
+            BoxShadow {
+                color: rgba_u8(0, 0, 0, 0.34),
+                offset: point(px(0.0), px(8.0)),
+                blur_radius: px(24.0),
+                spread_radius: px(-4.0),
+            },
+            BoxShadow {
+                color: rgba_u8(0, 0, 0, 0.22),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: rgba_u8(15, 23, 42, 0.07),
+                offset: point(px(0.0), px(10.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-6.0),
+            },
+            BoxShadow {
+                color: rgba_u8(15, 23, 42, 0.04),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+            },
+        ]
+    }
+}
+
+/// 液态玻璃主浮卡 / 二级下拉菜单 / 弹窗 / Toast 的高层次柔和投影。
+#[must_use]
+pub fn glass_floating_shadow(is_dark: bool) -> Vec<BoxShadow> {
+    if is_dark {
+        vec![
+            BoxShadow {
+                color: rgba_u8(0, 0, 0, 0.52),
+                offset: point(px(0.0), px(18.0)),
+                blur_radius: px(42.0),
+                spread_radius: px(-8.0),
+            },
+            BoxShadow {
+                color: rgba_u8(0, 0, 0, 0.28),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(12.0),
+                spread_radius: px(0.0),
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: rgba_u8(15, 23, 42, 0.13),
+                offset: point(px(0.0), px(18.0)),
+                blur_radius: px(44.0),
+                spread_radius: px(-8.0),
+            },
+            BoxShadow {
+                color: rgba_u8(15, 23, 42, 0.06),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(12.0),
+                spread_radius: px(0.0),
+            },
+        ]
+    }
+}
+
+/// 原语 1：液态玻璃卡片容器（1px Hairline 描边 + 顶部 1px 镜面高光 + 柔和投影 + `flex_shrink_0` 杜绝纵向挤压裁切）。
 pub fn surface_card(theme: &ResolvedTheme, padding: SurfacePadding, tone: SurfaceTone) -> Div {
     let (bg, border) = match tone {
         SurfaceTone::Default => (theme.card_bg, theme.border_hairline),
@@ -109,18 +182,19 @@ pub fn surface_card(theme: &ResolvedTheme, padding: SurfacePadding, tone: Surfac
         .relative()
         .flex()
         .flex_col()
+        .flex_shrink_0()
         .rounded(px(theme.card_radius_px))
         .bg(bg)
         .border_1()
         .border_color(border)
-        .overflow_hidden()
+        .shadow(glass_card_shadow(theme.is_dark))
         .child(
             // 顶部 1px 镜面高光条（窗口失焦时随 ResolvedTheme 自动调暗）
             div()
                 .absolute()
                 .top_0()
-                .left(px(12.0))
-                .right(px(12.0))
+                .left(px(14.0))
+                .right(px(14.0))
                 .h(px(1.0))
                 .bg(theme.specular_top),
         )
@@ -132,6 +206,7 @@ pub fn surface_card(theme: &ResolvedTheme, padding: SurfacePadding, tone: Surfac
 // ============================================================================
 
 /// 原语 2：页面顶栏（可选步骤号徽章 + 标题 + 副标题 + 元信息 + 右侧操作组）。
+#[allow(dead_code)]
 pub fn page_header(
     theme: &ResolvedTheme,
     title: impl Into<SharedString>,
@@ -142,6 +217,7 @@ pub fn page_header(
 ) -> Div {
     div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .items_start()
         .justify_between()
@@ -211,6 +287,7 @@ pub fn page_header(
 // ============================================================================
 
 /// 原语 3：卡片区块小标题栏（图标框 + 标题 + 副说明 + 右侧扩展区）。
+#[allow(dead_code)]
 pub fn section_header(
     theme: &ResolvedTheme,
     icon_name: Option<IconName>,
@@ -220,6 +297,7 @@ pub fn section_header(
 ) -> Div {
     div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
@@ -439,6 +517,7 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
     on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let mut rail = div()
+        .flex_shrink_0()
         .p(px(3.0))
         .rounded(px(10.0))
         .bg(theme.inset_bg)
@@ -500,6 +579,7 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
 // ============================================================================
 
 /// 原语 7：指标卡片（等宽数字、语义状态点、副说明）。
+#[allow(dead_code)]
 pub fn kpi_tile(
     theme: &ResolvedTheme,
     label: impl Into<SharedString>,
@@ -685,6 +765,7 @@ pub fn setting_row(
 ) -> Div {
     div()
         .w_full()
+        .flex_shrink_0()
         .py(px(10.0))
         .when(show_divider, |el| {
             el.border_b_1().border_color(theme.border_subtle)
@@ -796,6 +877,7 @@ pub fn range_slider(
 
     div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(px(5.0))
@@ -874,7 +956,8 @@ pub fn empty_state(
 ) -> Div {
     div()
         .w_full()
-        .py(px(36.0))
+        .flex_shrink_0()
+        .py(px(32.0))
         .px(px(20.0))
         .flex()
         .flex_col()
@@ -924,6 +1007,7 @@ pub fn field_label(
 ) -> Div {
     div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
@@ -945,7 +1029,135 @@ pub fn field_label(
         })
 }
 
-/// 统一模态弹窗骨架（半透明护眼遮罩 + 居中液态玻璃弹窗 + 标题栏 + 主体 + 底部操作栏）。
+/// 高不透明度液态玻璃二级下拉菜单容器（强制 `modal_surface` >= 0.97 + 柔和投影 + 视口内安全滚动，彻底零透字零溢出）。
+pub fn dropdown_panel(
+    id: &'static str,
+    theme: &ResolvedTheme,
+    width: Pixels,
+    items: Div,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(width)
+        .max_h_full()
+        .rounded(px(12.0))
+        .bg(theme.modal_surface)
+        .border_1()
+        .border_color(theme.border_strong)
+        .shadow(glass_floating_shadow(theme.is_dark))
+        .flex()
+        .flex_col()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .id((SharedString::from(id), 1usize))
+                .w_full()
+                .flex_shrink()
+                .min_h_0()
+                .max_h(px(390.0))
+                .overflow_y_scroll()
+                .child(items.w_full().py(px(6.0)).flex().flex_col()),
+        )
+}
+
+/// 二级下拉菜单单项行（带图标、中文标题、可选右侧徽章或高亮态与危险色）。
+#[allow(clippy::too_many_arguments)]
+pub fn dropdown_item(
+    id: impl Into<ElementId>,
+    theme: &ResolvedTheme,
+    icon_name: IconName,
+    label: impl Into<SharedString>,
+    trailing: Option<SharedString>,
+    danger: bool,
+    active: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let fg = if danger {
+        theme.rose.fg
+    } else if active {
+        theme.accent.fg
+    } else {
+        theme.text_primary
+    };
+    let ic_color = if danger {
+        theme.rose.fg
+    } else if active {
+        theme.accent.fg
+    } else {
+        theme.text_secondary
+    };
+    let hover_bg = if danger {
+        theme.rose.bg
+    } else {
+        theme.inset_bg_hover
+    };
+
+    div()
+        .id(id)
+        .w_full()
+        .flex_shrink_0()
+        .px(px(12.0))
+        .py(px(7.5))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .when(active, |el| el.bg(theme.row_selected))
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .child(icon(icon_name, px(14.0), ic_color))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(fg)
+                        .child(label.into()),
+                ),
+        )
+        .when_some(trailing, |el, right| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .tabular_nums()
+                    .text_size(px(11.0))
+                    .text_color(if active {
+                        theme.accent.fg
+                    } else {
+                        theme.text_muted
+                    })
+                    .child(right),
+            )
+        })
+}
+
+/// 二级下拉菜单 1px 细分隔线。
+pub fn dropdown_divider(theme: &ResolvedTheme) -> Div {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .my(px(4.0))
+        .h(px(1.0))
+        .bg(theme.border_subtle)
+}
+
+/// 统一模态弹窗骨架（半透明护眼遮罩 + 居中高不透明度液态玻璃弹窗 + 柔和投影 + 零挤压滚动体）。
 #[allow(clippy::too_many_arguments)]
 pub fn modal_shell(
     id: &'static str,
@@ -968,101 +1180,120 @@ pub fn modal_shell(
         .flex()
         .items_center()
         .justify_center()
-        .p(px(20.0))
+        .p(px(16.0))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             close_backdrop(window, cx);
         })
         .child(
             div()
-                .id((SharedString::from(id), 1usize))
-                .w(width)
-                .max_w(px(960.0))
-                .max_h(px(680.0))
-                .rounded(px(theme.card_radius_px))
-                .bg(theme.modal_surface)
-                .border_1()
-                .border_color(theme.border_strong)
-                .overflow_hidden()
+                .size_full()
+                .max_w(px(860.0))
+                .max_h(px(560.0))
                 .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
+                .items_center()
+                .justify_center()
                 .child(
                     div()
-                        .w_full()
-                        .px(px(18.0))
-                        .py(px(14.0))
-                        .border_b_1()
-                        .border_color(theme.border_hairline)
+                        .id((SharedString::from(id), 1usize))
+                        .w(width)
+                        .max_w_full()
+                        .max_h_full()
+                        .min_h_0()
+                        .rounded(px(theme.card_radius_px))
+                        .bg(theme.modal_surface)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .shadow(glass_floating_shadow(theme.is_dark))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px(18.0))
+                                .py(px(13.0))
+                                .border_b_1()
+                                .border_color(theme.border_hairline)
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
                                 .child(
                                     div()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_primary)
-                                        .child(title.into()),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child(title.into()),
+                                        )
+                                        .when_some(subtitle, |el, sub| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(sub),
+                                            )
+                                        }),
                                 )
-                                .when_some(subtitle, |el, sub| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(theme.text_muted)
-                                            .child(sub),
+                                .child(
+                                    button(
+                                        (SharedString::from(id), 2usize),
+                                        theme,
+                                        "",
+                                        Some(IconName::X),
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Xs,
+                                        false,
                                     )
-                                }),
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, window, cx| {
+                                            close_btn(window, cx);
+                                        },
+                                    ),
+                                ),
                         )
                         .child(
-                            button(
-                                (SharedString::from(id), 2usize),
-                                theme,
-                                "",
-                                Some(IconName::X),
-                                ButtonVariant::Ghost,
-                                ButtonSize::Xs,
-                                false,
+                            div()
+                                .id((SharedString::from(id), 3usize))
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .p(px(18.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.0))
+                                        .child(body),
+                                ),
+                        )
+                        .when(!footer_actions.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px(px(18.0))
+                                    .py(px(11.0))
+                                    .border_t_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .children(footer_actions),
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_, window, cx| {
-                                    close_btn(window, cx);
-                                },
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id((SharedString::from(id), 3usize))
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p(px(18.0))
-                        .child(body),
-                )
-                .when(!footer_actions.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .w_full()
-                            .px(px(18.0))
-                            .py(px(12.0))
-                            .border_t_1()
-                            .border_color(theme.border_hairline)
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .children(footer_actions),
-                    )
-                }),
+                        }),
+                ),
         )
 }
