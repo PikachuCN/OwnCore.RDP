@@ -672,16 +672,19 @@ pub fn render_sessions_view(
                                 ButtonSize::Xs,
                                 false,
                             )
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cb_lock_on(
-                                    BatchDisplayUpdate {
-                                        resolution_locked: Some(true),
-                                        ..Default::default()
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            }),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_, w, cx| {
+                                    cb_lock_on(
+                                        BatchDisplayUpdate {
+                                            resolution_locked: Some(true),
+                                            ..Default::default()
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ),
                         )
                         .child(
                             button(
@@ -697,16 +700,19 @@ pub fn render_sessions_view(
                                 ButtonSize::Xs,
                                 false,
                             )
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cb_lock_off(
-                                    BatchDisplayUpdate {
-                                        resolution_locked: Some(false),
-                                        ..Default::default()
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            }),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_, w, cx| {
+                                    cb_lock_off(
+                                        BatchDisplayUpdate {
+                                            resolution_locked: Some(false),
+                                            ..Default::default()
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ),
                         )
                         .child(v_divider(theme))
                         .child(res_preset_btns),
@@ -732,16 +738,19 @@ pub fn render_sessions_view(
                                 ButtonSize::Xs,
                                 false,
                             )
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cb_scale_fit(
-                                    BatchDisplayUpdate {
-                                        scale_mode: Some(RdpScaleMode::FitAspect),
-                                        ..Default::default()
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            }),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_, w, cx| {
+                                    cb_scale_fit(
+                                        BatchDisplayUpdate {
+                                            scale_mode: Some(RdpScaleMode::FitAspect),
+                                            ..Default::default()
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ),
                         )
                         .child(
                             button(
@@ -757,16 +766,19 @@ pub fn render_sessions_view(
                                 ButtonSize::Xs,
                                 false,
                             )
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cb_scale_fill(
-                                    BatchDisplayUpdate {
-                                        scale_mode: Some(RdpScaleMode::StretchFill),
-                                        ..Default::default()
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            }),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_, w, cx| {
+                                    cb_scale_fill(
+                                        BatchDisplayUpdate {
+                                            scale_mode: Some(RdpScaleMode::StretchFill),
+                                            ..Default::default()
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ),
                         )
                         .child(
                             button(
@@ -783,17 +795,20 @@ pub fn render_sessions_view(
                                 false,
                             )
                             .tabular_nums()
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cb_scale_1to1(
-                                    BatchDisplayUpdate {
-                                        scale_mode: Some(RdpScaleMode::FixedZoom),
-                                        zoom_percent: Some(100),
-                                        ..Default::default()
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            }),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_, w, cx| {
+                                    cb_scale_1to1(
+                                        BatchDisplayUpdate {
+                                            scale_mode: Some(RdpScaleMode::FixedZoom),
+                                            zoom_percent: Some(100),
+                                            ..Default::default()
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ),
                         )
                         .child(v_divider(theme))
                         .child(
@@ -810,16 +825,19 @@ pub fn render_sessions_view(
                                 ButtonSize::Xs,
                                 false,
                             )
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cb_chrome_compact(
-                                    BatchDisplayUpdate {
-                                        compact_chrome: Some(true),
-                                        ..Default::default()
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            }),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_, w, cx| {
+                                    cb_chrome_compact(
+                                        BatchDisplayUpdate {
+                                            compact_chrome: Some(true),
+                                            ..Default::default()
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ),
                         )
                         .child(
                             button(
@@ -835,16 +853,19 @@ pub fn render_sessions_view(
                                 ButtonSize::Xs,
                                 false,
                             )
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cb_chrome_std(
-                                    BatchDisplayUpdate {
-                                        compact_chrome: Some(false),
-                                        ..Default::default()
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            }),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_, w, cx| {
+                                    cb_chrome_std(
+                                        BatchDisplayUpdate {
+                                            compact_chrome: Some(false),
+                                            ..Default::default()
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            ),
                         ),
                 ),
         )
@@ -1031,10 +1052,9 @@ pub fn render_sessions_view(
                                         ButtonSize::Xs,
                                         false,
                                     )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        move |_, w, cx| on_estop(w, cx),
-                                    ),
+                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        on_estop(w, cx)
+                                    }),
                                 ),
                         ),
                 )
@@ -1218,7 +1238,13 @@ pub fn render_sessions_view(
             .child(div().w(px(136.0)).flex_shrink_0().child("远端分辨率"))
             .child(div().w(px(126.0)).flex_shrink_0().child("缩放与形态"))
             .child(div().w(px(142.0)).flex_shrink_0().child("群控角色"))
-            .child(div().w(px(188.0)).flex_shrink_0().text_right().child("窗口控制"));
+            .child(
+                div()
+                    .w(px(188.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child("窗口控制"),
+            );
 
         div()
             .relative()
@@ -1532,7 +1558,11 @@ fn render_compact_session_row(
                     button(
                         ("sess-r-zoom", idx),
                         theme,
-                        if sess.focus_zoomed { "还原" } else { "放大" },
+                        if sess.focus_zoomed {
+                            "还原"
+                        } else {
+                            "放大"
+                        },
                         None,
                         if sess.focus_zoomed {
                             ButtonVariant::Primary
@@ -1738,7 +1768,11 @@ fn render_expanded_session_drawer(
             button(
                 ("sess-exp-compact", idx),
                 theme,
-                if compact_now { "标准顶栏" } else { "紧凑顶栏" },
+                if compact_now {
+                    "标准顶栏"
+                } else {
+                    "紧凑顶栏"
+                },
                 None,
                 if compact_now {
                     ButtonVariant::Primary
@@ -1758,7 +1792,11 @@ fn render_expanded_session_drawer(
             button(
                 ("sess-exp-full", idx),
                 theme,
-                if sess.fullscreen { "退出全屏" } else { "全屏" },
+                if sess.fullscreen {
+                    "退出全屏"
+                } else {
+                    "全屏"
+                },
                 Some(if sess.fullscreen {
                     IconName::Minimize2
                 } else {
@@ -1782,7 +1820,11 @@ fn render_expanded_session_drawer(
             button(
                 ("sess-exp-topmost", idx),
                 theme,
-                if sess.topmost { "取消置顶" } else { "窗口置顶" },
+                if sess.topmost {
+                    "取消置顶"
+                } else {
+                    "窗口置顶"
+                },
                 None,
                 if sess.topmost {
                     ButtonVariant::Primary

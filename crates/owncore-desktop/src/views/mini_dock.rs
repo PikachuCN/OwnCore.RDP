@@ -200,14 +200,20 @@ impl Render for MiniDockView {
                             ButtonSize::Xs,
                             !has_sessions,
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                            cx.stop_propagation();
-                            if has_sessions {
-                                app_sq.update(cx, |this, cx| {
-                                    this.arrange_native_windows(WindowArrangeMode::SquareGrid, cx);
-                                });
-                            }
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _w, cx| {
+                                cx.stop_propagation();
+                                if has_sessions {
+                                    app_sq.update(cx, |this, cx| {
+                                        this.arrange_native_windows(
+                                            WindowArrangeMode::SquareGrid,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        ),
                     )
                     .child(
                         button(
@@ -219,17 +225,20 @@ impl Render for MiniDockView {
                             ButtonSize::Xs,
                             !has_sessions,
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                            cx.stop_propagation();
-                            if has_sessions {
-                                app_focus_strip.update(cx, |this, cx| {
-                                    this.arrange_native_windows(
-                                        WindowArrangeMode::FocusAndStrip,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _w, cx| {
+                                cx.stop_propagation();
+                                if has_sessions {
+                                    app_focus_strip.update(cx, |this, cx| {
+                                        this.arrange_native_windows(
+                                            WindowArrangeMode::FocusAndStrip,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        ),
                     )
                     .child(
                         button(
@@ -241,14 +250,17 @@ impl Render for MiniDockView {
                             ButtonSize::Xs,
                             !has_sessions,
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                            cx.stop_propagation();
-                            if has_sessions {
-                                app_grid.update(cx, |this, cx| {
-                                    this.arrange_native_windows(WindowArrangeMode::Grid, cx);
-                                });
-                            }
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _w, cx| {
+                                cx.stop_propagation();
+                                if has_sessions {
+                                    app_grid.update(cx, |this, cx| {
+                                        this.arrange_native_windows(WindowArrangeMode::Grid, cx);
+                                    });
+                                }
+                            },
+                        ),
                     )
                     .child(divider())
                     .child(
@@ -269,21 +281,24 @@ impl Render for MiniDockView {
                             ButtonSize::Xs,
                             !has_sessions,
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                            cx.stop_propagation();
-                            if has_sessions {
-                                app_scale.update(cx, |this, cx| {
-                                    this.apply_batch_display_to_sessions(
-                                        BatchDisplayUpdate {
-                                            scale_mode: Some(next_scale),
-                                            ..Default::default()
-                                        },
-                                        true,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _w, cx| {
+                                cx.stop_propagation();
+                                if has_sessions {
+                                    app_scale.update(cx, |this, cx| {
+                                        this.apply_batch_display_to_sessions(
+                                            BatchDisplayUpdate {
+                                                scale_mode: Some(next_scale),
+                                                ..Default::default()
+                                            },
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        ),
                     )
                     .child(
                         button(
@@ -299,21 +314,24 @@ impl Render for MiniDockView {
                             ButtonSize::Xs,
                             !has_sessions,
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                            cx.stop_propagation();
-                            if has_sessions {
-                                app_chrome.update(cx, |this, cx| {
-                                    this.apply_batch_display_to_sessions(
-                                        BatchDisplayUpdate {
-                                            compact_chrome: Some(next_compact),
-                                            ..Default::default()
-                                        },
-                                        true,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _w, cx| {
+                                cx.stop_propagation();
+                                if has_sessions {
+                                    app_chrome.update(cx, |this, cx| {
+                                        this.apply_batch_display_to_sessions(
+                                            BatchDisplayUpdate {
+                                                compact_chrome: Some(next_compact),
+                                                ..Default::default()
+                                            },
+                                            true,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        ),
                     )
                     .child(divider())
                     .child(
@@ -326,14 +344,17 @@ impl Render for MiniDockView {
                             ButtonSize::Xs,
                             !has_sessions,
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                            cx.stop_propagation();
-                            if has_sessions {
-                                app_min.update(cx, |this, cx| {
-                                    this.minimize_all_native_windows(cx);
-                                });
-                            }
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _w, cx| {
+                                cx.stop_propagation();
+                                if has_sessions {
+                                    app_min.update(cx, |this, cx| {
+                                        this.minimize_all_native_windows(cx);
+                                    });
+                                }
+                            },
+                        ),
                     )
                     .child(
                         button(
@@ -345,14 +366,17 @@ impl Render for MiniDockView {
                             ButtonSize::Xs,
                             !has_sessions,
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                            cx.stop_propagation();
-                            if has_sessions {
-                                app_res.update(cx, |this, cx| {
-                                    this.restore_all_native_windows(cx);
-                                });
-                            }
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _w, cx| {
+                                cx.stop_propagation();
+                                if has_sessions {
+                                    app_res.update(cx, |this, cx| {
+                                        this.restore_all_native_windows(cx);
+                                    });
+                                }
+                            },
+                        ),
                     )
                     .child(divider())
                     .child(
@@ -373,14 +397,17 @@ impl Render for MiniDockView {
                             ButtonSize::Xs,
                             !has_sessions,
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                            cx.stop_propagation();
-                            if has_sessions {
-                                app_bcast.update(cx, |this, cx| {
-                                    this.toggle_broadcast_from_dock(cx);
-                                });
-                            }
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _w, cx| {
+                                cx.stop_propagation();
+                                if has_sessions {
+                                    app_bcast.update(cx, |this, cx| {
+                                        this.toggle_broadcast_from_dock(cx);
+                                    });
+                                }
+                            },
+                        ),
                     )
                     .child(
                         button(
@@ -392,15 +419,18 @@ impl Render for MiniDockView {
                             ButtonSize::Xs,
                             !snap.broadcast_active,
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                            cx.stop_propagation();
-                            if snap.broadcast_active {
-                                app_estop.update(cx, |this, cx| {
-                                    this.trigger_emergency_stop_broadcast();
-                                    cx.notify();
-                                });
-                            }
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _w, cx| {
+                                cx.stop_propagation();
+                                if snap.broadcast_active {
+                                    app_estop.update(cx, |this, cx| {
+                                        this.trigger_emergency_stop_broadcast();
+                                        cx.notify();
+                                    });
+                                }
+                            },
+                        ),
                     ),
             )
             // 弹性拖拽留白区
@@ -430,13 +460,16 @@ impl Render for MiniDockView {
                             ButtonSize::Xs,
                             false,
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            app_expand.update(cx, |this, cx| {
-                                this.finish_closing_mini_dock_from_self(true, cx);
-                            });
-                            w.remove_window();
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, w, cx| {
+                                cx.stop_propagation();
+                                app_expand.update(cx, |this, cx| {
+                                    this.finish_closing_mini_dock_from_self(true, cx);
+                                });
+                                w.remove_window();
+                            },
+                        ),
                     ),
             )
     }

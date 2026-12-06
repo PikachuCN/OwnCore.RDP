@@ -471,9 +471,8 @@ mod tests {
         assert!(invalid.allows("foo", LogLevel::Info));
 
         // 组合规则：全局 warn + 子模块精确覆盖 + 禁用特定模块
-        let filter = EnvLevelFilter::parse(
-            "warn, owncore_rdp=debug, owncore_rdp::noise=error, hyper=off",
-        );
+        let filter =
+            EnvLevelFilter::parse("warn, owncore_rdp=debug, owncore_rdp::noise=error, hyper=off");
         assert_eq!(filter.max_level_filter(), LevelFilter::DEBUG);
 
         // 全局回退 warn

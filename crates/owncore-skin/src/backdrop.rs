@@ -10,10 +10,10 @@ use gpui::RenderImage;
 use image::imageops::{self, FilterType};
 use image::{Frame, RgbaImage};
 
+use crate::SkinResult;
 use crate::archive::{decode_supported_image_rgba, validate_image_bytes};
 use crate::manifest::GradientMeshSpec;
 use crate::theme::{MAX_WALLPAPER_BLUR_PX, WallpaperFit, parse_hex_rgb_bytes};
-use crate::SkinResult;
 
 /// 声明式渐变网格默认光栅化宽度（像素）。
 pub const DEFAULT_MESH_WIDTH: u32 = 512;

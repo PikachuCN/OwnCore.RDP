@@ -1394,9 +1394,8 @@ impl OwnCoreApp {
                 result,
                 silent,
             } => {
-                if let Some((ok, total)) = self
-                    .state
-                    .finish_host_probe_result(host_id, result.clone())
+                if let Some((ok, total)) =
+                    self.state.finish_host_probe_result(host_id, result.clone())
                 {
                     self.state.push_toast(
                         if ok > 0 {
@@ -3525,7 +3524,11 @@ impl OwnCoreApp {
     }
 
     /// 响应迷你总控条跨 DPI 显示器移动，实时刷新按物理像素换算的工作区预留高度。
-    pub(crate) fn sync_mini_dock_scale_factor(&mut self, scale_factor: f32, cx: &mut Context<Self>) {
+    pub(crate) fn sync_mini_dock_scale_factor(
+        &mut self,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
         if !self.state.mini_dock_open {
             return;
         }
@@ -3737,42 +3740,36 @@ impl OwnCoreApp {
                 .broadcast_state
                 .master_session_id
                 .or_else(|| {
-                    self.state.active_session_id.filter(|id| {
-                        !self
-                            .state
-                            .broadcast_state
-                            .target_session_ids
-                            .contains(id)
-                    })
+                    self.state
+                        .active_session_id
+                        .filter(|id| !self.state.broadcast_state.target_session_ids.contains(id))
                 })
                 .or_else(|| {
-                    self.state.sessions.iter().map(|s| s.session_id).find(|id| {
-                        !self
-                            .state
-                            .broadcast_state
-                            .target_session_ids
-                            .contains(id)
-                    })
+                    self.state
+                        .sessions
+                        .iter()
+                        .map(|s| s.session_id)
+                        .find(|id| !self.state.broadcast_state.target_session_ids.contains(id))
                 })
                 .or_else(|| self.state.sessions.first().map(|s| s.session_id));
             if let Some(mid) = master {
-                let targets: Vec<Uuid> =
-                    if self.state.broadcast_state.target_session_ids.is_empty() {
-                        self.state
-                            .sessions
-                            .iter()
-                            .map(|s| s.session_id)
-                            .filter(|id| *id != mid)
-                            .collect()
-                    } else {
-                        self.state
-                            .broadcast_state
-                            .target_session_ids
-                            .iter()
-                            .copied()
-                            .filter(|id| *id != mid)
-                            .collect()
-                    };
+                let targets: Vec<Uuid> = if self.state.broadcast_state.target_session_ids.is_empty()
+                {
+                    self.state
+                        .sessions
+                        .iter()
+                        .map(|s| s.session_id)
+                        .filter(|id| *id != mid)
+                        .collect()
+                } else {
+                    self.state
+                        .broadcast_state
+                        .target_session_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| *id != mid)
+                        .collect()
+                };
                 match bcast.start(mid, targets) {
                     Ok(()) => {
                         self.state.broadcast_state = bcast.state();
@@ -6085,9 +6082,18 @@ mod tests {
         assert_eq!(state.manual_probe_total, 1);
 
         // 在途静默任务 A/B/C 全部可达返回，绝不应污染手动批次计数或提前触发汇总
-        assert_eq!(state.finish_host_probe_result(h_a, mk_res(true, Some(12))), None);
-        assert_eq!(state.finish_host_probe_result(h_b, mk_res(true, Some(20))), None);
-        assert_eq!(state.finish_host_probe_result(h_c, mk_res(true, Some(30))), None);
+        assert_eq!(
+            state.finish_host_probe_result(h_a, mk_res(true, Some(12))),
+            None
+        );
+        assert_eq!(
+            state.finish_host_probe_result(h_b, mk_res(true, Some(20))),
+            None
+        );
+        assert_eq!(
+            state.finish_host_probe_result(h_c, mk_res(true, Some(30))),
+            None
+        );
         assert_eq!(state.manual_probe_reachable, 0);
         assert_eq!(state.manual_probe_total, 1);
 
@@ -6102,17 +6108,26 @@ mod tests {
         assert!(state.manual_probe_pending_ids.is_empty());
 
         // 场景 2：静默自动测速在途 [A, B] 时，用户手动测速覆盖重叠集合 [A, D]
-        assert_eq!(state.begin_host_probe_batch(&[h_a, h_b], true), vec![h_a, h_b]);
+        assert_eq!(
+            state.begin_host_probe_batch(&[h_a, h_b], true),
+            vec![h_a, h_b]
+        );
         // A 已在途不重复派生，仅新派生 D，但手动待汇总集合包含 A 与 D（total = 2）
         assert_eq!(state.begin_host_probe_batch(&[h_a, h_d], false), vec![h_d]);
         assert_eq!(state.batch_probe_remaining, 3);
         assert_eq!(state.manual_probe_total, 2);
 
         // B 仅属静默批次，完成时不计入手动 reachable
-        assert_eq!(state.finish_host_probe_result(h_b, mk_res(true, Some(15))), None);
+        assert_eq!(
+            state.finish_host_probe_result(h_b, mk_res(true, Some(15))),
+            None
+        );
         assert_eq!(state.manual_probe_reachable, 0);
         // A（可达）+ D（不可达）完成后精准汇报 1/2（始终满足 reachable <= total）
-        assert_eq!(state.finish_host_probe_result(h_a, mk_res(true, Some(18))), None);
+        assert_eq!(
+            state.finish_host_probe_result(h_a, mk_res(true, Some(18))),
+            None
+        );
         assert_eq!(
             state.finish_host_probe_result(h_d, mk_res(false, None)),
             Some((1, 2))

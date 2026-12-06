@@ -269,10 +269,8 @@ pub fn plan_display_layout(input: DisplayLayoutInput) -> DisplayLayoutPlan {
     let ch = input.content_rect.height();
 
     if !input.resolution_locked && input.dynamic_supported && cw >= 800 && ch >= 600 {
-        let (target_w, target_h) = normalize_rdp_dimensions(
-            cw.clamp(800, 8192) as u16,
-            ch.clamp(600, 8192) as u16,
-        );
+        let (target_w, target_h) =
+            normalize_rdp_dimensions(cw.clamp(800, 8192) as u16, ch.clamp(600, 8192) as u16);
         let need_update = (target_w, target_h) != input.desktop_dims
             || input.effective_dpi_scale != input.desired_dpi_scale
             || input.has_pending_explicit_update;
@@ -300,12 +298,12 @@ pub fn plan_display_layout(input: DisplayLayoutInput) -> DisplayLayoutPlan {
         DynamicResizeAction::Kill
     };
 
-    let effective_scale =
-        if !input.resolution_locked && input.scale_mode == RdpScaleMode::FixedZoom {
-            RdpScaleMode::FitAspect
-        } else {
-            input.scale_mode
-        };
+    let effective_scale = if !input.resolution_locked && input.scale_mode == RdpScaleMode::FixedZoom
+    {
+        RdpScaleMode::FitAspect
+    } else {
+        input.scale_mode
+    };
 
     match effective_scale {
         RdpScaleMode::FitAspect => {
@@ -624,7 +622,11 @@ pub fn compute_arrange_rects(
 }
 
 /// 在给定工作区与间隙下求解方格微窗的最优 `(cols, rows, side)`。
-fn search_best_square_grid(work_area: ScreenRect, count: usize, gap: i32) -> Option<(usize, usize, i32)> {
+fn search_best_square_grid(
+    work_area: ScreenRect,
+    count: usize,
+    gap: i32,
+) -> Option<(usize, usize, i32)> {
     let w = i64::from(work_area.width());
     let h = i64::from(work_area.height());
     let gap64 = i64::from(gap.max(0));
@@ -2113,7 +2115,11 @@ mod win32_host {
             let pad = self.px(4);
             let h_top = pad;
             let h_bot = (bar_h - pad).max(h_top + 12);
-            let zoom_label = if self.focus_zoomed { "还原" } else { "放大" };
+            let zoom_label = if self.focus_zoomed {
+                "还原"
+            } else {
+                "放大"
+            };
             let full_label = if self.fullscreen { "还原" } else { "全屏" };
 
             if self.bar_compact {
@@ -3626,12 +3632,7 @@ mod win32_host {
         }
 
         let (_, work_win) = monitor_bounds_for_window(hwnd);
-        let work_sr = ScreenRect::new(
-            work_win.left,
-            work_win.top,
-            work_win.right,
-            work_win.bottom,
-        );
+        let work_sr = ScreenRect::new(work_win.left, work_win.top, work_win.right, work_win.bottom);
         let (reserve_top, reserve_bottom) =
             with_sta(|sta| sta.work_area_reservation).unwrap_or((0, 0));
         let zoom_rect = compute_focus_zoom_rect(work_sr, reserve_top, reserve_bottom);
@@ -3801,7 +3802,9 @@ mod win32_host {
                 );
                 st.tile_index = item.tile_index;
                 *st.shared.tile_index.write() = item.tile_index;
-                let desired_compact = item.compact_chrome.or_else(|| prev.map(|p| p.compact_chrome));
+                let desired_compact = item
+                    .compact_chrome
+                    .or_else(|| prev.map(|p| p.compact_chrome));
                 let mut changed = false;
                 if let Some(compact) = desired_compact
                     && st.compact_chrome != compact
@@ -6226,13 +6229,7 @@ mod win32_host {
             let join = std::thread::Builder::new()
                 .name("owncore-rdp-sta-ui".to_owned())
                 .spawn(move || {
-                    run_sta_thread(
-                        broadcast,
-                        q_bg,
-                        ctrl_bg,
-                        initial_reservation,
-                        ready_tx,
-                    );
+                    run_sta_thread(broadcast, q_bg, ctrl_bg, initial_reservation, ready_tx);
                 })
                 .map_err(|e| RdpError::Window(format!("启动原生 RDP STA 线程失败: {e}")))?;
 

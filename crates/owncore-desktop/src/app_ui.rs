@@ -2374,11 +2374,9 @@ impl OwnCoreApp {
                     Box::new(move |_w, cx| {
                         e.update(cx, |this, cx| {
                             let all_sel = !this.state.sessions.is_empty()
-                                && this
-                                    .state
-                                    .sessions
-                                    .iter()
-                                    .all(|s| this.state.selected_session_ids.contains(&s.session_id));
+                                && this.state.sessions.iter().all(|s| {
+                                    this.state.selected_session_ids.contains(&s.session_id)
+                                });
                             if all_sel {
                                 this.state.selected_session_ids.clear();
                             } else {
@@ -2486,7 +2484,11 @@ impl OwnCoreApp {
                     let e = me.clone();
                     Box::new(move |sid, locked, _w, cx| {
                         e.update(cx, |this, cx| {
-                            match this.state.session_manager.set_resolution_locked(sid, locked) {
+                            match this
+                                .state
+                                .session_manager
+                                .set_resolution_locked(sid, locked)
+                            {
                                 Ok(()) => {
                                     let _ = this.state.sync_native_session_snapshots();
                                 }

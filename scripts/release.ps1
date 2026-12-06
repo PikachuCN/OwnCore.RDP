@@ -119,8 +119,16 @@ function Invoke-NativeChecked {
         Write-Info ("执行命令: " + $FilePath + $argDisplay)
     }
 
-    & $FilePath @Arguments
-    $exitCode = $LASTEXITCODE
+    $resolvedCmd = Get-Command -Name $FilePath -ErrorAction Stop | Select-Object -First 1
+    $prevAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $global:LASTEXITCODE = 0
+        & $resolvedCmd @Arguments
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevAction
+    }
     if ($exitCode -ne 0) {
         throw ("命令执行失败 (退出码 {0}): {1}{2}" -f $exitCode, $FilePath, $argDisplay)
     }
@@ -157,8 +165,14 @@ function Get-SortedVersionDirs {
         return @()
     }
     $dirs = Get-ChildItem -LiteralPath $BaseDir -Directory -ErrorAction SilentlyContinue
+    if ($null -eq $dirs) {
+        return @()
+    }
     $parsed = @()
     foreach ($d in $dirs) {
+        if ($null -eq $d) {
+            continue
+        }
         $verObj = $null
         if ([Version]::TryParse($d.Name, [ref]$verObj)) {
             $parsed += [PSCustomObject]@{
@@ -402,6 +416,13 @@ $cargoTomlPath = Join-Path $repoRoot 'Cargo.toml'
 $cargoLockPath = Join-Path $repoRoot 'Cargo.lock'
 $totalSteps = 7
 
+$versionFilesMutated = $false
+$versionFilesStaged = $false
+$versionCommitted = $false
+$origCargoTomlBytes = $null
+$hadCargoLock = $false
+$origCargoLockBytes = $null
+
 Push-Location -LiteralPath $repoRoot
 try {
     Write-Host "==============================================================================" -ForegroundColor Cyan
@@ -565,6 +586,13 @@ try {
             Write-DryPlan '将运行: cargo metadata --format-version 1 > $null'
             Write-DryPlan ("将运行: cargo check --workspace（同步 Cargo.lock 中全部 " + $memberCount + " 个工作区包版本）")
         } else {
+            $origCargoTomlBytes = [System.IO.File]::ReadAllBytes($cargoTomlPath)
+            $hadCargoLock = Test-Path -LiteralPath $cargoLockPath
+            if ($hadCargoLock) {
+                $origCargoLockBytes = [System.IO.File]::ReadAllBytes($cargoLockPath)
+            }
+            $versionFilesMutated = $true
+
             Update-WorkspaceVersionInCargoToml -CargoTomlPath $cargoTomlPath -NewVersion $targetVersion
             $verifiedVer = Get-WorkspaceVersionFromCargoToml -CargoTomlPath $cargoTomlPath
             if ($verifiedVer -ne $targetVersion) {
@@ -573,9 +601,17 @@ try {
             Write-Ok ("已更新根 Cargo.toml 版本为 " + $targetVersion)
 
             Write-Info "运行 cargo metadata 刷新工作区元数据..."
-            $metaOutput = & cargo metadata --format-version 1
-            if ($LASTEXITCODE -ne 0) {
-                throw ("cargo metadata 执行失败 (退出码 {0})" -f $LASTEXITCODE)
+            $prevAction = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $global:LASTEXITCODE = 0
+                $metaOutput = & cargo metadata --format-version 1
+                $metaExitCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevAction
+            }
+            if ($metaExitCode -ne 0) {
+                throw ("cargo metadata 执行失败 (退出码 {0})" -f $metaExitCode)
             }
             $null = $metaOutput
 
@@ -639,7 +675,7 @@ try {
         Write-WarnLine "已传入 -SkipBuild，跳过本地 Release 编译与 dist 归档。"
     } elseif ($DryRun) {
         Write-DryPlan "将执行: cargo build -p owncore-desktop --release"
-        Write-DryPlan ("将归档桌面端至: dist\" + $desktopArchiveName + "（对照 <= 18 MiB 目标基线与 25 MiB 硬红线）")
+        Write-DryPlan ("将归档桌面端至: dist\" + $desktopArchiveName + "（对照 <= 12 MiB 目标基线与 18 MiB 硬红线）")
         if ($BuildServer) {
             Write-DryPlan "将执行: cargo build -p owncore-server-cli --release"
             Write-DryPlan ("将归档服务端至: dist\" + $serverArchiveName)
@@ -663,12 +699,12 @@ try {
         $desktopItem = Get-Item -LiteralPath $desktopDest
         $desktopMiB = [Math]::Round($desktopItem.Length / 1MB, 3)
         Write-Info ("桌面端 Release 体积: {0:N0} 字节 ({1:F3} MiB)" -f $desktopItem.Length, $desktopMiB)
-        if ($desktopMiB -le 18.0) {
-            Write-Ok ("桌面端体积符合轻量化目标基线 (<= 18.000 MiB)。")
-        } elseif ($desktopMiB -le 25.0) {
-            Write-WarnLine ("桌面端体积 ({0:F3} MiB) 超出 18.000 MiB 目标基线，请运行 cargo bloat / cargo tree 检查依赖增量。" -f $desktopMiB)
+        if ($desktopMiB -le 12.0) {
+            Write-Ok ("桌面端体积符合轻量化目标基线 (<= 12.000 MiB)。")
+        } elseif ($desktopMiB -le 18.0) {
+            Write-WarnLine ("桌面端体积 ({0:F3} MiB) 超出 12.000 MiB 目标基线，请运行 cargo bloat / cargo tree 检查依赖增量。" -f $desktopMiB)
         } else {
-            Write-WarnLine ("桌面端体积 ({0:F3} MiB) 已超过 25.000 MiB 硬警戒红线，请立即排查依赖膨胀。" -f $desktopMiB)
+            Write-WarnLine ("桌面端体积 ({0:F3} MiB) 已超过 18.000 MiB 硬警戒红线，请立即排查依赖膨胀。" -f $desktopMiB)
         }
 
         $archivedFiles = @($desktopDest)
@@ -742,10 +778,12 @@ try {
         try {
             if ($versionChanged) {
                 Invoke-NativeChecked -FilePath 'git' -Arguments @('add', '--', 'Cargo.toml', 'Cargo.lock') -Description "仅暂存版本变更文件"
+                $versionFilesStaged = $true
                 $stagedCheck = Invoke-GitCapture -Arguments @('diff', '--cached', '--quiet', '--', 'Cargo.toml', 'Cargo.lock')
                 if ($stagedCheck.ExitCode -eq 1) {
                     Write-Utf8NoBomLf -Path $commitMsgFile -Content $commitContent
                     Invoke-NativeChecked -FilePath 'git' -Arguments @('commit', '--only', '-F', $commitMsgFile, '--', 'Cargo.toml', 'Cargo.lock') -Description "仅提交版本变更文件"
+                    $versionCommitted = $true
                     $logRes = Invoke-GitCapture -Arguments @('log', '-n', '1', '--oneline')
                     Write-Ok ("已完成本地中文提交: " + $logRes.Text)
                 } else {
@@ -809,6 +847,27 @@ try {
     } else {
         Write-Ok ("OwnCore.RDP " + $targetTag + " 发布流程全部完成。")
     }
+} catch {
+    $releaseError = $_
+    if ($versionFilesMutated -and -not $versionCommitted) {
+        try {
+            if ($null -ne $origCargoTomlBytes) {
+                [System.IO.File]::WriteAllBytes($cargoTomlPath, $origCargoTomlBytes)
+            }
+            if ($hadCargoLock -and $null -ne $origCargoLockBytes) {
+                [System.IO.File]::WriteAllBytes($cargoLockPath, $origCargoLockBytes)
+            } elseif (-not $hadCargoLock -and (Test-Path -LiteralPath $cargoLockPath)) {
+                Remove-Item -LiteralPath $cargoLockPath -Force -ErrorAction SilentlyContinue
+            }
+            if ($versionFilesStaged) {
+                $null = Invoke-GitCapture -Arguments @('reset', '--', 'Cargo.toml', 'Cargo.lock')
+            }
+            Write-WarnLine "发布流程中止，已自动回滚本次未提交的 Cargo.toml 与 Cargo.lock 版本改动。"
+        } catch {
+            Write-WarnLine ("自动回滚 Cargo.toml / Cargo.lock 失败，请手动检查工作区: " + $_.Exception.Message)
+        }
+    }
+    throw $releaseError
 } finally {
     Pop-Location
 }

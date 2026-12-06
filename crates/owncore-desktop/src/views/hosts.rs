@@ -332,7 +332,10 @@ pub fn render_hosts_view(
         )
         // 右侧：测速 + 会话 (N) + 更多 ▾
         .child({
-            let probing_cnt = state.host_probing_ids.len().max(state.batch_probe_remaining);
+            let probing_cnt = state
+                .host_probing_ids
+                .len()
+                .max(state.batch_probe_remaining);
             let can_probe = visible_count > 0 || selected_count > 0;
             let probe_label: SharedString = if probing_cnt > 0 {
                 format!("测速({probing_cnt})").into()

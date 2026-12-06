@@ -172,10 +172,7 @@ pub fn validate_image_bytes(data: &[u8], declared_ext: Option<&str>) -> SkinResu
 pub fn decode_supported_image_dimensions(kind: ImageKind, data: &[u8]) -> SkinResult<(u32, u32)> {
     let limits = image_decode_limits();
     let map_err = |err: image::ImageError| {
-        SkinError::UnsupportedImage(format!(
-            "{} 图像头解析失败或尺寸超限: {err}",
-            kind.label()
-        ))
+        SkinError::UnsupportedImage(format!("{} 图像头解析失败或尺寸超限: {err}", kind.label()))
     };
     match kind {
         ImageKind::Png => {

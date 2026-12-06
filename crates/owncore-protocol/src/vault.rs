@@ -1304,7 +1304,10 @@ mod tests {
             ..Default::default()
         });
         assert!(!merged_ortho.effective_resolution_locked());
-        assert_eq!(merged_ortho.effective_scale_mode(), RdpScaleMode::StretchFill);
+        assert_eq!(
+            merged_ortho.effective_scale_mode(),
+            RdpScaleMode::StretchFill
+        );
         assert!(merged_ortho.dynamic_resolution);
         assert!(merged_ortho.smart_sizing);
         assert!(!merged_ortho.compact_chrome_on_tile);

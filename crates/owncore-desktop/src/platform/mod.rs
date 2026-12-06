@@ -398,9 +398,11 @@ fn decode_png_rgba(png_bytes: &[u8]) -> Result<image::RgbaImage, String> {
     limits.max_image_height = Some(512);
     limits.max_alloc = Some(4 * 1024 * 1024);
 
-    let mut decoder =
-        image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(png_bytes), limits.clone())
-            .map_err(|e| format!("PNG 解码失败: {e}"))?;
+    let mut decoder = image::codecs::png::PngDecoder::with_limits(
+        std::io::Cursor::new(png_bytes),
+        limits.clone(),
+    )
+    .map_err(|e| format!("PNG 解码失败: {e}"))?;
     decoder
         .set_limits(limits)
         .map_err(|e| format!("PNG 安全上限校验失败: {e}"))?;

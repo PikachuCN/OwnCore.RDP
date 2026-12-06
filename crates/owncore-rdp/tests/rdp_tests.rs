@@ -36,8 +36,8 @@ use owncore_rdp::{
     map_audio_mode, map_keyboard_hook_mode, map_network_profile, next_dpi_cycle_step,
     next_mode_cycle_step, normalize_desktop_scale_factor, normalize_rdp_dimensions,
     pack_key_lparam, pack_point_lparam, plan_display_layout, probe_mstscax_com, resolve_endpoint,
-    resolve_endpoint_with_timeout, scancode, scancode_to_vk, unpack_key_lparam, unpack_point_lparam,
-    validate_session_config,
+    resolve_endpoint_with_timeout, scancode, scancode_to_vk, unpack_key_lparam,
+    unpack_point_lparam, validate_session_config,
 };
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1013,7 +1013,10 @@ fn square_grid_rects_maximizes_squares_without_overlap_across_counts_and_reserve
             work_reserved.contains_rect(*r),
             "10 窗方格 {i} 越出预留后工作区: {r:?}"
         );
-        assert!(r.top >= 52, "10 窗方格 {i} 严禁侵入顶部 52px 迷你总控条预留区");
+        assert!(
+            r.top >= 52,
+            "10 窗方格 {i} 严禁侵入顶部 52px 迷你总控条预留区"
+        );
         for (j, other) in ten.iter().enumerate().skip(i + 1) {
             assert!(!r.overlaps(*other), "10 窗方格 {i} 与 {j} 不得重叠");
         }
@@ -1083,7 +1086,10 @@ fn focus_and_strip_rects_places_main_left_and_square_tiles_right() {
         assert!(work_reserved.contains_rect(*r));
         assert!(!r.overlaps(main_rect));
         for (j, other) in ten.iter().enumerate().skip(i + 1) {
-            assert!(!r.overlaps(*other), "FocusAndStrip 小窗 {i} 与 {j} 不得重叠");
+            assert!(
+                !r.overlaps(*other),
+                "FocusAndStrip 小窗 {i} 与 {j} 不得重叠"
+            );
         }
     }
 
@@ -1102,7 +1108,12 @@ fn focus_and_strip_rects_places_main_left_and_square_tiles_right() {
         }
         let sizes = vec![(1920u16, 1080u16); count];
         assert_eq!(
-            compute_arrange_rects(work_reserved, WindowArrangeMode::FocusAndStrip, &sizes, (16, 39)),
+            compute_arrange_rects(
+                work_reserved,
+                WindowArrangeMode::FocusAndStrip,
+                &sizes,
+                (16, 39)
+            ),
             rects
         );
     }
