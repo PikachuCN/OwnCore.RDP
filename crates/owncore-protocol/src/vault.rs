@@ -273,6 +273,30 @@ impl RdpDisplayMode {
     }
 }
 
+/// RDP 本地窗口画面缩放填充模式（与远端分辨率锁定策略正交解耦）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpScaleMode {
+    /// 等比居中适应窗口（默认，启用 `SmartSizing` 保持宽高比）。
+    #[default]
+    FitAspect,
+    /// 铺满窗口去黑边（启用 `SmartSizing` 占满内容区，适配小方格微窗）。
+    StretchFill,
+    /// 固定画布倍率（50–200%，关闭 `SmartSizing` 并写入 `ZoomLevel`）。
+    FixedZoom,
+}
+
+impl RdpScaleMode {
+    /// 返回中文展示名称（零 Emoji）。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FitAspect => "等比居中",
+            Self::StretchFill => "铺满填充",
+            Self::FixedZoom => "固定倍率",
+        }
+    }
+}
+
 /// 全局或最终解析后的完整 RDP 连接选项。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdpOptions {
@@ -327,12 +351,21 @@ pub struct RdpOptions {
     /// 远程桌面 DPI 缩放百分比（`0` 表示自动跟随本机显示器 DPI，非零有效范围 `100..=300`）。
     #[serde(default = "default_dpi_scale")]
     pub desktop_scale_factor: u16,
-    /// 是否启用 `DISPLAYCONTROL` 动态分辨率调整（向后兼容旧版配置；优先由 [`display_mode`](Self::display_mode) 统一控制）。
-    #[serde(default = "default_true")]
+    /// 是否启用 `DISPLAYCONTROL` 动态分辨率调整（向后兼容旧版配置；优先由 [`resolution_locked`](Self::resolution_locked) 与 [`display_mode`](Self::display_mode) 统一控制）。
+    #[serde(default)]
     pub dynamic_resolution: bool,
-    /// 三态互斥显示模式（`None` 时按历史 JSON 的 `dynamic_resolution` / `smart_sizing` 自动推导）。
+    /// 三态互斥显示模式（向后兼容字段；`None` 时按历史 JSON 的 `dynamic_resolution` / `smart_sizing` 自动推导）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_mode: Option<RdpDisplayMode>,
+    /// 是否锁定远端桌面分辨率（默认 `Some(true)`；`None` 时兼容旧版 JSON 按 `display_mode` / `dynamic_resolution` 自动推导）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_locked: Option<bool>,
+    /// 本地窗口画面缩放填充模式（默认 `Some(RdpScaleMode::FitAspect)`；`None` 时按 `display_mode` / `smart_sizing` 自动推导）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_mode: Option<RdpScaleMode>,
+    /// 平铺至紧凑方格微窗时是否自动启用 22px 超薄顶栏（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub compact_chrome_on_tile: bool,
     /// 拆出窗口初始坐标（`None` 表示自动居中或按排列策略摆放）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_window_pos: Option<WindowPosition>,
@@ -358,8 +391,11 @@ impl Default for RdpOptions {
             persistent_bitmap_caching: true,
             keyboard_hook_mode: KeyboardHookMode::OnlyWhenFullScreen,
             desktop_scale_factor: default_dpi_scale(),
-            dynamic_resolution: true,
-            display_mode: Some(RdpDisplayMode::DynamicResolution),
+            dynamic_resolution: false,
+            display_mode: Some(RdpDisplayMode::FitAspect),
+            resolution_locked: Some(true),
+            scale_mode: Some(RdpScaleMode::FitAspect),
+            compact_chrome_on_tile: true,
             initial_window_pos: None,
         }
     }
@@ -379,55 +415,124 @@ impl RdpOptions {
         }
     }
 
-    /// 解析当前生效的三态互斥显示模式（旧 JSON 缺失 `display_mode` 时按布尔标志向后兼容推导）。
-    pub const fn effective_display_mode(&self) -> RdpDisplayMode {
-        if let Some(mode) = self.display_mode {
-            mode
-        } else if self.dynamic_resolution {
-            RdpDisplayMode::DynamicResolution
-        } else if self.smart_sizing {
-            RdpDisplayMode::FitAspect
+    /// 解析当前是否锁定远端桌面分辨率（优先读取 `resolution_locked`，缺失时兼容旧版 `display_mode` 与 `dynamic_resolution`）。
+    pub const fn effective_resolution_locked(&self) -> bool {
+        if let Some(locked) = self.resolution_locked {
+            locked
+        } else if let Some(mode) = self.display_mode {
+            !matches!(mode, RdpDisplayMode::DynamicResolution)
         } else {
-            RdpDisplayMode::FixedZoom
+            !self.dynamic_resolution
         }
     }
 
-    /// 切换三态互斥显示模式，并同步更新向后兼容的 `dynamic_resolution` 与 `smart_sizing` 标志。
+    /// 解析当前生效的本地窗口画面缩放填充模式（优先读取 `scale_mode`，缺失时从 `display_mode` / `smart_sizing` 推导）。
+    pub const fn effective_scale_mode(&self) -> RdpScaleMode {
+        if let Some(mode) = self.scale_mode {
+            mode
+        } else if let Some(display_mode) = self.display_mode {
+            match display_mode {
+                RdpDisplayMode::FixedZoom => RdpScaleMode::FixedZoom,
+                RdpDisplayMode::DynamicResolution | RdpDisplayMode::FitAspect => {
+                    RdpScaleMode::FitAspect
+                }
+            }
+        } else if self.smart_sizing {
+            RdpScaleMode::FitAspect
+        } else {
+            RdpScaleMode::FixedZoom
+        }
+    }
+
+    /// 解析当前生效的三态互斥显示模式（兼容旧版调用方；自动映射自正交 `resolution_locked` 与 `scale_mode`）。
+    pub const fn effective_display_mode(&self) -> RdpDisplayMode {
+        if !self.effective_resolution_locked() {
+            RdpDisplayMode::DynamicResolution
+        } else if matches!(self.effective_scale_mode(), RdpScaleMode::FixedZoom) {
+            RdpDisplayMode::FixedZoom
+        } else {
+            RdpDisplayMode::FitAspect
+        }
+    }
+
+    /// 切换远端分辨率锁定状态，保留既有本地缩放模式，并同步更新向后兼容字段。
+    pub fn set_resolution_locked(&mut self, locked: bool) {
+        let scale = self.effective_scale_mode();
+        self.resolution_locked = Some(locked);
+        self.scale_mode = Some(scale);
+        self.dynamic_resolution = !locked;
+        self.smart_sizing = !matches!(scale, RdpScaleMode::FixedZoom);
+        self.display_mode = Some(self.effective_display_mode());
+    }
+
+    /// 切换本地窗口画面缩放填充模式，保留既有远端分辨率锁定策略，并同步更新向后兼容字段。
+    pub fn set_scale_mode(&mut self, mode: RdpScaleMode) {
+        let locked = self.effective_resolution_locked();
+        self.resolution_locked = Some(locked);
+        self.scale_mode = Some(mode);
+        self.dynamic_resolution = !locked;
+        self.smart_sizing = !matches!(mode, RdpScaleMode::FixedZoom);
+        self.display_mode = Some(self.effective_display_mode());
+    }
+
+    /// 切换三态互斥显示模式，并同步更新 `resolution_locked`、`scale_mode`、`dynamic_resolution` 与 `smart_sizing` 标志。
     pub fn set_display_mode(&mut self, mode: RdpDisplayMode) {
+        let locked = !matches!(mode, RdpDisplayMode::DynamicResolution);
+        let scale = match mode {
+            RdpDisplayMode::FixedZoom => RdpScaleMode::FixedZoom,
+            RdpDisplayMode::DynamicResolution | RdpDisplayMode::FitAspect => {
+                RdpScaleMode::FitAspect
+            }
+        };
         self.display_mode = Some(mode);
-        self.dynamic_resolution = mode == RdpDisplayMode::DynamicResolution;
-        self.smart_sizing = mode != RdpDisplayMode::FixedZoom;
+        self.resolution_locked = Some(locked);
+        self.scale_mode = Some(scale);
+        self.dynamic_resolution = !locked;
+        self.smart_sizing = !matches!(scale, RdpScaleMode::FixedZoom);
     }
 
     /// 将主机级局部覆盖应用到全局基线配置，产出最终生效的 [`RdpOptions`]。
     pub fn apply_override(&self, ov: &RdpOptionsOverride) -> Self {
-        let base_mode = self.effective_display_mode();
-        let resolved_mode = if let Some(mode) = ov.display_mode {
-            mode
-        } else if ov.dynamic_resolution.is_some() || ov.smart_sizing.is_some() {
-            match (ov.dynamic_resolution, ov.smart_sizing) {
-                (Some(true), _) => RdpDisplayMode::DynamicResolution,
-                (Some(false), Some(true)) => RdpDisplayMode::FitAspect,
-                (Some(false), Some(false)) => RdpDisplayMode::FixedZoom,
-                (Some(false), None) => {
-                    if self.smart_sizing && base_mode != RdpDisplayMode::FixedZoom {
-                        RdpDisplayMode::FitAspect
-                    } else {
-                        RdpDisplayMode::FixedZoom
-                    }
-                }
-                (None, Some(false)) => RdpDisplayMode::FixedZoom,
-                (None, Some(true)) => {
-                    if base_mode == RdpDisplayMode::DynamicResolution {
-                        RdpDisplayMode::DynamicResolution
-                    } else {
-                        RdpDisplayMode::FitAspect
-                    }
-                }
-                (None, None) => base_mode,
-            }
+        let base_locked = self.effective_resolution_locked();
+        let base_scale = self.effective_scale_mode();
+
+        let resolved_locked = if let Some(locked) = ov.resolution_locked {
+            locked
+        } else if let Some(mode) = ov.display_mode {
+            !matches!(mode, RdpDisplayMode::DynamicResolution)
+        } else if let Some(dyn_res) = ov.dynamic_resolution {
+            !dyn_res
+        } else if ov.scale_mode.is_none() && ov.smart_sizing == Some(false) {
+            true
         } else {
-            base_mode
+            base_locked
+        };
+
+        let resolved_scale = if let Some(scale) = ov.scale_mode {
+            scale
+        } else if let Some(mode) = ov.display_mode {
+            match mode {
+                RdpDisplayMode::FixedZoom => RdpScaleMode::FixedZoom,
+                RdpDisplayMode::DynamicResolution | RdpDisplayMode::FitAspect => {
+                    RdpScaleMode::FitAspect
+                }
+            }
+        } else if let Some(smart) = ov.smart_sizing {
+            if smart {
+                if matches!(base_scale, RdpScaleMode::StretchFill) {
+                    RdpScaleMode::StretchFill
+                } else {
+                    RdpScaleMode::FitAspect
+                }
+            } else {
+                RdpScaleMode::FixedZoom
+            }
+        } else if ov.dynamic_resolution == Some(true)
+            && matches!(base_scale, RdpScaleMode::FixedZoom)
+        {
+            RdpScaleMode::FitAspect
+        } else {
+            base_scale
         };
 
         let mut merged = Self {
@@ -448,7 +553,7 @@ impl RdpOptions {
             max_reconnect_attempts: ov
                 .max_reconnect_attempts
                 .unwrap_or(self.max_reconnect_attempts),
-            smart_sizing: self.smart_sizing,
+            smart_sizing: !matches!(resolved_scale, RdpScaleMode::FixedZoom),
             window_topmost: ov.window_topmost.unwrap_or(self.window_topmost),
             persistent_bitmap_caching: ov
                 .persistent_bitmap_caching
@@ -457,11 +562,16 @@ impl RdpOptions {
             desktop_scale_factor: Self::clamp_dpi_scale(
                 ov.desktop_scale_factor.unwrap_or(self.desktop_scale_factor),
             ),
-            dynamic_resolution: self.dynamic_resolution,
-            display_mode: self.display_mode,
+            dynamic_resolution: !resolved_locked,
+            display_mode: None,
+            resolution_locked: Some(resolved_locked),
+            scale_mode: Some(resolved_scale),
+            compact_chrome_on_tile: ov
+                .compact_chrome_on_tile
+                .unwrap_or(self.compact_chrome_on_tile),
             initial_window_pos: ov.initial_window_pos.or(self.initial_window_pos),
         };
-        merged.set_display_mode(resolved_mode);
+        merged.display_mode = Some(merged.effective_display_mode());
         merged
     }
 }
@@ -507,6 +617,12 @@ pub struct RdpOptionsOverride {
     pub dynamic_resolution: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_mode: Option<RdpDisplayMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_mode: Option<RdpScaleMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_chrome_on_tile: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_window_pos: Option<WindowPosition>,
 }
@@ -615,6 +731,7 @@ pub struct GroupEntry {
 pub enum BuiltInColumnKind {
     Name,
     HostAddress,
+    Latency,
     Username,
     CredentialSource,
     SecurityTier,
@@ -652,6 +769,20 @@ pub struct ColumnDef {
 }
 
 impl ColumnDef {
+    /// 返回内置「延迟」列的默认定义（确定性 UUID，供初始化与旧库自动补全迁移复用）。
+    pub fn default_latency_column() -> Self {
+        Self {
+            id: Uuid::from_u128(0x4f43_0001_0000_0000_0000_0000_0000_000a),
+            key: "latency".to_string(),
+            name: "延迟".to_string(),
+            width_px: 86,
+            visible: true,
+            pinned: false,
+            built_in_kind: Some(BuiltInColumnKind::Latency),
+            sort_order: 2,
+        }
+    }
+
     /// 返回桌面端默认的内置列布局（确定性 UUID，便于首次初始化与重置）。
     pub fn default_columns() -> Vec<Self> {
         let specs = [
@@ -672,6 +803,15 @@ impl ColumnDef {
                 true,
                 false,
                 BuiltInColumnKind::HostAddress,
+            ),
+            (
+                0x0a,
+                "latency",
+                "延迟",
+                86,
+                true,
+                false,
+                BuiltInColumnKind::Latency,
             ),
             (
                 3,
@@ -842,6 +982,9 @@ pub struct VaultSettings {
     /// 关闭主窗口时是否最小化至系统托盘。
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    /// 解锁保险库后是否自动执行一次限流并发延迟测速（默认开启）。
+    #[serde(default = "default_true")]
+    pub auto_probe_latency_on_unlock: bool,
     /// 更新时间戳（Unix 秒）。
     #[serde(default)]
     pub updated_at: i64,
@@ -858,6 +1001,7 @@ impl Default for VaultSettings {
             auto_backup_enabled: true,
             auto_backup_retention: default_auto_backup_retention(),
             minimize_to_tray: true,
+            auto_probe_latency_on_unlock: true,
             updated_at: 0,
         }
     }
@@ -1015,32 +1159,58 @@ mod tests {
         assert_eq!(def.width, 0);
         assert_eq!(def.height, 0);
         assert_eq!(def.desktop_scale_factor, AUTO_DPI_SCALE_FACTOR);
-        assert_eq!(def.display_mode, Some(RdpDisplayMode::DynamicResolution));
-        assert_eq!(
-            def.effective_display_mode(),
-            RdpDisplayMode::DynamicResolution
-        );
+        assert_eq!(def.resolution_locked, Some(true));
+        assert!(def.effective_resolution_locked());
+        assert_eq!(def.scale_mode, Some(RdpScaleMode::FitAspect));
+        assert_eq!(def.effective_scale_mode(), RdpScaleMode::FitAspect);
+        assert_eq!(def.display_mode, Some(RdpDisplayMode::FitAspect));
+        assert_eq!(def.effective_display_mode(), RdpDisplayMode::FitAspect);
+        assert!(!def.dynamic_resolution);
+        assert!(def.smart_sizing);
+        assert!(def.compact_chrome_on_tile);
         assert_eq!(RdpOptions::clamp_dpi_scale(0), 0);
         assert_eq!(RdpOptions::clamp_dpi_scale(50), 100);
         assert_eq!(RdpOptions::clamp_dpi_scale(150), 150);
         assert_eq!(RdpOptions::clamp_dpi_scale(400), 300);
 
-        // 旧版 JSON 缺失 display_mode 时的向后兼容推导
+        // RdpScaleMode 序列化与纯中文标签
+        for (mode, expected_json, expected_label) in [
+            (RdpScaleMode::FitAspect, "\"fit_aspect\"", "等比居中"),
+            (RdpScaleMode::StretchFill, "\"stretch_fill\"", "铺满填充"),
+            (RdpScaleMode::FixedZoom, "\"fixed_zoom\"", "固定倍率"),
+        ] {
+            let encoded = serde_json::to_string(&mode).expect("serialize RdpScaleMode");
+            assert_eq!(encoded, expected_json);
+            let decoded: RdpScaleMode =
+                serde_json::from_str(&encoded).expect("deserialize RdpScaleMode");
+            assert_eq!(decoded, mode);
+            assert_eq!(mode.label(), expected_label);
+        }
+        assert_eq!(RdpScaleMode::default(), RdpScaleMode::FitAspect);
+
+        // 旧版 JSON 缺失 resolution_locked / scale_mode / display_mode 时的向后兼容推导
         let legacy_dyn: RdpOptions = serde_json::from_str(
             r#"{"width":1920,"height":1080,"dynamic_resolution":true,"smart_sizing":true}"#,
         )
         .expect("legacy dynamic");
         assert_eq!(legacy_dyn.display_mode, None);
+        assert_eq!(legacy_dyn.resolution_locked, None);
+        assert_eq!(legacy_dyn.scale_mode, None);
+        assert!(!legacy_dyn.effective_resolution_locked());
+        assert_eq!(legacy_dyn.effective_scale_mode(), RdpScaleMode::FitAspect);
         assert_eq!(
             legacy_dyn.effective_display_mode(),
             RdpDisplayMode::DynamicResolution
         );
+        assert!(legacy_dyn.compact_chrome_on_tile);
 
         let legacy_fit: RdpOptions = serde_json::from_str(
             r#"{"width":1920,"height":1080,"dynamic_resolution":false,"smart_sizing":true}"#,
         )
         .expect("legacy fit");
         assert_eq!(legacy_fit.display_mode, None);
+        assert!(legacy_fit.effective_resolution_locked());
+        assert_eq!(legacy_fit.effective_scale_mode(), RdpScaleMode::FitAspect);
         assert_eq!(
             legacy_fit.effective_display_mode(),
             RdpDisplayMode::FitAspect
@@ -1051,50 +1221,129 @@ mod tests {
         )
         .expect("legacy fixed");
         assert_eq!(legacy_fixed.display_mode, None);
+        assert!(legacy_fixed.effective_resolution_locked());
+        assert_eq!(legacy_fixed.effective_scale_mode(), RdpScaleMode::FixedZoom);
         assert_eq!(
             legacy_fixed.effective_display_mode(),
             RdpDisplayMode::FixedZoom
         );
 
-        // set_display_mode 同步互斥布尔标志
+        // 旧版 JSON 显式带有 display_mode 但缺少 resolution_locked / scale_mode
+        let legacy_mode_dyn: RdpOptions =
+            serde_json::from_str(r#"{"display_mode":"dynamic_resolution"}"#)
+                .expect("legacy display_mode dynamic");
+        assert_eq!(legacy_mode_dyn.resolution_locked, None);
+        assert!(!legacy_mode_dyn.effective_resolution_locked());
+        assert_eq!(
+            legacy_mode_dyn.effective_scale_mode(),
+            RdpScaleMode::FitAspect
+        );
+        assert_eq!(
+            legacy_mode_dyn.effective_display_mode(),
+            RdpDisplayMode::DynamicResolution
+        );
+
+        let legacy_mode_fixed: RdpOptions =
+            serde_json::from_str(r#"{"display_mode":"fixed_zoom"}"#)
+                .expect("legacy display_mode fixed");
+        assert!(legacy_mode_fixed.effective_resolution_locked());
+        assert_eq!(
+            legacy_mode_fixed.effective_scale_mode(),
+            RdpScaleMode::FixedZoom
+        );
+        assert_eq!(
+            legacy_mode_fixed.effective_display_mode(),
+            RdpDisplayMode::FixedZoom
+        );
+
+        // 空 JSON 与新默认行为一致
+        let empty_opts: RdpOptions = serde_json::from_str("{}").expect("empty rdp options");
+        assert!(empty_opts.effective_resolution_locked());
+        assert_eq!(empty_opts.effective_scale_mode(), RdpScaleMode::FitAspect);
+        assert_eq!(
+            empty_opts.effective_display_mode(),
+            RdpDisplayMode::FitAspect
+        );
+        assert!(empty_opts.compact_chrome_on_tile);
+
+        // 正交 setter 与 set_display_mode 同步一致性
         let mut opts = RdpOptions::default();
+        opts.set_scale_mode(RdpScaleMode::StretchFill);
+        assert_eq!(opts.resolution_locked, Some(true));
+        assert_eq!(opts.scale_mode, Some(RdpScaleMode::StretchFill));
+        assert!(!opts.dynamic_resolution);
+        assert!(opts.smart_sizing);
+        assert_eq!(opts.display_mode, Some(RdpDisplayMode::FitAspect));
+
+        opts.set_resolution_locked(false);
+        assert_eq!(opts.resolution_locked, Some(false));
+        assert_eq!(opts.scale_mode, Some(RdpScaleMode::StretchFill));
+        assert!(opts.dynamic_resolution);
+        assert!(opts.smart_sizing);
+        assert_eq!(opts.display_mode, Some(RdpDisplayMode::DynamicResolution));
+
         opts.set_display_mode(RdpDisplayMode::FitAspect);
         assert_eq!(opts.display_mode, Some(RdpDisplayMode::FitAspect));
+        assert_eq!(opts.resolution_locked, Some(true));
+        assert_eq!(opts.scale_mode, Some(RdpScaleMode::FitAspect));
         assert!(!opts.dynamic_resolution);
         assert!(opts.smart_sizing);
 
         opts.set_display_mode(RdpDisplayMode::FixedZoom);
         assert_eq!(opts.display_mode, Some(RdpDisplayMode::FixedZoom));
+        assert_eq!(opts.resolution_locked, Some(true));
+        assert_eq!(opts.scale_mode, Some(RdpScaleMode::FixedZoom));
         assert!(!opts.dynamic_resolution);
         assert!(!opts.smart_sizing);
 
-        // apply_override 合并显式 display_mode 及旧版布尔局部覆盖
+        // apply_override 合并新正交字段与旧版 display_mode / 布尔局部覆盖
+        let merged_ortho = def.apply_override(&RdpOptionsOverride {
+            resolution_locked: Some(false),
+            scale_mode: Some(RdpScaleMode::StretchFill),
+            compact_chrome_on_tile: Some(false),
+            ..Default::default()
+        });
+        assert!(!merged_ortho.effective_resolution_locked());
+        assert_eq!(merged_ortho.effective_scale_mode(), RdpScaleMode::StretchFill);
+        assert!(merged_ortho.dynamic_resolution);
+        assert!(merged_ortho.smart_sizing);
+        assert!(!merged_ortho.compact_chrome_on_tile);
+
         let merged_explicit = def.apply_override(&RdpOptionsOverride {
-            display_mode: Some(RdpDisplayMode::FitAspect),
+            display_mode: Some(RdpDisplayMode::DynamicResolution),
             desktop_scale_factor: Some(0),
             ..Default::default()
         });
         assert_eq!(
             merged_explicit.effective_display_mode(),
-            RdpDisplayMode::FitAspect
+            RdpDisplayMode::DynamicResolution
         );
-        assert!(!merged_explicit.dynamic_resolution);
+        assert!(!merged_explicit.effective_resolution_locked());
+        assert!(merged_explicit.dynamic_resolution);
         assert!(merged_explicit.smart_sizing);
         assert_eq!(merged_explicit.desktop_scale_factor, 0);
 
-        let merged_disable_dyn = def.apply_override(&RdpOptionsOverride {
+        let mut base_dyn = RdpOptions::default();
+        base_dyn.set_display_mode(RdpDisplayMode::DynamicResolution);
+        let merged_disable_dyn = base_dyn.apply_override(&RdpOptionsOverride {
             dynamic_resolution: Some(false),
             ..Default::default()
         });
+        assert!(merged_disable_dyn.effective_resolution_locked());
         assert_eq!(
             merged_disable_dyn.effective_display_mode(),
             RdpDisplayMode::FitAspect
         );
 
-        let merged_disable_smart = def.apply_override(&RdpOptionsOverride {
+        let merged_disable_smart = base_dyn.apply_override(&RdpOptionsOverride {
             smart_sizing: Some(false),
             ..Default::default()
         });
+        assert!(merged_disable_smart.effective_resolution_locked());
+        assert_eq!(
+            merged_disable_smart.effective_scale_mode(),
+            RdpScaleMode::FixedZoom
+        );
         assert_eq!(
             merged_disable_smart.effective_display_mode(),
             RdpDisplayMode::FixedZoom
@@ -1109,9 +1358,56 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
+            merged_enable_smart.effective_scale_mode(),
+            RdpScaleMode::FitAspect
+        );
+        assert_eq!(
             merged_enable_smart.effective_display_mode(),
             RdpDisplayMode::FitAspect
         );
+    }
+
+    #[test]
+    fn default_columns_include_latency_after_host_address_and_vault_settings_defaults() {
+        let cols = ColumnDef::default_columns();
+        assert_eq!(cols.len(), 10);
+        assert_eq!(cols[0].built_in_kind, Some(BuiltInColumnKind::Name));
+        assert_eq!(cols[1].built_in_kind, Some(BuiltInColumnKind::HostAddress));
+
+        let latency = &cols[2];
+        assert_eq!(*latency, ColumnDef::default_latency_column());
+        assert_eq!(
+            latency.id,
+            Uuid::from_u128(0x4f43_0001_0000_0000_0000_0000_0000_000a)
+        );
+        assert_eq!(latency.key, "latency");
+        assert_eq!(latency.name, "延迟");
+        assert_eq!(latency.width_px, 86);
+        assert!(latency.visible);
+        assert!(!latency.pinned);
+        assert_eq!(latency.built_in_kind, Some(BuiltInColumnKind::Latency));
+
+        for (idx, col) in cols.iter().enumerate() {
+            assert_eq!(col.sort_order, idx as i64);
+        }
+
+        let latency_json =
+            serde_json::to_string(&BuiltInColumnKind::Latency).expect("serialize Latency");
+        assert_eq!(latency_json, "\"latency\"");
+        let latency_back: BuiltInColumnKind =
+            serde_json::from_str(&latency_json).expect("deserialize Latency");
+        assert_eq!(latency_back, BuiltInColumnKind::Latency);
+
+        // VaultSettings 默认开启解锁自动测速，并向后兼容旧 JSON
+        let default_settings = VaultSettings::default();
+        assert!(default_settings.auto_probe_latency_on_unlock);
+        let legacy_settings: VaultSettings =
+            serde_json::from_str("{}").expect("deserialize legacy VaultSettings");
+        assert!(legacy_settings.auto_probe_latency_on_unlock);
+        let disabled_settings: VaultSettings =
+            serde_json::from_str(r#"{"auto_probe_latency_on_unlock":false}"#)
+                .expect("deserialize disabled auto probe");
+        assert!(!disabled_settings.auto_probe_latency_on_unlock);
     }
 
     #[test]

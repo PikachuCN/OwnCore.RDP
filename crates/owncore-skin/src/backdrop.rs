@@ -3,18 +3,17 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use gpui::RenderImage;
 use image::imageops::{self, FilterType};
-use image::{Frame, ImageReader, RgbaImage};
+use image::{Frame, RgbaImage};
 
-use crate::archive::{image_decode_limits, validate_image_bytes};
+use crate::archive::{decode_supported_image_rgba, validate_image_bytes};
 use crate::manifest::GradientMeshSpec;
 use crate::theme::{MAX_WALLPAPER_BLUR_PX, WallpaperFit, parse_hex_rgb_bytes};
-use crate::{SkinError, SkinResult};
+use crate::SkinResult;
 
 /// 声明式渐变网格默认光栅化宽度（像素）。
 pub const DEFAULT_MESH_WIDTH: u32 = 512;
@@ -370,10 +369,7 @@ pub fn load_wallpaper_rgba_from_path(path: &Path) -> SkinResult<RgbaImage> {
     let raw = fs::read(path)?;
     let declared_ext = path.extension().and_then(|e| e.to_str());
     let kind = validate_image_bytes(&raw, declared_ext)?;
-    let mut reader = ImageReader::with_format(Cursor::new(&raw), kind.image_format());
-    reader.limits(image_decode_limits());
-    let dyn_img = reader.decode().map_err(SkinError::Image)?;
-    Ok(dyn_img.to_rgba8())
+    decode_supported_image_rgba(kind, &raw)
 }
 
 /// 将标准 `RgbaImage` 转换为 GPUI 原生 BGRA 像素顺序的 `Arc<gpui::RenderImage>`。

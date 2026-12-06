@@ -6,23 +6,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton,
-    PathPromptOptions, Render, SharedString, Stateful, Subscription, UniformListScrollHandle,
-    Window, WindowAppearance, WindowBackgroundAppearance, actions, div, prelude::*, px,
+    App, Bounds, Context, Div, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent,
+    MouseButton, PathPromptOptions, Render, SharedString, Stateful, Subscription, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, actions, div, point, prelude::*, px, size,
 };
 use owncore_crypto::{KdfParams as CryptoKdfParams, SecretString};
 use owncore_protocol::{
-    AUTO_DPI_SCALE_FACTOR, BroadcastCoordinateMode, ColumnDef, ControlPlaneProxyMode,
-    CredentialSource, DEFAULT_RDP_PORT, ErrorCode, GroupEntry, HostEntry, PairingSessionMode,
-    PairingStatus, ProxyAuth, ProxyBinding, ProxyKind, ProxyProfile, RdpDisplayMode, RdpInputEvent,
-    RdpOptions, RdpOptionsOverride, RdpSessionConfig, RdpSessionState, ReportTicketRequest,
-    ResolvedProxyTarget, SecretRecord, SecurityTier, SensitiveString, SshAuth, TicketSessionState,
-    TicketStatus, TotpUnlockRequest, VaultItemType, VaultPushRequest, VaultRuntimeMode,
-    WindowArrangeMode, parse_host_port, validate_host,
+    AUTO_DPI_SCALE_FACTOR, ArrangeOptions, BroadcastCoordinateMode, ColumnDef,
+    ControlPlaneProxyMode, CredentialSource, DEFAULT_RDP_PORT, ErrorCode, GroupEntry, HostEntry,
+    PairingSessionMode, PairingStatus, ProxyAuth, ProxyBinding, ProxyKind, ProxyProfile,
+    RdpDisplayMode, RdpInputEvent, RdpOptions, RdpOptionsOverride, RdpScaleMode, RdpSessionConfig,
+    RdpSessionState, ReportTicketRequest, ResolvedProxyTarget, SecretRecord, SecurityTier,
+    SensitiveString, SshAuth, TicketSessionState, TicketStatus, TotpUnlockRequest, VaultItemType,
+    VaultPushRequest, VaultRuntimeMode, WindowArrangeMode, parse_host_port, validate_host,
 };
-use owncore_proxy::{probe_proxy, probe_target_via_proxy};
+use owncore_proxy::{probe_proxy, probe_target_via_proxy, probe_target_via_proxy_with_timeout};
 use owncore_rdp::{
-    NativeHwndBroadcastTarget, RdpConnectRequest, RdpEvent, normalize_desktop_scale_factor,
+    BatchDisplayUpdate, NativeHwndBroadcastTarget, RdpConnectRequest, RdpEvent,
+    normalize_desktop_scale_factor,
 };
 use owncore_skin::{
     GlassPreset, GlassTuning, ResolvedTheme, SemanticTone, SkinExportRequest, ThemeMode,
@@ -40,8 +42,9 @@ use uuid::Uuid;
 
 use crate::logging::{LogLevel, StructuredLogStore};
 use crate::platform::{
-    CloseBehavior, MAIN_WINDOW_TITLE, SystemTrayManager, TrayCommand, apply_main_window_material,
-    hide_main_window_to_tray, restore_main_window_from_tray, system_idle_seconds,
+    CloseBehavior, MAIN_WINDOW_TITLE, MINI_DOCK_WINDOW_TITLE, SystemTrayManager, TrayCommand,
+    apply_main_window_material, apply_mini_dock_window_style, hide_main_window_to_tray,
+    restore_main_window_from_tray, set_window_topmost_by_title, system_idle_seconds,
     validate_safe_external_url,
 };
 use crate::state::{
@@ -65,6 +68,10 @@ use crate::ui::toast::render_toast_stack;
 use crate::views::hosts::{
     HostModalInputs, HostRdpOverrideCallbacks, HostsViewCallbacks, ImportModalInputs,
     render_host_editor_modal, render_hosts_view, render_import_modal,
+};
+use crate::views::mini_dock::{
+    MINI_DOCK_HEIGHT_PX, MINI_DOCK_WIDTH_PX, MiniDockSnapshot, MiniDockView,
+    compute_mini_dock_physical_reserve_px,
 };
 use crate::views::modals::{
     AppearanceModalCallbacks, BackupsModalCallbacks, ColumnsModalCallbacks, GroupsModalCallbacks,
@@ -372,6 +379,8 @@ pub struct OwnCoreApp {
     state: DesktopState,
     focus_handle: FocusHandle,
     tray: Option<SystemTrayManager>,
+    mini_dock_window: Option<WindowHandle<MiniDockView>>,
+    cloud_auto_probed_once: bool,
     host_list_scroll: UniformListScrollHandle,
     last_pairing_poll: Instant,
     last_tooltip_text: String,
@@ -1074,6 +1083,8 @@ impl OwnCoreApp {
             state,
             focus_handle,
             tray,
+            mini_dock_window: None,
+            cloud_auto_probed_once: false,
             host_list_scroll: UniformListScrollHandle::new(),
             last_pairing_poll: Instant::now(),
             last_tooltip_text: String::new(),
@@ -1133,14 +1144,19 @@ impl OwnCoreApp {
         self.set_backup_pass.update(cx, |i, cx| i.clear(cx));
     }
 
-    /// 统一锁屏入口：原地清零 Vault/密钥解析器/配对状态，并同步清空全部敏感 `TextInput`。
+    /// 统一锁屏入口：原地清零 Vault/密钥解析器/配对状态，关闭置顶迷你总控条并清空全部敏感 `TextInput`。
     fn lock_vault_now(&mut self, reason: &str, cx: &mut Context<Self>) {
+        if self.state.mini_dock_open || self.mini_dock_window.is_some() {
+            self.close_mini_dock_and_restore_main(true, cx);
+        }
+        self.cloud_auto_probed_once = false;
         self.state.lock_vault_and_clear_secrets(reason);
         self.clear_all_sensitive_inputs(cx);
     }
 
-    /// 退出前优雅断开全部原生 RDP 会话与回环代理隧道，并立即清零内存中所有敏感凭据、密钥与敏感输入框。
+    /// 退出前优雅断开全部原生 RDP 会话与回环代理隧道，关闭迷你总控条并立即清零内存中所有敏感凭据。
     fn cleanup_before_exit(&mut self, cx: &mut Context<Self>) {
+        self.close_mini_dock_and_restore_main(false, cx);
         let mgr = Arc::clone(&self.state.session_manager);
         let rt = Arc::clone(&self.state.tokio_rt);
         rt.block_on(async move {
@@ -1148,6 +1164,8 @@ impl OwnCoreApp {
         });
         self.state.sessions.clear();
         self.state.active_session_id = None;
+        self.state.selected_session_ids.clear();
+        self.state.expanded_session_id = None;
         self.lock_vault_now("应用退出清理", cx);
     }
 
@@ -1225,6 +1243,9 @@ impl OwnCoreApp {
             has_backdrop,
         );
         self.state.session_manager.set_dark_titlebar_all(is_dark);
+        if self.state.mini_dock_open {
+            let _ = apply_mini_dock_window_style(is_dark, true);
+        }
         self.state.save_desktop_prefs();
         cx.notify();
     }
@@ -1267,7 +1288,11 @@ impl OwnCoreApp {
             dirty = true;
             match cmd {
                 TrayCommand::OpenMainWindow => {
-                    restore_main_window_from_tray();
+                    if self.state.mini_dock_open || self.mini_dock_window.is_some() {
+                        self.close_mini_dock_and_restore_main(true, cx);
+                    } else {
+                        restore_main_window_from_tray();
+                    }
                     window.activate_window();
                 }
                 TrayCommand::LockVault => {
@@ -1364,26 +1389,43 @@ impl OwnCoreApp {
                 };
                 self.state.push_toast(tone, msg, None);
             }
-            AppAsyncEvent::TargetProbeFinished { host_id, result } => {
-                if host_id != Uuid::nil() {
-                    self.state.target_probes.insert(host_id, result.clone());
+            AppAsyncEvent::TargetProbeFinished {
+                host_id,
+                result,
+                silent,
+            } => {
+                if let Some((ok, total)) = self
+                    .state
+                    .finish_host_probe_result(host_id, result.clone())
+                {
+                    self.state.push_toast(
+                        if ok > 0 {
+                            SemanticTone::Emerald
+                        } else {
+                            SemanticTone::Amber
+                        },
+                        format!("延迟测速完成：{ok}/{total} 台主机可达"),
+                        None,
+                    );
                 }
-                let tone = if result.reachable {
-                    SemanticTone::Emerald
-                } else {
-                    SemanticTone::Rose
-                };
-                let target = format!(
-                    "{}:{}",
-                    result.target_host.as_deref().unwrap_or("--"),
-                    result.target_port.unwrap_or(3389)
-                );
-                let title = if result.reachable {
-                    format!("目标 RDP 可达 · {} ms", result.latency_ms.unwrap_or(0))
-                } else {
-                    "目标 RDP 端口不可达".to_string()
-                };
-                self.state.push_toast(tone, title, Some(target));
+                if !silent {
+                    let tone = if result.reachable {
+                        SemanticTone::Emerald
+                    } else {
+                        SemanticTone::Rose
+                    };
+                    let target = format!(
+                        "{}:{}",
+                        result.target_host.as_deref().unwrap_or("--"),
+                        result.target_port.unwrap_or(3389)
+                    );
+                    let title = if result.reachable {
+                        format!("目标 RDP 可达 · {} ms", result.latency_ms.unwrap_or(0))
+                    } else {
+                        "目标 RDP 端口不可达".to_string()
+                    };
+                    self.state.push_toast(tone, title, Some(target));
+                }
             }
             AppAsyncEvent::PairingCreated(res) => {
                 self.state.pairing_connecting = false;
@@ -1538,6 +1580,10 @@ impl OwnCoreApp {
                                 "云端零知识同步完成",
                                 Some(note),
                             );
+                        }
+                        if !self.cloud_auto_probed_once {
+                            self.cloud_auto_probed_once = true;
+                            self.maybe_auto_probe_visible_hosts_on_unlock();
                         }
                     }
                     Err(err) => {
@@ -1695,11 +1741,15 @@ impl OwnCoreApp {
                 }
                 RdpEvent::DisplaySettingsChanged {
                     display_mode,
+                    resolution_locked,
+                    scale_mode,
                     smart_sizing,
                     zoom_percent,
                     requested_dpi_scale,
                     effective_dpi_scale,
                     dynamic_supported,
+                    compact_chrome,
+                    focus_zoomed,
                 } => {
                     let mut show_fallback_toast = false;
                     if let Some(sess) = self
@@ -1710,11 +1760,15 @@ impl OwnCoreApp {
                     {
                         show_fallback_toast = sess.apply_display_settings_change(
                             display_mode,
+                            resolution_locked,
+                            scale_mode,
                             smart_sizing,
                             zoom_percent,
                             requested_dpi_scale,
                             effective_dpi_scale,
                             dynamic_supported,
+                            compact_chrome,
+                            focus_zoomed,
                         );
                     }
                     if show_fallback_toast {
@@ -2236,7 +2290,8 @@ impl OwnCoreApp {
         self.state.host_modal_proxy = ProxyBinding::Inherit;
         self.state.host_modal_favorite = false;
         self.state.host_modal_rdp_resolution = None;
-        self.state.host_modal_rdp_mode = None;
+        self.state.host_modal_rdp_resolution_locked = None;
+        self.state.host_modal_rdp_scale_mode = None;
         self.state.host_modal_rdp_dpi = None;
         self.state.host_modal_rdp_fullscreen = None;
 
@@ -2290,7 +2345,8 @@ impl OwnCoreApp {
         self.state.host_modal_favorite = host.favorite;
         let rdp_ov = load_host_rdp_override_fields(&host.rdp_override);
         self.state.host_modal_rdp_resolution = rdp_ov.resolution;
-        self.state.host_modal_rdp_mode = rdp_ov.display_mode;
+        self.state.host_modal_rdp_resolution_locked = rdp_ov.resolution_locked;
+        self.state.host_modal_rdp_scale_mode = rdp_ov.scale_mode;
         self.state.host_modal_rdp_dpi = rdp_ov.dpi;
         self.state.host_modal_rdp_fullscreen = rdp_ov.fullscreen;
 
@@ -2339,7 +2395,8 @@ impl OwnCoreApp {
             .unwrap_or(ProxyBinding::Inherit);
         self.state.host_modal_favorite = editor.favorite.display_value().copied().unwrap_or(false);
         self.state.host_modal_rdp_resolution = None;
-        self.state.host_modal_rdp_mode = None;
+        self.state.host_modal_rdp_resolution_locked = None;
+        self.state.host_modal_rdp_scale_mode = None;
         self.state.host_modal_rdp_dpi = None;
         self.state.host_modal_rdp_fullscreen = None;
 
@@ -2460,7 +2517,8 @@ impl OwnCoreApp {
                 apply_host_rdp_override_fields(
                     &mut rdp_override,
                     self.state.host_modal_rdp_resolution,
-                    self.state.host_modal_rdp_mode,
+                    self.state.host_modal_rdp_resolution_locked,
+                    self.state.host_modal_rdp_scale_mode,
                     self.state.host_modal_rdp_dpi,
                     self.state.host_modal_rdp_fullscreen,
                 );
@@ -2553,7 +2611,8 @@ impl OwnCoreApp {
                 apply_host_rdp_override_fields(
                     &mut host.rdp_override,
                     self.state.host_modal_rdp_resolution,
-                    self.state.host_modal_rdp_mode,
+                    self.state.host_modal_rdp_resolution_locked,
+                    self.state.host_modal_rdp_scale_mode,
                     self.state.host_modal_rdp_dpi,
                     self.state.host_modal_rdp_fullscreen,
                 );
@@ -2717,24 +2776,94 @@ impl OwnCoreApp {
         }
     }
 
-    #[allow(dead_code)]
-    fn spawn_probe_host_port(&mut self, host_id: Uuid) {
-        let Ok(Some(host)) = self.state.vault.get_host(host_id).map(|o| o.cloned()) else {
-            return;
-        };
-        let profile = match self.state.vault.resolve_host_proxy(host_id) {
-            Ok(ResolvedProxyTarget::Profile(pid)) => {
-                self.state.vault.get_proxy(pid).ok().flatten().cloned()
+    /// 主机列表限流并发延迟测速（12 并发信号量、单台 3.5 秒超时，遵循 Host -> Group -> Global -> Direct 代理继承）。
+    ///
+    /// 所有单台结果均静默更新表格绝不逐条弹 Toast；仅当 `silent == false`（用户手动点击工具栏「测速」）
+    /// 且整批测速结束时弹出一则汇总通知。
+    fn spawn_probe_hosts_batch(&mut self, host_ids: Vec<Uuid>, silent: bool) {
+        let mut valid_ids = Vec::new();
+        let mut host_lookup = std::collections::HashMap::new();
+        for hid in host_ids {
+            if host_lookup.contains_key(&hid) {
+                continue;
             }
-            _ => None,
-        };
+            let Ok(Some(host)) = self.state.vault.get_host(hid).map(|o| o.cloned()) else {
+                continue;
+            };
+            let profile = match self.state.vault.resolve_host_proxy(hid) {
+                Ok(ResolvedProxyTarget::Profile(pid)) => {
+                    self.state.vault.get_proxy(pid).ok().flatten().cloned()
+                }
+                _ => None,
+            };
+            valid_ids.push(hid);
+            host_lookup.insert(hid, (host.host, host.port, profile));
+        }
+        if valid_ids.is_empty() {
+            return;
+        }
+
+        let to_spawn = self.state.begin_host_probe_batch(&valid_ids, silent);
+        if to_spawn.is_empty() {
+            return;
+        }
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(12));
         let dialer = self.state.proxy_dialer.clone();
         let tx = self.state.async_tx.clone();
-        self.state.tokio_rt.spawn(async move {
-            let result =
-                probe_target_via_proxy(&dialer, profile.as_ref(), &host.host, host.port).await;
-            let _ = tx.send(AppAsyncEvent::TargetProbeFinished { host_id, result });
-        });
+        let timeout = Duration::from_millis(3500);
+
+        for host_id in to_spawn {
+            let Some((host_addr, host_port, profile)) = host_lookup.remove(&host_id) else {
+                continue;
+            };
+            let sem_task = Arc::clone(&sem);
+            let dialer_task = dialer.clone();
+            let tx_task = tx.clone();
+            self.state.tokio_rt.spawn(async move {
+                let Ok(_permit) = sem_task.acquire_owned().await else {
+                    return;
+                };
+                let result = probe_target_via_proxy_with_timeout(
+                    &dialer_task,
+                    profile.as_ref(),
+                    &host_addr,
+                    host_port,
+                    timeout,
+                )
+                .await;
+                let _ = tx_task.send(AppAsyncEvent::TargetProbeFinished {
+                    host_id,
+                    result,
+                    silent: true,
+                });
+            });
+        }
+    }
+
+    /// 若 `VaultSettings::auto_probe_latency_on_unlock` 开启且存在可见主机，则静默触发一次并发延迟测速。
+    fn maybe_auto_probe_visible_hosts_on_unlock(&mut self) {
+        if !self.state.vault.is_unlocked() {
+            return;
+        }
+        let enabled = self
+            .state
+            .vault
+            .settings()
+            .map(|s| s.auto_probe_latency_on_unlock)
+            .unwrap_or(true);
+        if !enabled {
+            return;
+        }
+        let ids: Vec<Uuid> = self
+            .state
+            .filtered_sorted_hosts()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        if !ids.is_empty() {
+            self.spawn_probe_hosts_batch(ids, true);
+        }
     }
 
     fn open_proxy_modal(
@@ -3120,8 +3249,10 @@ impl OwnCoreApp {
             cfg.options.height
         };
 
+        let init_locked = cfg.options.effective_resolution_locked();
+        let init_scale = cfg.options.effective_scale_mode();
         let init_mode = cfg.options.effective_display_mode();
-        let init_smart = init_mode == RdpDisplayMode::FitAspect;
+        let init_smart = !matches!(init_scale, RdpScaleMode::FixedZoom);
         let requested_dpi = RdpOptions::clamp_dpi_scale(cfg.options.desktop_scale_factor);
         let effective_dpi = if requested_dpi == AUTO_DPI_SCALE_FACTOR {
             100
@@ -3139,6 +3270,8 @@ impl OwnCoreApp {
             hwnd: None,
             fullscreen: cfg.options.fullscreen,
             display_mode: init_mode,
+            resolution_locked: init_locked,
+            scale_mode: init_scale,
             smart_sizing: init_smart,
             zoom_percent: if init_smart { 0 } else { 100 },
             requested_dpi_scale: requested_dpi,
@@ -3146,6 +3279,9 @@ impl OwnCoreApp {
             dynamic_supported: true,
             dynamic_fallback_notified: false,
             topmost: cfg.options.window_topmost,
+            compact_chrome: false,
+            focus_zoomed: false,
+            tile_index: None,
             desktop_dimensions: (init_w, init_h),
             approval_ticket_id: approval_ticket_id.clone(),
             ticket_connected_reported: false,
@@ -3244,6 +3380,10 @@ impl OwnCoreApp {
             self.report_ticket_status(tid, TicketSessionState::Ended, None);
         }
         self.state.sessions.retain(|s| s.session_id != session_id);
+        self.state.selected_session_ids.remove(&session_id);
+        if self.state.expanded_session_id == Some(session_id) {
+            self.state.expanded_session_id = None;
+        }
         if self.state.active_session_id == Some(session_id) {
             self.state.active_session_id = self.state.sessions.first().map(|s| s.session_id);
         }
@@ -3279,13 +3419,224 @@ impl OwnCoreApp {
         });
     }
 
-    fn arrange_native_windows(&mut self, mode: WindowArrangeMode, cx: &mut Context<Self>) {
+    /// 导出置顶迷你总控条渲染所需的轻量状态快照。
+    #[must_use]
+    pub(crate) fn mini_dock_snapshot(&self) -> MiniDockSnapshot {
+        let total_sessions = self.state.sessions.len();
+        let active_sessions = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| s.state.is_active())
+            .count();
+        let all_stretch_fill = total_sessions > 0
+            && self
+                .state
+                .sessions
+                .iter()
+                .all(|s| s.scale_mode == RdpScaleMode::StretchFill);
+        let all_compact_chrome =
+            total_sessions > 0 && self.state.sessions.iter().all(|s| s.compact_chrome);
+        MiniDockSnapshot {
+            active_sessions,
+            total_sessions,
+            all_stretch_fill,
+            all_compact_chrome,
+            broadcast_active: self.state.broadcast_state.active,
+        }
+    }
+
+    /// 打开置顶迷你总控条（`840x44` 顶部居中置顶悬浮窗），预留工作区边缘高度并隐藏主窗口。
+    pub(crate) fn open_mini_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.mini_dock_open && self.mini_dock_window.is_some() {
+            let _ = set_window_topmost_by_title(MINI_DOCK_WINDOW_TITLE, true);
+            return;
+        }
+        let dock_w = px(MINI_DOCK_WIDTH_PX);
+        let dock_h = px(MINI_DOCK_HEIGHT_PX);
+        let dock_bounds = if let Some(display) = window.display(cx).or_else(|| cx.primary_display())
+        {
+            let b = display.bounds();
+            let origin_x = b.origin.x + ((b.size.width - dock_w) / 2.0).max(px(0.0));
+            let origin_y = if self.state.mini_dock_top {
+                b.origin.y + px(4.0)
+            } else {
+                b.origin.y + (b.size.height - dock_h - px(52.0)).max(px(0.0))
+            };
+            Bounds::new(point(origin_x, origin_y), size(dock_w, dock_h))
+        } else {
+            Bounds::centered(None, size(dock_w, dock_h), cx)
+        };
+
+        let options = WindowOptions {
+            kind: WindowKind::PopUp,
+            window_bounds: Some(WindowBounds::Windowed(dock_bounds)),
+            window_min_size: None,
+            is_resizable: false,
+            is_movable: true,
+            titlebar: Some(TitlebarOptions {
+                title: Some(SharedString::from(MINI_DOCK_WINDOW_TITLE)),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            window_background: WindowBackgroundAppearance::Opaque,
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+
+        let app_entity = cx.entity().clone();
+        let dock_scale_bits = Arc::new(std::sync::atomic::AtomicU32::new(
+            window.scale_factor().to_bits(),
+        ));
+        let dock_scale_capture = Arc::clone(&dock_scale_bits);
+        match cx.open_window(options, move |win, cx| {
+            dock_scale_capture.store(
+                win.scale_factor().to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            cx.new(|cx| MiniDockView::new(app_entity, win, cx))
+        }) {
+            Ok(handle) => {
+                self.mini_dock_window = Some(handle);
+                self.state.mini_dock_open = true;
+                let dock_scale =
+                    f32::from_bits(dock_scale_bits.load(std::sync::atomic::Ordering::Relaxed));
+                self.state.mini_dock_reserve_physical_px =
+                    compute_mini_dock_physical_reserve_px(dock_scale);
+                let (top_res, bot_res) = self.state.effective_mini_dock_reservation();
+                self.state
+                    .session_manager
+                    .set_work_area_reservation(top_res, bot_res);
+                let is_dark = self.state.is_dark();
+                let _ = apply_mini_dock_window_style(is_dark, true);
+                let _ = set_window_topmost_by_title(MINI_DOCK_WINDOW_TITLE, true);
+                hide_main_window_to_tray();
+            }
+            Err(err) => {
+                self.state.push_toast(
+                    SemanticTone::Rose,
+                    "打开置顶迷你总控条失败",
+                    Some(err.to_string()),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// 响应迷你总控条跨 DPI 显示器移动，实时刷新按物理像素换算的工作区预留高度。
+    pub(crate) fn sync_mini_dock_scale_factor(&mut self, scale_factor: f32, cx: &mut Context<Self>) {
+        if !self.state.mini_dock_open {
+            return;
+        }
+        let next = compute_mini_dock_physical_reserve_px(scale_factor);
+        if next != self.state.mini_dock_reserve_physical_px {
+            self.state.mini_dock_reserve_physical_px = next;
+            let (top_res, bot_res) = self.state.effective_mini_dock_reservation();
+            self.state
+                .session_manager
+                .set_work_area_reservation(top_res, bot_res);
+            cx.notify();
+        }
+    }
+
+    /// 由 `MiniDockView` 自身事件回调在直接调用 `window.remove_window()` 前清理状态并按需恢复主窗口，
+    /// 规避在窗口自身回调内重入 `WindowHandle::update` 失败导致顶层悬浮窗残留的问题。
+    pub(crate) fn finish_closing_mini_dock_from_self(
+        &mut self,
+        restore_main: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.mini_dock_open = false;
+        self.mini_dock_window = None;
+        self.state.mini_dock_reserve_physical_px = 0;
+        self.state.session_manager.set_work_area_reservation(0, 0);
+        if restore_main {
+            restore_main_window_from_tray();
+        }
+        cx.notify();
+    }
+
+    /// 关闭置顶迷你总控条、归零工作区预留高度，并按需恢复主窗口。
+    pub(crate) fn close_mini_dock_and_restore_main(
+        &mut self,
+        restore_main: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.mini_dock_open = false;
+        self.state.mini_dock_reserve_physical_px = 0;
+        self.state.session_manager.set_work_area_reservation(0, 0);
+        if let Some(handle) = self.mini_dock_window.take()
+            && handle
+                .update(cx, |_view, win, _cx| {
+                    win.remove_window();
+                })
+                .is_err()
+        {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_view, win, _cx| {
+                    win.remove_window();
+                });
+            });
+        }
+        if restore_main {
+            restore_main_window_from_tray();
+        }
+        cx.notify();
+    }
+
+    /// 处理用户直接关闭迷你总控条窗口事件：清理状态并恢复主窗口。
+    pub(crate) fn on_mini_dock_closed_externally(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.state.mini_dock_open;
+        self.state.mini_dock_open = false;
+        self.mini_dock_window = None;
+        self.state.mini_dock_reserve_physical_px = 0;
+        self.state.session_manager.set_work_area_reservation(0, 0);
+        if was_open {
+            restore_main_window_from_tray();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn arrange_native_windows(
+        &mut self,
+        mode: WindowArrangeMode,
+        cx: &mut Context<Self>,
+    ) {
         self.state.refresh_monitors();
-        match self.state.session_manager.arrange_windows(
+        let (reserve_top_px, reserve_bottom_px) = self.state.effective_mini_dock_reservation();
+        let focus_session_id = self
+            .state
+            .broadcast_state
+            .master_session_id
+            .or_else(|| {
+                self.state
+                    .sessions
+                    .iter()
+                    .find(|s| self.state.selected_session_ids.contains(&s.session_id))
+                    .map(|s| s.session_id)
+            })
+            .or(self.state.active_session_id)
+            .or_else(|| self.state.sessions.first().map(|s| s.session_id));
+
+        let opts = ArrangeOptions {
             mode,
-            self.state.selected_monitor_index,
-            None,
-        ) {
+            monitor_index: self.state.selected_monitor_index,
+            reserve_top_px,
+            reserve_bottom_px,
+            tile_gap_px: 4,
+            lock_resolution: true,
+            enable_compact_chrome: match mode {
+                WindowArrangeMode::SquareGrid => Some(true),
+                _ => None,
+            },
+            focus_session_id,
+        };
+        match self
+            .state
+            .session_manager
+            .arrange_windows_with_options(&opts, None)
+        {
             Ok(0) => {
                 self.state.push_toast(
                     SemanticTone::Amber,
@@ -3294,8 +3645,11 @@ impl OwnCoreApp {
                 );
             }
             Ok(count) => {
+                let _ = self.state.sync_native_session_snapshots();
                 let mode_name = match mode {
-                    WindowArrangeMode::Grid => "网格平铺",
+                    WindowArrangeMode::SquareGrid => "方格微窗",
+                    WindowArrangeMode::FocusAndStrip => "1大+N小",
+                    WindowArrangeMode::Grid => "自适应网格",
                     WindowArrangeMode::Horizontal => "水平并排",
                     WindowArrangeMode::Vertical => "垂直堆叠",
                     WindowArrangeMode::Cascade => "层叠排列",
@@ -3317,7 +3671,44 @@ impl OwnCoreApp {
         cx.notify();
     }
 
-    fn minimize_all_native_windows(&mut self, cx: &mut Context<Self>) {
+    /// 经 `NativeSessionManager::apply_batch_display_update` 一次下发批量显示参数变更。
+    pub(crate) fn apply_batch_display_to_sessions(
+        &mut self,
+        update: BatchDisplayUpdate,
+        force_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_ids: Vec<Uuid> = if force_all || self.state.selected_session_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.state
+                .sessions
+                .iter()
+                .filter(|s| self.state.selected_session_ids.contains(&s.session_id))
+                .map(|s| s.session_id)
+                .collect()
+        };
+        let ids_slice = (!selected_ids.is_empty()).then_some(selected_ids.as_slice());
+        match self
+            .state
+            .session_manager
+            .apply_batch_display_update(ids_slice, update)
+        {
+            Ok(_) => {
+                let _ = self.state.sync_native_session_snapshots();
+            }
+            Err(err) => {
+                self.state.push_toast(
+                    SemanticTone::Amber,
+                    "批量更新会话显示参数失败",
+                    Some(err.to_string()),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn minimize_all_native_windows(&mut self, cx: &mut Context<Self>) {
         let count = self.state.session_manager.minimize_all(None);
         self.state.push_toast(
             SemanticTone::Accent,
@@ -3327,7 +3718,7 @@ impl OwnCoreApp {
         cx.notify();
     }
 
-    fn restore_all_native_windows(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn restore_all_native_windows(&mut self, cx: &mut Context<Self>) {
         let count = self.state.session_manager.restore_all(None);
         self.state.push_toast(
             SemanticTone::Accent,
@@ -3335,6 +3726,81 @@ impl OwnCoreApp {
             None,
         );
         cx.notify();
+    }
+
+    /// 统一启停原生窗口层群控广播（供会话控制台与迷你总控条共用）。
+    pub(crate) fn set_broadcast_active(&mut self, start: bool, cx: &mut Context<Self>) {
+        let bcast = self.state.session_manager.broadcast();
+        if start {
+            let master = self
+                .state
+                .broadcast_state
+                .master_session_id
+                .or_else(|| {
+                    self.state.active_session_id.filter(|id| {
+                        !self
+                            .state
+                            .broadcast_state
+                            .target_session_ids
+                            .contains(id)
+                    })
+                })
+                .or_else(|| {
+                    self.state.sessions.iter().map(|s| s.session_id).find(|id| {
+                        !self
+                            .state
+                            .broadcast_state
+                            .target_session_ids
+                            .contains(id)
+                    })
+                })
+                .or_else(|| self.state.sessions.first().map(|s| s.session_id));
+            if let Some(mid) = master {
+                let targets: Vec<Uuid> =
+                    if self.state.broadcast_state.target_session_ids.is_empty() {
+                        self.state
+                            .sessions
+                            .iter()
+                            .map(|s| s.session_id)
+                            .filter(|id| *id != mid)
+                            .collect()
+                    } else {
+                        self.state
+                            .broadcast_state
+                            .target_session_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| *id != mid)
+                            .collect()
+                    };
+                match bcast.start(mid, targets) {
+                    Ok(()) => {
+                        self.state.broadcast_state = bcast.state();
+                        self.state.push_toast(
+                            SemanticTone::Amber,
+                            "原生窗口层群控广播已启动",
+                            Some("随时按 Ctrl+Alt+Pause 触发紧急熔断".into()),
+                        );
+                    }
+                    Err(err) => {
+                        self.state.push_toast(
+                            SemanticTone::Rose,
+                            "启动群控失败",
+                            Some(err.to_string()),
+                        );
+                    }
+                }
+            }
+        } else {
+            bcast.stop();
+            self.state.broadcast_state = bcast.state();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_broadcast_from_dock(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.broadcast_state.active;
+        self.set_broadcast_active(next, cx);
     }
 
     fn send_broadcast_unicode_text(&mut self, cx: &mut Context<Self>) {
@@ -3399,7 +3865,7 @@ impl OwnCoreApp {
         cx.notify();
     }
 
-    fn trigger_emergency_stop_broadcast(&mut self) {
+    pub(crate) fn trigger_emergency_stop_broadcast(&mut self) {
         let bcast = self.state.session_manager.broadcast();
         self.state.tokio_rt.spawn(async move {
             let _ = bcast
@@ -3461,6 +3927,7 @@ impl OwnCoreApp {
                     },
                     None,
                 );
+                self.maybe_auto_probe_visible_hosts_on_unlock();
             }
             Err(err) => {
                 self.state
@@ -3658,6 +4125,7 @@ impl OwnCoreApp {
             let _ = tx.send(AppAsyncEvent::TargetProbeFinished {
                 host_id: Uuid::nil(),
                 result,
+                silent: false,
             });
         });
         cx.notify();
@@ -4547,11 +5015,17 @@ mod tests {
         is_server_url_configured, load_host_rdp_override_fields,
     };
     use crate::ui::icons::contains_emoji;
+    use crate::views::hosts::format_latency_cell;
     use crate::views::modals::{
         DEFAULT_RDP_DPI_PRESETS, DEFAULT_RDP_RESOLUTION_PRESETS, apply_default_rdp_resolution,
-        proxy_kind_label, rdp_display_mode_description,
+        proxy_kind_label, rdp_display_mode_description, rdp_resolution_lock_description,
+        rdp_scale_mode_description,
     };
     use crate::views::pairing_home::format_pairing_code_grouped;
+    use crate::views::sessions::{
+        BATCH_RESOLUTION_PRESETS, ROW_RESOLUTION_PRESETS, format_resolution_lock_badge,
+        format_scale_mode_badge,
+    };
 
     #[test]
     fn desktop_labels_and_commands_contain_zero_emoji() {
@@ -4627,6 +5101,69 @@ mod tests {
             ProxyKind::SshJump,
         ] {
             assert!(!contains_emoji(proxy_kind_label(kind)));
+        }
+        assert!(!contains_emoji(MINI_DOCK_WINDOW_TITLE));
+        for locked in [true, false] {
+            assert!(!contains_emoji(rdp_resolution_lock_description(locked)));
+            for supported in [true, false] {
+                let (lbl, _) = format_resolution_lock_badge((1920, 1080), locked, supported);
+                assert!(!contains_emoji(&lbl));
+            }
+        }
+        for scale in [
+            RdpScaleMode::FitAspect,
+            RdpScaleMode::StretchFill,
+            RdpScaleMode::FixedZoom,
+        ] {
+            assert!(!contains_emoji(scale.label()));
+            assert!(!contains_emoji(rdp_scale_mode_description(scale)));
+            let (lbl, _) = format_scale_mode_badge(scale, 125);
+            assert!(!contains_emoji(&lbl));
+        }
+        for &(_, _, lbl) in BATCH_RESOLUTION_PRESETS {
+            assert!(!contains_emoji(lbl));
+        }
+        for &(_, _, lbl) in ROW_RESOLUTION_PRESETS {
+            assert!(!contains_emoji(lbl));
+        }
+        let sample_probes = [
+            None,
+            Some(owncore_protocol::ProxyProbeResult {
+                proxy_id: None,
+                proxy_kind: ProxyKind::Direct,
+                reachable: true,
+                latency_ms: Some(24),
+                target_host: Some("10.0.0.1".to_string()),
+                target_port: Some(3389),
+                error: None,
+                checked_at: 1,
+            }),
+            Some(owncore_protocol::ProxyProbeResult {
+                proxy_id: None,
+                proxy_kind: ProxyKind::Direct,
+                reachable: true,
+                latency_ms: Some(140),
+                target_host: Some("10.0.0.1".to_string()),
+                target_port: Some(3389),
+                error: None,
+                checked_at: 1,
+            }),
+            Some(owncore_protocol::ProxyProbeResult {
+                proxy_id: None,
+                proxy_kind: ProxyKind::Direct,
+                reachable: false,
+                latency_ms: None,
+                target_host: Some("10.0.0.1".to_string()),
+                target_port: Some(3389),
+                error: Some("连接探测超时 (3500ms)".to_string()),
+                checked_at: 1,
+            }),
+        ];
+        for probing in [true, false] {
+            for p in &sample_probes {
+                let (lbl, _, _) = format_latency_cell(probing, p.as_ref());
+                assert!(!contains_emoji(&lbl));
+            }
         }
     }
 
@@ -5143,24 +5680,34 @@ mod tests {
             state: RdpSessionState::Connecting,
             hwnd: None,
             fullscreen: false,
-            display_mode: RdpDisplayMode::DynamicResolution,
-            smart_sizing: false,
-            zoom_percent: 100,
+            display_mode: RdpDisplayMode::FitAspect,
+            resolution_locked: true,
+            scale_mode: RdpScaleMode::FitAspect,
+            smart_sizing: true,
+            zoom_percent: 0,
             requested_dpi_scale: AUTO_DPI_SCALE_FACTOR,
             effective_dpi_scale: 125,
             dynamic_supported: true,
             topmost: false,
+            compact_chrome: false,
+            focus_zoomed: false,
+            tile_index: None,
             desktop_dimensions: (1920, 1080),
         };
         let mut item = NativeSessionItem::from_snapshot(&initial_snap);
         assert!(!item.had_native_hwnd);
-        assert_eq!(item.display_mode, RdpDisplayMode::DynamicResolution);
+        assert_eq!(item.display_mode, RdpDisplayMode::FitAspect);
+        assert!(item.resolution_locked);
+        assert_eq!(item.scale_mode, RdpScaleMode::FitAspect);
+        assert!(!item.compact_chrome);
+        assert!(!item.focus_zoomed);
+        assert_eq!(item.tile_index, None);
         assert_eq!(item.requested_dpi_scale, AUTO_DPI_SCALE_FACTOR);
         assert_eq!(item.effective_dpi_scale, 125);
         assert!(item.dynamic_supported);
         assert!(!item.sync_from_snapshot(&initial_snap));
 
-        // 绑定原生窗口句柄并切换 FixedZoom 125% + 150% DPI
+        // 绑定原生窗口句柄并切换 FixedZoom 125% + 紧凑微窗 + 焦点放大 + 序号
         let connected_snap = owncore_rdp::NativeSessionSnapshot {
             state: RdpSessionState::Connected {
                 width: 2560,
@@ -5169,12 +5716,17 @@ mod tests {
             hwnd: Some(0x0012_3456),
             fullscreen: true,
             display_mode: RdpDisplayMode::FixedZoom,
+            resolution_locked: true,
+            scale_mode: RdpScaleMode::FixedZoom,
             smart_sizing: false,
             zoom_percent: 125,
             requested_dpi_scale: 150,
             effective_dpi_scale: 150,
             dynamic_supported: true,
             topmost: true,
+            compact_chrome: true,
+            focus_zoomed: true,
+            tile_index: Some(3),
             desktop_dimensions: (2560, 1440),
             ..initial_snap.clone()
         };
@@ -5183,6 +5735,11 @@ mod tests {
         assert_eq!(item.hwnd, Some(0x0012_3456));
         assert!(item.fullscreen);
         assert_eq!(item.display_mode, RdpDisplayMode::FixedZoom);
+        assert!(item.resolution_locked);
+        assert_eq!(item.scale_mode, RdpScaleMode::FixedZoom);
+        assert!(item.compact_chrome);
+        assert!(item.focus_zoomed);
+        assert_eq!(item.tile_index, Some(3));
         assert!(!item.smart_sizing);
         assert_eq!(item.zoom_percent, 125);
         assert_eq!(item.requested_dpi_scale, 150);
@@ -5195,26 +5752,38 @@ mod tests {
         assert!(!item.apply_display_settings_change(
             RdpDisplayMode::DynamicResolution,
             false,
+            RdpScaleMode::FitAspect,
+            false,
             100,
             0,
             125,
             true,
+            false,
+            false,
         ));
         assert!(item.apply_display_settings_change(
             RdpDisplayMode::DynamicResolution,
+            false,
+            RdpScaleMode::FitAspect,
             true,
             0,
             0,
             125,
             false,
+            false,
+            false,
         ));
         assert!(!item.dynamic_supported);
         assert!(!item.apply_display_settings_change(
             RdpDisplayMode::DynamicResolution,
+            false,
+            RdpScaleMode::FitAspect,
             true,
             0,
             0,
             125,
+            false,
+            false,
             false,
         ));
 
@@ -5239,7 +5808,7 @@ mod tests {
     }
 
     #[test]
-    fn host_rdp_override_roundtrip_preserves_unrelated_fields_and_links_resolution_mode() {
+    fn host_rdp_override_roundtrip_preserves_unrelated_fields_and_decouples_scale() {
         let mut ov = RdpOptionsOverride {
             width: Some(1920),
             height: Some(1080),
@@ -5248,27 +5817,32 @@ mod tests {
             enable_nla: Some(false),
             window_topmost: Some(true),
             desktop_scale_factor: Some(150),
-            display_mode: Some(RdpDisplayMode::FitAspect),
+            resolution_locked: Some(true),
+            scale_mode: Some(RdpScaleMode::StretchFill),
             ..Default::default()
         };
 
         // 读取到单主机弹窗状态
         let loaded = load_host_rdp_override_fields(&ov);
         assert_eq!(loaded.resolution, Some((1920, 1080)));
-        assert_eq!(loaded.display_mode, Some(RdpDisplayMode::FitAspect));
+        assert_eq!(loaded.resolution_locked, Some(true));
+        assert_eq!(loaded.scale_mode, Some(RdpScaleMode::StretchFill));
         assert_eq!(loaded.dpi, Some(150));
         assert_eq!(loaded.fullscreen, Some(true));
 
         // 写回修改后应保留 color_depth / enable_nla / window_topmost 等未展示覆盖字段
         apply_host_rdp_override_fields(
             &mut ov,
-            Some((0, 0)),
-            Some(RdpDisplayMode::DynamicResolution),
+            Some((1080, 1080)),
+            Some(false),
+            Some(RdpScaleMode::FitAspect),
             Some(AUTO_DPI_SCALE_FACTOR),
             Some(false),
         );
-        assert_eq!(ov.width, Some(0));
-        assert_eq!(ov.height, Some(0));
+        assert_eq!(ov.width, Some(1080));
+        assert_eq!(ov.height, Some(1080));
+        assert_eq!(ov.resolution_locked, Some(false));
+        assert_eq!(ov.scale_mode, Some(RdpScaleMode::FitAspect));
         assert_eq!(ov.display_mode, Some(RdpDisplayMode::DynamicResolution));
         assert_eq!(ov.dynamic_resolution, Some(true));
         assert_eq!(ov.smart_sizing, Some(true));
@@ -5278,10 +5852,30 @@ mod tests {
         assert_eq!(ov.enable_nla, Some(false));
         assert_eq!(ov.window_topmost, Some(true));
 
+        // 仅局部覆盖缩放填充（继承全局分辨率锁）时不应污染 display_mode 导致覆盖全局锁策略
+        apply_host_rdp_override_fields(
+            &mut ov,
+            None,
+            None,
+            Some(RdpScaleMode::StretchFill),
+            None,
+            None,
+        );
+        assert_eq!(ov.resolution_locked, None);
+        assert_eq!(ov.scale_mode, Some(RdpScaleMode::StretchFill));
+        assert_eq!(ov.display_mode, None);
+        let mut base_unlocked = RdpOptions::default();
+        base_unlocked.set_resolution_locked(false);
+        let merged = base_unlocked.apply_override(&ov);
+        assert!(!merged.effective_resolution_locked());
+        assert_eq!(merged.effective_scale_mode(), RdpScaleMode::StretchFill);
+
         // 恢复继承全局时应清除显示覆盖与旧布尔标志，且依然保留未展示字段
-        apply_host_rdp_override_fields(&mut ov, None, None, None, None);
+        apply_host_rdp_override_fields(&mut ov, None, None, None, None, None);
         assert_eq!(ov.width, None);
         assert_eq!(ov.height, None);
+        assert_eq!(ov.resolution_locked, None);
+        assert_eq!(ov.scale_mode, None);
         assert_eq!(ov.display_mode, None);
         assert_eq!(ov.dynamic_resolution, None);
         assert_eq!(ov.smart_sizing, None);
@@ -5291,39 +5885,239 @@ mod tests {
         assert_eq!(ov.enable_nla, Some(false));
         assert_eq!(ov.window_topmost, Some(true));
 
-        // 验证单主机弹窗分辨率联动逻辑（固定分辨率 -> FitAspect；自适应 -> DynamicResolution；1:1 保持不覆盖）
+        // 验证单主机弹窗分辨率设置与解耦逻辑
         let mut state =
             DesktopState::initialize(StructuredLogStore::new(16), DynamicSvgRegistry::new(), true);
-        state.set_host_modal_rdp_resolution(Some((1920, 1080)));
-        assert_eq!(state.host_modal_rdp_resolution, Some((1920, 1080)));
-        assert_eq!(state.host_modal_rdp_mode, Some(RdpDisplayMode::FitAspect));
-
-        state.host_modal_rdp_mode = Some(RdpDisplayMode::FixedZoom);
-        state.set_host_modal_rdp_resolution(Some((2560, 1440)));
-        assert_eq!(state.host_modal_rdp_mode, Some(RdpDisplayMode::FixedZoom));
+        state.host_modal_rdp_resolution_locked = Some(false);
+        state.set_host_modal_rdp_resolution(Some((1080, 1080)));
+        assert_eq!(state.host_modal_rdp_resolution, Some((1080, 1080)));
+        assert_eq!(state.host_modal_rdp_resolution_locked, Some(true));
 
         state.set_host_modal_rdp_resolution(Some((0, 0)));
         assert_eq!(state.host_modal_rdp_resolution, Some((0, 0)));
-        assert_eq!(
-            state.host_modal_rdp_mode,
-            Some(RdpDisplayMode::DynamicResolution)
-        );
+        assert_eq!(state.host_modal_rdp_resolution_locked, Some(true));
 
-        // 验证系统设置默认分辨率防打架联动
+        // 验证系统设置默认分辨率不破坏缩放模式且固定分辨率保持锁定
         let mut opts = RdpOptions::default();
-        apply_default_rdp_resolution(&mut opts, 1600, 900);
-        assert_eq!((opts.width, opts.height), (1600, 900));
-        assert_eq!(opts.effective_display_mode(), RdpDisplayMode::FitAspect);
-        assert!(!opts.dynamic_resolution);
-        assert!(opts.smart_sizing);
+        opts.set_scale_mode(RdpScaleMode::StretchFill);
+        apply_default_rdp_resolution(&mut opts, 1080, 1080);
+        assert_eq!((opts.width, opts.height), (1080, 1080));
+        assert!(opts.effective_resolution_locked());
+        assert_eq!(opts.effective_scale_mode(), RdpScaleMode::StretchFill);
 
         apply_default_rdp_resolution(&mut opts, 0, 0);
         assert_eq!((opts.width, opts.height), (0, 0));
+        assert!(opts.effective_resolution_locked());
+        assert_eq!(opts.effective_scale_mode(), RdpScaleMode::StretchFill);
+    }
+
+    #[test]
+    fn latency_column_three_state_sort_keeps_unreachable_and_untested_ordered() {
+        let mut state =
+            DesktopState::initialize(StructuredLogStore::new(16), DynamicSvgRegistry::new(), true);
+        state.switch_runtime_mode(VaultRuntimeMode::GuestZeroDisk);
+
+        let make_host = |name: &str, sort_order: i64| HostEntry {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            host: format!("10.0.0.{sort_order}"),
+            port: 3389,
+            domain: None,
+            username: "Administrator".to_string(),
+            credential_source: CredentialSource::AskOnConnect,
+            security_tier: SecurityTier::FastSession,
+            group_id: None,
+            mark: None,
+            tags: Vec::new(),
+            notes: String::new(),
+            custom_fields: std::collections::BTreeMap::new(),
+            proxy_override: ProxyBinding::Inherit,
+            rdp_override: Default::default(),
+            pinned_cert_sha256: None,
+            sort_order,
+            favorite: false,
+            last_connected_at: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        let h_untested = state
+            .vault
+            .upsert_host(make_host("untested", 1))
+            .expect("h1");
+        let h_slow = state.vault.upsert_host(make_host("slow", 2)).expect("h2");
+        let h_unreach = state
+            .vault
+            .upsert_host(make_host("unreachable", 3))
+            .expect("h3");
+        let h_fast = state.vault.upsert_host(make_host("fast", 4)).expect("h4");
+        let h_mid = state.vault.upsert_host(make_host("mid", 5)).expect("h5");
+
+        let probe_ok = |ms: u32| owncore_protocol::ProxyProbeResult {
+            proxy_id: None,
+            proxy_kind: ProxyKind::Direct,
+            reachable: true,
+            latency_ms: Some(ms),
+            target_host: None,
+            target_port: Some(3389),
+            error: None,
+            checked_at: 10,
+        };
+        let probe_fail = owncore_protocol::ProxyProbeResult {
+            proxy_id: None,
+            proxy_kind: ProxyKind::Direct,
+            reachable: false,
+            latency_ms: None,
+            target_host: None,
+            target_port: Some(3389),
+            error: Some("连接探测超时 (3500ms)".to_string()),
+            checked_at: 10,
+        };
+
+        state.target_probes.insert(h_fast, probe_ok(18));
+        state.target_probes.insert(h_mid, probe_ok(120));
+        state.target_probes.insert(h_slow, probe_ok(280));
+        state.target_probes.insert(h_unreach, probe_fail);
+        state.host_probing_ids.insert(h_untested);
+
+        // 升序：快 -> 中 -> 慢 -> 不可达 -> 未测
+        state.cycle_host_sort("latency");
+        let asc_ids: Vec<Uuid> = state
+            .filtered_sorted_hosts()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(asc_ids, vec![h_fast, h_mid, h_slow, h_unreach, h_untested]);
+
+        // 降序：慢 -> 中 -> 快 -> 不可达 -> 未测（未测始终垫底）
+        state.cycle_host_sort("latency");
+        let desc_ids: Vec<Uuid> = state
+            .filtered_sorted_hosts()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(desc_ids, vec![h_slow, h_mid, h_fast, h_unreach, h_untested]);
+
+        // 第三次点击恢复手工排序
+        state.cycle_host_sort("latency");
+        assert_eq!(state.host_sort, None);
+        let manual_ids: Vec<Uuid> = state
+            .filtered_sorted_hosts()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
         assert_eq!(
-            opts.effective_display_mode(),
-            RdpDisplayMode::DynamicResolution
+            manual_ids,
+            vec![h_untested, h_slow, h_unreach, h_fast, h_mid]
         );
-        assert!(opts.dynamic_resolution);
-        assert!(opts.smart_sizing);
+
+        // 锁定保险库必须彻底清空延迟缓存与测速中集合
+        state.lock_vault_and_clear_secrets("测试清零延迟缓存");
+        assert!(state.target_probes.is_empty());
+        assert!(state.host_probing_ids.is_empty());
+        assert_eq!(state.batch_probe_remaining, 0);
+        assert!(state.manual_probe_pending_ids.is_empty());
+        assert_eq!(state.manual_probe_total, 0);
+        assert_eq!(state.manual_probe_reachable, 0);
+    }
+
+    #[test]
+    fn mini_dock_physical_reservation_scales_with_dpi_and_clears_on_close_or_lock() {
+        assert_eq!(compute_mini_dock_physical_reserve_px(1.0), 52);
+        assert_eq!(compute_mini_dock_physical_reserve_px(1.25), 65);
+        assert_eq!(compute_mini_dock_physical_reserve_px(1.5), 78);
+        assert_eq!(compute_mini_dock_physical_reserve_px(1.75), 91);
+        assert_eq!(compute_mini_dock_physical_reserve_px(2.0), 104);
+        assert_eq!(compute_mini_dock_physical_reserve_px(0.5), 52);
+        assert_eq!(compute_mini_dock_physical_reserve_px(f32::NAN), 52);
+        assert_eq!(compute_mini_dock_physical_reserve_px(f32::INFINITY), 52);
+
+        let mut state =
+            DesktopState::initialize(StructuredLogStore::new(16), DynamicSvgRegistry::new(), true);
+        assert_eq!(state.effective_mini_dock_reservation(), (0, 0));
+
+        // 150% DPI 顶部置顶迷你总控条：预留 78 物理像素
+        state.mini_dock_open = true;
+        state.mini_dock_top = true;
+        state.mini_dock_reserve_physical_px = compute_mini_dock_physical_reserve_px(1.5);
+        assert_eq!(state.effective_mini_dock_reservation(), (78, 0));
+
+        // 切至底部停靠：仅底部预留物理像素
+        state.mini_dock_top = false;
+        assert_eq!(state.effective_mini_dock_reservation(), (0, 78));
+
+        // 锁定保险库必须关闭迷你总控条并清零物理像素预留
+        state.lock_vault_and_clear_secrets("测试锁屏归零工作区预留");
+        assert!(!state.mini_dock_open);
+        assert_eq!(state.mini_dock_reserve_physical_px, 0);
+        assert_eq!(state.effective_mini_dock_reservation(), (0, 0));
+    }
+
+    #[test]
+    fn manual_batch_probe_counter_isolates_overlapping_silent_probes() {
+        let mut state =
+            DesktopState::initialize(StructuredLogStore::new(16), DynamicSvgRegistry::new(), true);
+        let h_a = Uuid::new_v4();
+        let h_b = Uuid::new_v4();
+        let h_c = Uuid::new_v4();
+        let h_d = Uuid::new_v4();
+
+        let mk_res = |reachable: bool, ms: Option<u32>| owncore_protocol::ProxyProbeResult {
+            proxy_id: None,
+            proxy_kind: ProxyKind::Direct,
+            reachable,
+            latency_ms: ms,
+            target_host: None,
+            target_port: Some(3389),
+            error: (!reachable).then_some("timeout".to_string()),
+            checked_at: 1,
+        };
+
+        // 场景 1：静默自动测速在途 [A, B, C] 时，用户手动测速单独 [D]
+        let spawn_silent = state.begin_host_probe_batch(&[h_a, h_b, h_c], true);
+        assert_eq!(spawn_silent, vec![h_a, h_b, h_c]);
+        assert_eq!(state.batch_probe_remaining, 3);
+        assert!(state.manual_probe_pending_ids.is_empty());
+
+        let spawn_manual = state.begin_host_probe_batch(&[h_d], false);
+        assert_eq!(spawn_manual, vec![h_d]);
+        assert_eq!(state.batch_probe_remaining, 4);
+        assert_eq!(state.manual_probe_total, 1);
+
+        // 在途静默任务 A/B/C 全部可达返回，绝不应污染手动批次计数或提前触发汇总
+        assert_eq!(state.finish_host_probe_result(h_a, mk_res(true, Some(12))), None);
+        assert_eq!(state.finish_host_probe_result(h_b, mk_res(true, Some(20))), None);
+        assert_eq!(state.finish_host_probe_result(h_c, mk_res(true, Some(30))), None);
+        assert_eq!(state.manual_probe_reachable, 0);
+        assert_eq!(state.manual_probe_total, 1);
+
+        // 手动目标 D 返回后精准汇报 1/1，且计数器彻底复位
+        assert_eq!(
+            state.finish_host_probe_result(h_d, mk_res(true, Some(45))),
+            Some((1, 1))
+        );
+        assert_eq!(state.batch_probe_remaining, 0);
+        assert_eq!(state.manual_probe_total, 0);
+        assert_eq!(state.manual_probe_reachable, 0);
+        assert!(state.manual_probe_pending_ids.is_empty());
+
+        // 场景 2：静默自动测速在途 [A, B] 时，用户手动测速覆盖重叠集合 [A, D]
+        assert_eq!(state.begin_host_probe_batch(&[h_a, h_b], true), vec![h_a, h_b]);
+        // A 已在途不重复派生，仅新派生 D，但手动待汇总集合包含 A 与 D（total = 2）
+        assert_eq!(state.begin_host_probe_batch(&[h_a, h_d], false), vec![h_d]);
+        assert_eq!(state.batch_probe_remaining, 3);
+        assert_eq!(state.manual_probe_total, 2);
+
+        // B 仅属静默批次，完成时不计入手动 reachable
+        assert_eq!(state.finish_host_probe_result(h_b, mk_res(true, Some(15))), None);
+        assert_eq!(state.manual_probe_reachable, 0);
+        // A（可达）+ D（不可达）完成后精准汇报 1/2（始终满足 reachable <= total）
+        assert_eq!(state.finish_host_probe_result(h_a, mk_res(true, Some(18))), None);
+        assert_eq!(
+            state.finish_host_probe_result(h_d, mk_res(false, None)),
+            Some((1, 2))
+        );
+        assert_eq!(state.batch_probe_remaining, 0);
+        assert!(state.manual_probe_pending_ids.is_empty());
     }
 }

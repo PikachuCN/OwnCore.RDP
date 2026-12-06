@@ -2,7 +2,9 @@
 
 use async_trait::async_trait;
 use owncore_crypto::SecretString;
-use owncore_protocol::{RdpDisplayMode, RdpInputEvent, RdpSessionConfig, RdpSessionState};
+use owncore_protocol::{
+    RdpDisplayMode, RdpInputEvent, RdpScaleMode, RdpSessionConfig, RdpSessionState,
+};
 use tokio::sync::broadcast;
 
 use crate::RdpError;
@@ -60,7 +62,7 @@ pub enum RdpEvent {
         smart_sizing: bool,
         zoom_percent: u16,
     },
-    /// 三态互斥显示模式、缩放或远程 DPI 设置发生变化。
+    /// 显示模式、远端分辨率锁定、本地缩放填充、微窗形态、焦点放大或远程 DPI 设置发生变化。
     DisplaySettingsChanged {
         display_mode: RdpDisplayMode,
         smart_sizing: bool,
@@ -68,6 +70,10 @@ pub enum RdpEvent {
         requested_dpi_scale: u16,
         effective_dpi_scale: u16,
         dynamic_supported: bool,
+        resolution_locked: bool,
+        scale_mode: RdpScaleMode,
+        compact_chrome: bool,
+        focus_zoomed: bool,
     },
     /// 用户在断线提示界面点击“重新连接”，请求上层携新凭据重新建立连接。
     ReconnectRequested,
@@ -141,6 +147,31 @@ pub trait RdpBackend: Send + Sync {
 
     /// 一键将远端桌面分辨率同步适配为当前原生窗口客户区尺寸。
     fn fit_to_window(&self) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    /// 切换是否锁定远端桌面分辨率（`true` = 锁定不因拖拽或平铺降级；`false` = 动态跟随窗口）。
+    fn set_resolution_locked(&self, _locked: bool) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    /// 切换本地窗口画面缩放填充模式（`FitAspect` / `StretchFill` / `FixedZoom`）。
+    fn set_scale_mode(&self, _mode: RdpScaleMode) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    /// 切换紧凑微窗形态（`true` = 22px 自绘超薄顶栏去系统标题栏；`false` = 标准暗黑标题栏）。
+    fn set_compact_chrome(&self, _compact: bool) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    /// 切换一键临时放大聚焦 / 还原原方格状态（`Ctrl+Alt+Z`）。
+    fn toggle_focus_zoom(&self) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    /// 一次性应用指定远端桌面分辨率预设（应用后保持远端分辨率锁定策略）。
+    fn apply_remote_resolution_preset(&self, _width: u16, _height: u16) -> Result<(), RdpError> {
         Ok(())
     }
 

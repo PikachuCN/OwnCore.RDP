@@ -19,6 +19,9 @@ pub const MAX_TRAY_TOOLTIP_UTF16: usize = 127;
 /// 主窗口标题（用于单实例唤醒与 Win32 HWND 定位）。
 pub const MAIN_WINDOW_TITLE: &str = "OwnCore.RDP";
 
+/// 置顶迷你总控条窗口标题（用于 Win32 HWND 定位与系统置顶）。
+pub const MINI_DOCK_WINDOW_TITLE: &str = "OwnCore.RDP 迷你总控条";
+
 /// 单实例互斥锁内核对象名称。
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\OwnCore.RDP.SingleInstance.v1";
 
@@ -158,6 +161,52 @@ pub fn restore_main_window_from_tray() {
         if let Some(hwnd) = windows::find_current_process_window(MAIN_WINDOW_TITLE) {
             windows::restore_and_focus_window(hwnd);
         }
+    }
+}
+
+/// 设置指定原生窗口句柄的系统置顶状态。
+#[allow(dead_code)]
+pub fn set_window_topmost(hwnd: isize, topmost: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_window_topmost(hwnd, topmost);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd, topmost);
+    }
+}
+
+/// 按当前进程窗口标题查找并设置系统置顶状态（用于置顶迷你总控条）。
+pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_window_topmost_by_title(title, topmost)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, topmost);
+        false
+    }
+}
+
+/// 同步迷你总控条窗口的置顶状态与暗黑边框样式。
+pub fn apply_mini_dock_window_style(is_dark: bool, topmost: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = windows::find_current_process_window(MINI_DOCK_WINDOW_TITLE) {
+            let support = query_dwm_support();
+            windows::apply_dwm_material(hwnd, WindowMaterial::Solid, is_dark, &support);
+            windows::set_window_topmost(hwnd, topmost);
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (is_dark, topmost);
+        false
     }
 }
 
@@ -336,11 +385,28 @@ fn build_tray_icon_rgba() -> Result<Icon, String> {
 }
 
 fn decode_tray_icon_png(png_bytes: &[u8]) -> Result<Icon, String> {
-    let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
-        .map_err(|e| format!("PNG 解码失败: {e}"))?;
-    let rgba = img.to_rgba8();
+    let rgba = decode_png_rgba(png_bytes)?;
     let (width, height) = rgba.dimensions();
     Icon::from_rgba(rgba.into_raw(), width, height).map_err(|e| e.to_string())
+}
+
+fn decode_png_rgba(png_bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    use image::ImageDecoder;
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(512);
+    limits.max_image_height = Some(512);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+
+    let mut decoder =
+        image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(png_bytes), limits.clone())
+            .map_err(|e| format!("PNG 解码失败: {e}"))?;
+    decoder
+        .set_limits(limits)
+        .map_err(|e| format!("PNG 安全上限校验失败: {e}"))?;
+    let img =
+        image::DynamicImage::from_decoder(decoder).map_err(|e| format!("PNG 解码失败: {e}"))?;
+    Ok(img.to_rgba8())
 }
 
 /// 程序化生成 32x32 几何品牌托盘兜底图标（零外部依赖、零 Emoji）。
@@ -482,9 +548,7 @@ mod tests {
             EMBEDDED_TRAY_ICON_PNG.len()
         );
         let decoded =
-            image::load_from_memory_with_format(EMBEDDED_TRAY_ICON_PNG, image::ImageFormat::Png)
-                .expect("embedded icon-64.png must decode")
-                .to_rgba8();
+            decode_png_rgba(EMBEDDED_TRAY_ICON_PNG).expect("embedded icon-64.png must decode");
         assert_eq!(decoded.dimensions(), (64, 64));
         // 四角应为完全透明（无白底残留），中心主体不透明
         assert_eq!(decoded.get_pixel(0, 0)[3], 0);

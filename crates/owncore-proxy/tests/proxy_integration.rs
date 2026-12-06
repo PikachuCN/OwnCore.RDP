@@ -24,7 +24,8 @@ use owncore_proxy::{
     BoxedAsyncStream, DetectedSystemProxy, DirectDialer, ProxyDialer, ProxyError,
     ProxySecretResolver, ResolvedSecret, SshHostKeyPolicy, TransportDialer,
     build_control_plane_client, ensure_rustls_ring_provider, is_bypassed, parse_proxy_url,
-    parse_windows_proxy_server, probe_proxy, probe_target_via_proxy, split_bypass_rules,
+    parse_windows_proxy_server, probe_proxy, probe_target_via_proxy,
+    probe_target_via_proxy_with_timeout, split_bypass_rules,
 };
 use russh::keys::ssh_key::{HashAlg, LineEnding, PrivateKey, PublicKey, private::Ed25519Keypair};
 use russh::server::{self, Auth, ChannelOpenHandle, Handler, Msg, Session, VerifiedPublicKey};
@@ -996,6 +997,119 @@ async fn duplex_proxy_and_target_probing_reports_reachability_and_rtt() {
     let dead_res = probe_proxy(&dialer, &dead_profile).await;
     assert!(!dead_res.reachable);
     assert!(dead_res.error.is_some());
+}
+
+#[tokio::test]
+async fn probe_target_via_proxy_with_timeout_handles_success_failure_and_fast_timeout() {
+    // 1. 正常直连与经 SOCKS5 代理探测在超时内成功返回 RTT
+    let transport = Arc::new(DuplexRouterTransport::new());
+    transport.register_echo("fast-direct.local", 3389, b"OK");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_srv = Arc::clone(&recorded);
+    transport.register("fast-socks.local", 1080, move |stream| {
+        let rec = Arc::clone(&recorded_srv);
+        tokio::spawn(serve_mock_socks5_stream(stream, None, rec, || async {
+            Ok(duplex_echo_upstream(b""))
+        }));
+    });
+    let dialer = ProxyDialer::new().with_transport(transport);
+
+    let direct_ok = probe_target_via_proxy_with_timeout(
+        &dialer,
+        None,
+        "fast-direct.local",
+        3389,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(direct_ok.reachable, "direct err: {:?}", direct_ok.error);
+    assert!(direct_ok.latency_ms.is_some());
+    assert_eq!(direct_ok.proxy_id, None);
+    assert_eq!(direct_ok.proxy_kind, ProxyKind::Direct);
+    assert_eq!(direct_ok.target_host.as_deref(), Some("fast-direct.local"));
+    assert_eq!(direct_ok.target_port, Some(3389));
+    assert!(direct_ok.error.is_none());
+
+    let socks_profile = make_profile(ProxyKind::Socks5, "fast-socks.local", 1080, ProxyAuth::None);
+    let proxy_ok = probe_target_via_proxy_with_timeout(
+        &dialer,
+        Some(&socks_profile),
+        "rdp-behind-socks.local",
+        3389,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(proxy_ok.reachable, "proxy err: {:?}", proxy_ok.error);
+    assert!(proxy_ok.latency_ms.is_some());
+    assert_eq!(proxy_ok.proxy_id, Some(socks_profile.id));
+    assert_eq!(proxy_ok.proxy_kind, ProxyKind::Socks5);
+    assert!(proxy_ok.error.is_none());
+
+    // 2. 立即不可达的目标返回底层错误而非超时
+    let immediate_err = probe_target_via_proxy_with_timeout(
+        &dialer,
+        None,
+        "unreachable.local",
+        3389,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(!immediate_err.reachable);
+    assert!(immediate_err.latency_ms.is_none());
+    let err_msg = immediate_err.error.as_deref().unwrap_or("");
+    assert!(!err_msg.is_empty());
+    assert!(!err_msg.contains("连接探测超时"));
+
+    // 3. 挂起慢目标必须在指定超时内快速返回超时结果，且可在 tokio::spawn 中 Send 执行
+    struct SlowHangingTransport;
+    #[async_trait]
+    impl TransportDialer for SlowHangingTransport {
+        async fn connect_transport(
+            &self,
+            _host: &str,
+            _port: u16,
+            _timeout: Duration,
+        ) -> Result<BoxedAsyncStream, ProxyError> {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Err(ProxyError::Timeout("inner timeout".to_owned()))
+        }
+    }
+
+    let slow_dialer = ProxyDialer::new()
+        .with_default_timeout(Duration::from_secs(10))
+        .with_transport(Arc::new(SlowHangingTransport));
+
+    let started = std::time::Instant::now();
+    let timeout_res = tokio::spawn(async move {
+        probe_target_via_proxy_with_timeout(
+            &slow_dialer,
+            None,
+            "blackhole.internal",
+            3389,
+            Duration::from_millis(80),
+        )
+        .await
+    })
+    .await
+    .expect("join spawned timeout probe");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "超时探测应当快速返回，实际耗时 {elapsed:?}"
+    );
+    assert!(!timeout_res.reachable);
+    assert!(timeout_res.latency_ms.is_none());
+    assert_eq!(
+        timeout_res.target_host.as_deref(),
+        Some("blackhole.internal")
+    );
+    assert_eq!(timeout_res.target_port, Some(3389));
+    let timeout_err = timeout_res.error.as_deref().unwrap_or("");
+    assert!(
+        timeout_err.contains("连接探测超时") && timeout_err.contains("80ms"),
+        "unexpected timeout error: {timeout_err}"
+    );
 }
 
 #[tokio::test]

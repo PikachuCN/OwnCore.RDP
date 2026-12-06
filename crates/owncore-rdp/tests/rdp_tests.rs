@@ -13,26 +13,31 @@ use std::time::Duration;
 use async_trait::async_trait;
 use owncore_crypto::SecretString;
 use owncore_protocol::{
-    AUTO_DPI_SCALE_FACTOR, AudioRedirectionMode, BroadcastCoordinateMode, ErrorCode,
-    KeyboardHookMode, MouseButton, NetworkSpeedProfile, ProxyAuth, ProxyKind, ProxyProfile,
-    RdpDisplayMode, RdpInputEvent, RdpKeyCombo, RdpOptions, RdpSessionConfig, RdpSessionState,
-    WindowArrangeMode, WindowPosition,
+    AUTO_DPI_SCALE_FACTOR, ArrangeOptions, AudioRedirectionMode, BroadcastCoordinateMode,
+    ErrorCode, KeyboardHookMode, MouseButton, NetworkSpeedProfile, ProxyAuth, ProxyKind,
+    ProxyProfile, RdpDisplayMode, RdpInputEvent, RdpKeyCombo, RdpOptions, RdpScaleMode,
+    RdpSessionConfig, RdpSessionState, WindowArrangeMode, WindowPosition,
 };
 use owncore_proxy::{BoxedAsyncStream, ProxyDialer, ProxyError, TransportDialer};
 use owncore_rdp::{
-    BroadcastController, BroadcastStatusEvent, BroadcastTarget, CONNECTION_BAR_LOGICAL_HEIGHT,
-    CONNECTION_BAR_MAX_LOGICAL_WIDTH, CONNECTION_BAR_MIN_LOGICAL_WIDTH, E_UNEXPECTED,
-    LoopbackTunnel, NativeSessionManager, RdpBackend, RdpConnectRequest, RdpError, RdpEvent,
-    ResolvedEndpoint, ScreenRect, TunnelAcceptor, ZoomSettingsAccess, apply_zoom_mode,
+    BatchDisplayUpdate, BroadcastController, BroadcastStatusEvent, BroadcastTarget,
+    COMPACT_CHROME_HEADER_LOGICAL_HEIGHT, CONNECTION_BAR_COMPACT_MIN_LOGICAL_WIDTH,
+    CONNECTION_BAR_COMPACT_THRESHOLD_LOGICAL_WIDTH, CONNECTION_BAR_LOGICAL_HEIGHT,
+    CONNECTION_BAR_MAX_LOGICAL_WIDTH, CONNECTION_BAR_MIN_LOGICAL_WIDTH, DisplayLayoutInput,
+    DynamicResizeAction, E_UNEXPECTED, LoopbackTunnel, NativeSessionManager, NativeSessionSnapshot,
+    RdpBackend, RdpConnectRequest, RdpError, RdpEvent, ResolvedEndpoint, ScreenRect,
+    TunnelAcceptor, ZoomSettingsAccess, apply_work_area_reservation, apply_zoom_mode,
     compute_arrange_rects, compute_aspect_fit_rect, compute_connection_bar_dimensions,
-    compute_initial_window_geometry, current_zoom_mode, disconnect_reason_message,
+    compute_focus_and_strip_rects, compute_focus_zoom_rect, compute_initial_window_geometry,
+    compute_square_grid_rects, current_zoom_mode, derive_display_mode, disconnect_reason_message,
     dispatch_input_to_hwnd, dpi_to_desktop_scale_factor, enumerate_monitors,
-    find_mstscax_input_hwnd, get_hwnd_client_dimensions, is_valid_zoom_level, is_vk_emergency_stop,
-    key_combo_scancodes, map_audio_mode, map_keyboard_hook_mode, map_network_profile,
-    next_dpi_cycle_step, next_mode_cycle_step, normalize_desktop_scale_factor,
-    normalize_rdp_dimensions, pack_key_lparam, pack_point_lparam, probe_mstscax_com,
-    resolve_endpoint, resolve_endpoint_with_timeout, scancode, scancode_to_vk, unpack_key_lparam,
-    unpack_point_lparam, validate_session_config,
+    find_mstscax_input_hwnd, format_resolution_short_tag, get_hwnd_client_dimensions,
+    is_connection_bar_compact, is_valid_zoom_level, is_vk_emergency_stop, key_combo_scancodes,
+    map_audio_mode, map_keyboard_hook_mode, map_network_profile, next_dpi_cycle_step,
+    next_mode_cycle_step, normalize_desktop_scale_factor, normalize_rdp_dimensions,
+    pack_key_lparam, pack_point_lparam, plan_display_layout, probe_mstscax_com, resolve_endpoint,
+    resolve_endpoint_with_timeout, scancode, scancode_to_vk, unpack_key_lparam, unpack_point_lparam,
+    validate_session_config,
 };
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -917,40 +922,367 @@ fn connection_bar_mode_and_dpi_cycles_match_specification() {
 }
 
 #[test]
-fn connection_bar_dimensions_enforces_narrow_floor_across_dpi() {
-    assert_eq!(CONNECTION_BAR_MIN_LOGICAL_WIDTH, 352);
-    assert_eq!(CONNECTION_BAR_MAX_LOGICAL_WIDTH, 600);
+fn connection_bar_dimensions_adapts_narrow_compact_and_wide_across_dpi() {
+    assert_eq!(CONNECTION_BAR_COMPACT_THRESHOLD_LOGICAL_WIDTH, 380);
+    assert_eq!(CONNECTION_BAR_COMPACT_MIN_LOGICAL_WIDTH, 196);
+    assert_eq!(CONNECTION_BAR_MIN_LOGICAL_WIDTH, 364);
+    assert_eq!(CONNECTION_BAR_MAX_LOGICAL_WIDTH, 640);
     assert_eq!(CONNECTION_BAR_LOGICAL_HEIGHT, 34);
+    assert_eq!(COMPACT_CHROME_HEADER_LOGICAL_HEIGHT, 22);
 
-    // 96 DPI：窄窗口（280/340/360）受 352px 下限保护，中窗口自适应，宽窗口受 600px 上限约束
-    assert_eq!(compute_connection_bar_dimensions(280, 96), (352, 34));
-    assert_eq!(compute_connection_bar_dimensions(340, 96), (352, 34));
+    // 96 DPI：窄窗 (< 380) 切 4 键紧凑条（最小 196px，300x300 小方窗零越界），宽窗 (>= 380) 切 8 键条
+    assert!(is_connection_bar_compact(200, 96));
+    assert!(is_connection_bar_compact(300, 96));
+    assert!(is_connection_bar_compact(379, 96));
+    assert!(!is_connection_bar_compact(380, 96));
+    assert!(!is_connection_bar_compact(1920, 96));
+
+    assert_eq!(compute_connection_bar_dimensions(200, 96), (196, 34));
+    assert_eq!(compute_connection_bar_dimensions(300, 96), (284, 34));
+    assert_eq!(compute_connection_bar_dimensions(379, 96), (363, 34));
+    assert_eq!(compute_connection_bar_dimensions(380, 96), (364, 34));
     assert_eq!(compute_connection_bar_dimensions(480, 96), (464, 34));
-    assert_eq!(compute_connection_bar_dimensions(1920, 96), (600, 34));
+    assert_eq!(compute_connection_bar_dimensions(1920, 96), (640, 34));
     // DPI 为 0 时安全回退至 96 DPI
-    assert_eq!(compute_connection_bar_dimensions(300, 0), (352, 34));
+    assert_eq!(compute_connection_bar_dimensions(300, 0), (284, 34));
 
-    // 全常见 DPI 档位下，窄窗悬浮条宽度必须严格大于 6 按钮 + 5 间距 + 左右边距，确保最左按钮不越界
+    // 全常见 DPI 档位下，窄窗 4 键紧凑条与宽窗 8 键条均保证最左按钮不越界且 300px 逻辑小方窗零裁剪
     for dpi in [96, 120, 144, 168, 192, 240, 288] {
         let px = |logical: i32| (logical * dpi + 48) / 96;
-        let (bar_w, bar_h) = compute_connection_bar_dimensions(200, dpi);
-        assert_eq!(bar_w, px(CONNECTION_BAR_MIN_LOGICAL_WIDTH));
-        assert_eq!(bar_h, px(CONNECTION_BAR_LOGICAL_HEIGHT));
 
-        let pad = px(4);
-        let gap = px(4);
-        let buttons_total = px(44) + px(48) + px(46) + px(72) + px(52) + px(48);
-        let required_min_w = buttons_total + gap * 5 + pad * 2;
+        // 1. 窄窗 4 键紧凑模式（300px 逻辑小方窗）
+        let small_300 = px(300);
+        assert!(is_connection_bar_compact(small_300, dpi));
+        let (narrow_w, narrow_h) = compute_connection_bar_dimensions(small_300, dpi);
         assert!(
-            bar_w >= required_min_w,
-            "DPI {dpi} 下窄窗悬浮条宽度 {bar_w} 小于 6 按钮所需最小宽度 {required_min_w}"
+            narrow_w <= small_300,
+            "DPI {dpi} 下 300px 逻辑小方窗悬浮条宽度 {narrow_w} 不得超出窗口 {small_300}"
         );
-        let leftmost_btn_x = bar_w - pad - buttons_total - gap * 5;
+        assert_eq!(narrow_h, px(CONNECTION_BAR_LOGICAL_HEIGHT));
+
+        let (min_compact_w, _) = compute_connection_bar_dimensions(px(180), dpi);
+        assert_eq!(min_compact_w, px(CONNECTION_BAR_COMPACT_MIN_LOGICAL_WIDTH));
+        let pad = px(4);
+        let compact_gap = px(4);
+        let compact_btns = px(48) + px(42) + px(42) + px(42);
+        let compact_req = compact_btns + compact_gap * 3 + pad * 2;
         assert!(
-            leftmost_btn_x >= pad,
-            "DPI {dpi} 下最左按钮左边缘 {leftmost_btn_x} 小于内边距 {pad}"
+            min_compact_w >= compact_req,
+            "DPI {dpi} 下紧凑条最小宽 {min_compact_w} 小于 4 按钮所需 {compact_req}"
+        );
+
+        // 2. 宽窗 8 键完整模式（380px 逻辑阈值）
+        let wide_380 = px(380);
+        assert!(!is_connection_bar_compact(wide_380, dpi));
+        let (wide_w, wide_h) = compute_connection_bar_dimensions(wide_380, dpi);
+        assert_eq!(wide_w, px(CONNECTION_BAR_MIN_LOGICAL_WIDTH));
+        assert_eq!(wide_h, px(CONNECTION_BAR_LOGICAL_HEIGHT));
+        assert!(
+            wide_w <= wide_380,
+            "DPI {dpi} 下 380px 逻辑窗宽悬浮条 {wide_w} 不得越界"
+        );
+        let wide_gap = px(3);
+        let wide_btns = px(38) + px(28) + px(44) + px(58) + px(38) + px(38) + px(44) + px(38);
+        let wide_req = wide_btns + wide_gap * 7 + pad * 2;
+        assert!(
+            wide_w >= wide_req,
+            "DPI {dpi} 下 8 键条最小宽 {wide_w} 小于按钮总宽 {wide_req}"
         );
     }
+}
+
+#[test]
+fn square_grid_rects_maximizes_squares_without_overlap_across_counts_and_reserved_work_area() {
+    let work_1080 = ScreenRect::new(0, 0, 1920, 1040);
+    let work_reserved = apply_work_area_reservation(work_1080, 52, 0);
+    assert_eq!(work_reserved, ScreenRect::new(0, 52, 1920, 1040));
+    assert_eq!(work_reserved.width(), 1920);
+    assert_eq!(work_reserved.height(), 988);
+
+    // 空输入与 0 窗口安全返回空
+    assert!(compute_square_grid_rects(work_reserved, 0, 4).is_empty());
+    assert!(compute_square_grid_rects(ScreenRect::default(), 4, 4).is_empty());
+
+    // 1080P 预留 52px 置顶迷你总控条（1920x988）下 10 窗：自动求得 5x2 共 10 个 380x380 规范正方形
+    let ten = compute_square_grid_rects(work_reserved, 10, 4);
+    assert_eq!(ten.len(), 10);
+    for (i, r) in ten.iter().enumerate() {
+        assert_eq!(r.width(), 380, "10 窗方格 {i} 宽度应为 380");
+        assert_eq!(r.height(), 380, "10 窗方格 {i} 高度应为 380");
+        assert!(
+            work_reserved.contains_rect(*r),
+            "10 窗方格 {i} 越出预留后工作区: {r:?}"
+        );
+        assert!(r.top >= 52, "10 窗方格 {i} 严禁侵入顶部 52px 迷你总控条预留区");
+        for (j, other) in ten.iter().enumerate().skip(i + 1) {
+            assert!(!r.overlaps(*other), "10 窗方格 {i} 与 {j} 不得重叠");
+        }
+    }
+
+    // 覆盖 1 / 4 / 6 / 9 / 10 / 12 窗在常规与预留工作区下的几何不变量
+    for work in [work_1080, work_reserved] {
+        for count in [1usize, 4, 6, 9, 10, 12] {
+            let rects = compute_square_grid_rects(work, count, 4);
+            assert_eq!(rects.len(), count);
+            let side = rects[0].width();
+            assert!(side >= 160, "SquareGrid({count}) 边长 {side} 不得小于 160");
+            for (i, r) in rects.iter().enumerate() {
+                assert_eq!(r.width(), side);
+                assert_eq!(r.height(), side, "SquareGrid({count}) 必须为严格正方形");
+                assert!(work.contains_rect(*r));
+                for (j, other) in rects.iter().enumerate().skip(i + 1) {
+                    assert!(
+                        !r.overlaps(*other),
+                        "SquareGrid({count}) 方格 {i} 与 {j} 不得重叠: {r:?} vs {other:?}"
+                    );
+                }
+            }
+            // 验证 compute_arrange_rects(SquareGrid) 与直调结果一致
+            let sizes = vec![(1920u16, 1080u16); count];
+            assert_eq!(
+                compute_arrange_rects(work, WindowArrangeMode::SquareGrid, &sizes, (16, 39)),
+                rects
+            );
+        }
+    }
+
+    // 极端窗口数（60 窗于 1280x720）优雅退化，不 panic 且严格落界
+    let small = ScreenRect::new(0, 0, 1280, 720);
+    let extreme = compute_square_grid_rects(small, 60, 4);
+    assert_eq!(extreme.len(), 60);
+    for r in &extreme {
+        assert!(!r.is_empty());
+        assert!(small.contains_rect(*r));
+    }
+}
+
+#[test]
+fn focus_and_strip_rects_places_main_left_and_square_tiles_right() {
+    let work_reserved = apply_work_area_reservation(ScreenRect::new(0, 0, 1920, 1040), 52, 0);
+
+    // 1 窗铺满工作区
+    let one = compute_focus_and_strip_rects(work_reserved, 1, 4);
+    assert_eq!(one, vec![work_reserved]);
+
+    // 10 窗（1 主大窗 + 右侧 9 小方窗）：主窗约 66% 宽满高，右侧 3x3 等大方格（214x214）
+    let ten = compute_focus_and_strip_rects(work_reserved, 10, 4);
+    assert_eq!(ten.len(), 10);
+    let main_rect = ten[0];
+    assert_eq!(main_rect.left, 0);
+    assert_eq!(main_rect.top, 52);
+    assert_eq!(main_rect.bottom, 1040);
+    assert_eq!(main_rect.width(), 1264);
+    assert_eq!(main_rect.height(), 988);
+
+    let tile_side = ten[1].width();
+    assert_eq!(tile_side, 214);
+    for (i, r) in ten.iter().enumerate().skip(1) {
+        assert_eq!(r.width(), tile_side);
+        assert_eq!(r.height(), tile_side);
+        assert!(r.left >= main_rect.right + 4);
+        assert!(work_reserved.contains_rect(*r));
+        assert!(!r.overlaps(main_rect));
+        for (j, other) in ten.iter().enumerate().skip(i + 1) {
+            assert!(!r.overlaps(*other), "FocusAndStrip 小窗 {i} 与 {j} 不得重叠");
+        }
+    }
+
+    // 覆盖 2 / 4 / 6 / 10 窗及 compute_arrange_rects 入口一致
+    for count in [2usize, 4, 6, 10] {
+        let rects = compute_focus_and_strip_rects(work_reserved, count, 4);
+        assert_eq!(rects.len(), count);
+        for (i, r) in rects.iter().enumerate() {
+            assert!(work_reserved.contains_rect(*r));
+            for (j, other) in rects.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !r.overlaps(*other),
+                    "FocusAndStrip({count}) 窗口 {i} 与 {j} 不得重叠: {r:?} vs {other:?}"
+                );
+            }
+        }
+        let sizes = vec![(1920u16, 1080u16); count];
+        assert_eq!(
+            compute_arrange_rects(work_reserved, WindowArrangeMode::FocusAndStrip, &sizes, (16, 39)),
+            rects
+        );
+    }
+}
+
+#[test]
+fn decoupled_display_layout_state_machine_and_focus_zoom_geometry() {
+    // 1. derive_display_mode 正交映射一致性
+    assert_eq!(
+        derive_display_mode(true, RdpScaleMode::FitAspect),
+        RdpDisplayMode::FitAspect
+    );
+    assert_eq!(
+        derive_display_mode(true, RdpScaleMode::StretchFill),
+        RdpDisplayMode::FitAspect
+    );
+    assert_eq!(
+        derive_display_mode(true, RdpScaleMode::FixedZoom),
+        RdpDisplayMode::FixedZoom
+    );
+    assert_eq!(
+        derive_display_mode(false, RdpScaleMode::FitAspect),
+        RdpDisplayMode::DynamicResolution
+    );
+    assert_eq!(
+        derive_display_mode(false, RdpScaleMode::StretchFill),
+        RdpDisplayMode::DynamicResolution
+    );
+
+    // 2. resolution_locked == true：即使拖拽至 380x358 微窗或 1280x720 常规窗，绝不调度动态降分辨率定时器！
+    let micro_content = ScreenRect::new(0, 22, 380, 380); // 380x358
+    let fit_plan = plan_display_layout(DisplayLayoutInput {
+        content_rect: micro_content,
+        desktop_dims: (1920, 1080),
+        resolution_locked: true,
+        scale_mode: RdpScaleMode::FitAspect,
+        zoom_percent: 100,
+        dynamic_supported: true,
+        connected: true,
+        in_size_move: false,
+        schedule_dynamic: true,
+        fast_delay: false,
+        effective_dpi_scale: 100,
+        desired_dpi_scale: 100,
+        has_pending_explicit_update: false,
+        compact_chrome: true,
+    });
+    assert_eq!(fit_plan.display_mode, RdpDisplayMode::FitAspect);
+    assert!(fit_plan.smart_sizing);
+    assert_eq!(fit_plan.zoom_percent, 0);
+    assert_eq!(fit_plan.timer_action, DynamicResizeAction::Kill);
+    assert_eq!(
+        fit_plan.target_bounds,
+        compute_aspect_fit_rect(micro_content, (1920, 1080))
+    );
+
+    // 3. StretchFill：SmartSizing = true 且 SetObjectRects 铺满整个 content_rect（零黑边）
+    let stretch_plan = plan_display_layout(DisplayLayoutInput {
+        content_rect: micro_content,
+        desktop_dims: (1920, 1080),
+        resolution_locked: true,
+        scale_mode: RdpScaleMode::StretchFill,
+        zoom_percent: 100,
+        dynamic_supported: true,
+        connected: true,
+        in_size_move: false,
+        schedule_dynamic: true,
+        fast_delay: false,
+        effective_dpi_scale: 100,
+        desired_dpi_scale: 100,
+        has_pending_explicit_update: false,
+        compact_chrome: true,
+    });
+    assert!(stretch_plan.smart_sizing);
+    assert_eq!(stretch_plan.target_bounds, micro_content);
+    assert_eq!(stretch_plan.timer_action, DynamicResizeAction::Kill);
+
+    // 4. FixedZoom：SmartSizing = false，写入 ZoomLevel，铺满 content_rect，绝不降分辨率
+    let zoom_plan = plan_display_layout(DisplayLayoutInput {
+        content_rect: ScreenRect::new(0, 0, 1280, 720),
+        desktop_dims: (1920, 1080),
+        resolution_locked: true,
+        scale_mode: RdpScaleMode::FixedZoom,
+        zoom_percent: 150,
+        dynamic_supported: true,
+        connected: true,
+        in_size_move: false,
+        schedule_dynamic: true,
+        fast_delay: false,
+        effective_dpi_scale: 100,
+        desired_dpi_scale: 100,
+        has_pending_explicit_update: false,
+        compact_chrome: false,
+    });
+    assert_eq!(zoom_plan.display_mode, RdpDisplayMode::FixedZoom);
+    assert!(!zoom_plan.smart_sizing);
+    assert_eq!(zoom_plan.zoom_percent, 150);
+    assert_eq!(zoom_plan.target_bounds, ScreenRect::new(0, 0, 1280, 720));
+    assert_eq!(zoom_plan.timer_action, DynamicResizeAction::Kill);
+
+    // 5. resolution_locked == true 但有显式一次性请求（fit_to_window / 预设 / DPI）-> 保留挂起定时器 Keep
+    let pending_plan = plan_display_layout(DisplayLayoutInput {
+        content_rect: micro_content,
+        desktop_dims: (1920, 1080),
+        resolution_locked: true,
+        scale_mode: RdpScaleMode::FitAspect,
+        zoom_percent: 100,
+        dynamic_supported: true,
+        connected: true,
+        in_size_move: false,
+        schedule_dynamic: true,
+        fast_delay: false,
+        effective_dpi_scale: 100,
+        desired_dpi_scale: 125,
+        has_pending_explicit_update: true,
+        compact_chrome: true,
+    });
+    assert_eq!(pending_plan.timer_action, DynamicResizeAction::Keep);
+
+    // 6. resolution_locked == false（动态跟随）：内容区 >= 800x600 时启动防抖同步（1:1 清晰）；
+    //    内容区 < 800x600 时自动切入当前 scale_mode 保底而不降分辨率
+    let dyn_big = plan_display_layout(DisplayLayoutInput {
+        content_rect: ScreenRect::new(0, 0, 1440, 900),
+        desktop_dims: (1920, 1080),
+        resolution_locked: false,
+        scale_mode: RdpScaleMode::FitAspect,
+        zoom_percent: 100,
+        dynamic_supported: true,
+        connected: true,
+        in_size_move: false,
+        schedule_dynamic: true,
+        fast_delay: false,
+        effective_dpi_scale: 100,
+        desired_dpi_scale: 100,
+        has_pending_explicit_update: false,
+        compact_chrome: false,
+    });
+    assert_eq!(dyn_big.display_mode, RdpDisplayMode::DynamicResolution);
+    assert!(!dyn_big.smart_sizing);
+    assert_eq!(dyn_big.zoom_percent, 100);
+    assert_eq!(dyn_big.timer_action, DynamicResizeAction::Start(250));
+
+    let dyn_small_stretch = plan_display_layout(DisplayLayoutInput {
+        content_rect: micro_content,
+        desktop_dims: (1920, 1080),
+        resolution_locked: false,
+        scale_mode: RdpScaleMode::StretchFill,
+        zoom_percent: 100,
+        dynamic_supported: true,
+        connected: true,
+        in_size_move: false,
+        schedule_dynamic: true,
+        fast_delay: false,
+        effective_dpi_scale: 100,
+        desired_dpi_scale: 100,
+        has_pending_explicit_update: false,
+        compact_chrome: true,
+    });
+    assert!(dyn_small_stretch.smart_sizing);
+    assert_eq!(dyn_small_stretch.target_bounds, micro_content);
+    assert_eq!(dyn_small_stretch.timer_action, DynamicResizeAction::Kill);
+
+    // 7. 焦点放大几何：扣除顶部 52px 预留后居中约 84%
+    let work_1080 = ScreenRect::new(0, 0, 1920, 1040);
+    let zoomed = compute_focus_zoom_rect(work_1080, 52, 0);
+    let eff = apply_work_area_reservation(work_1080, 52, 0);
+    assert!(eff.contains_rect(zoomed));
+    assert!(zoomed.top >= 52);
+    assert_eq!(zoomed.width(), 1612);
+    assert_eq!(zoomed.height(), 829);
+
+    // 8. 紧凑微窗顶栏短分辨率标签
+    assert_eq!(format_resolution_short_tag(1920, 1080), "1080P");
+    assert_eq!(format_resolution_short_tag(1600, 900), "900P");
+    assert_eq!(format_resolution_short_tag(1280, 720), "720P");
+    assert_eq!(format_resolution_short_tag(2560, 1440), "2K");
+    assert_eq!(format_resolution_short_tag(3840, 2160), "4K");
+    assert_eq!(format_resolution_short_tag(1080, 1080), "1080方");
+    assert_eq!(format_resolution_short_tag(1024, 1024), "1024方");
+    assert_eq!(format_resolution_short_tag(1366, 768), "1366x768");
 }
 
 // ============================================================================
@@ -1093,11 +1425,121 @@ async fn native_session_manager_lifecycle_broadcast_and_error_codes() {
     mgr.set_desktop_scale(id1, 150)
         .expect("set desktop scale on stub");
     mgr.fit_to_window(id1).expect("fit to window on stub");
+    mgr.set_resolution_locked(id1, true)
+        .expect("set resolution locked on stub");
+    mgr.set_scale_mode(id1, RdpScaleMode::StretchFill)
+        .expect("set scale mode on stub");
+    mgr.set_compact_chrome(id1, true)
+        .expect("set compact chrome on stub");
+    mgr.toggle_focus_zoom(id1)
+        .expect("toggle focus zoom on stub");
+    mgr.apply_remote_resolution_preset(id1, 1080, 1080)
+        .expect("apply remote resolution preset on stub");
+    mgr.set_work_area_reservation(52, 0);
+
+    let batch_count = mgr
+        .apply_batch_display_update(
+            None,
+            BatchDisplayUpdate {
+                resolution_locked: Some(true),
+                scale_mode: Some(RdpScaleMode::StretchFill),
+                zoom_percent: None,
+                desktop_scale: Some(125),
+                compact_chrome: Some(true),
+                remote_resolution: Some((1920, 1080)),
+                fit_to_window: false,
+            },
+        )
+        .expect("batch update on stubs");
+    assert_eq!(batch_count, 2);
+
+    // 非法批量倍率必须返回 InvalidConfig
+    let bad_batch = mgr
+        .apply_batch_display_update(
+            None,
+            BatchDisplayUpdate {
+                zoom_percent: Some(133),
+                ..BatchDisplayUpdate::default()
+            },
+        )
+        .expect_err("invalid batch zoom must fail");
+    assert_eq!(bad_batch.error_code(), ErrorCode::RdpConfigInvalid);
+
     assert_eq!(
         mgr.arrange_windows(WindowArrangeMode::Grid, None, None)
             .expect("arrange with non-native stubs"),
         0
     );
+    assert_eq!(
+        mgr.arrange_windows_with_options(
+            &ArrangeOptions {
+                mode: WindowArrangeMode::SquareGrid,
+                reserve_top_px: 52,
+                ..ArrangeOptions::new(WindowArrangeMode::SquareGrid)
+            },
+            None,
+        )
+        .expect("arrange_windows_with_options with non-native stubs"),
+        0
+    );
+
+    // 验证 DisplaySettingsChanged 事件与 NativeSessionSnapshot 扩展字段契约
+    let ev = RdpEvent::DisplaySettingsChanged {
+        display_mode: RdpDisplayMode::FitAspect,
+        smart_sizing: true,
+        zoom_percent: 0,
+        requested_dpi_scale: AUTO_DPI_SCALE_FACTOR,
+        effective_dpi_scale: 100,
+        dynamic_supported: true,
+        resolution_locked: true,
+        scale_mode: RdpScaleMode::StretchFill,
+        compact_chrome: true,
+        focus_zoomed: false,
+    };
+    if let RdpEvent::DisplaySettingsChanged {
+        resolution_locked,
+        scale_mode,
+        compact_chrome,
+        focus_zoomed,
+        ..
+    } = ev
+    {
+        assert!(resolution_locked);
+        assert_eq!(scale_mode, RdpScaleMode::StretchFill);
+        assert!(compact_chrome);
+        assert!(!focus_zoomed);
+    }
+    let snap = NativeSessionSnapshot {
+        session_id: id1,
+        host_id: None,
+        display_name: "节点 1".to_owned(),
+        host: "10.0.0.1".to_owned(),
+        port: 3389,
+        state: RdpSessionState::Connected {
+            width: 1920,
+            height: 1080,
+        },
+        hwnd: None,
+        fullscreen: false,
+        display_mode: RdpDisplayMode::FitAspect,
+        smart_sizing: true,
+        zoom_percent: 0,
+        requested_dpi_scale: AUTO_DPI_SCALE_FACTOR,
+        effective_dpi_scale: 100,
+        dynamic_supported: true,
+        topmost: false,
+        desktop_dimensions: (1920, 1080),
+        resolution_locked: true,
+        scale_mode: RdpScaleMode::StretchFill,
+        compact_chrome: true,
+        focus_zoomed: true,
+        tile_index: Some(1),
+    };
+    assert!(snap.resolution_locked);
+    assert_eq!(snap.scale_mode, RdpScaleMode::StretchFill);
+    assert!(snap.compact_chrome);
+    assert!(snap.focus_zoomed);
+    assert_eq!(snap.tile_index, Some(1));
 
     mgr.broadcast()
         .start(id1, vec![id2])
@@ -1137,4 +1579,169 @@ async fn native_session_manager_lifecycle_broadcast_and_error_codes() {
     mgr.disconnect_all().await;
     assert_eq!(mgr.session_count(), 0);
     assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[derive(Default)]
+struct RecordedDisplayOps {
+    locked: Vec<bool>,
+    scale_modes: Vec<RdpScaleMode>,
+    zooms: Vec<u16>,
+    dpis: Vec<u16>,
+    compact_chromes: Vec<bool>,
+    presets: Vec<(u16, u16)>,
+    fit_count: usize,
+    focus_zoom_toggles: usize,
+}
+
+struct RecordingBackend {
+    ops: Arc<Mutex<RecordedDisplayOps>>,
+    tx: broadcast::Sender<RdpEvent>,
+}
+
+#[async_trait]
+impl RdpBackend for RecordingBackend {
+    fn backend_name(&self) -> &'static str {
+        "recording"
+    }
+
+    async fn connect(&self, _request: RdpConnectRequest) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    async fn send_input(&self, _event: RdpInputEvent) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    async fn resize(&self, _w: u16, _h: u16, _s: Option<u16>) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    fn set_zoom(&self, zoom_percent: u16) -> Result<(), RdpError> {
+        self.ops.lock().zooms.push(zoom_percent);
+        Ok(())
+    }
+
+    fn set_desktop_scale(&self, scale_factor: u16) -> Result<(), RdpError> {
+        self.ops.lock().dpis.push(scale_factor);
+        Ok(())
+    }
+
+    fn fit_to_window(&self) -> Result<(), RdpError> {
+        self.ops.lock().fit_count += 1;
+        Ok(())
+    }
+
+    fn set_resolution_locked(&self, locked: bool) -> Result<(), RdpError> {
+        self.ops.lock().locked.push(locked);
+        Ok(())
+    }
+
+    fn set_scale_mode(&self, mode: RdpScaleMode) -> Result<(), RdpError> {
+        self.ops.lock().scale_modes.push(mode);
+        Ok(())
+    }
+
+    fn set_compact_chrome(&self, compact: bool) -> Result<(), RdpError> {
+        self.ops.lock().compact_chromes.push(compact);
+        Ok(())
+    }
+
+    fn toggle_focus_zoom(&self) -> Result<(), RdpError> {
+        self.ops.lock().focus_zoom_toggles += 1;
+        Ok(())
+    }
+
+    fn apply_remote_resolution_preset(&self, width: u16, height: u16) -> Result<(), RdpError> {
+        self.ops.lock().presets.push((width, height));
+        Ok(())
+    }
+
+    fn state(&self) -> RdpSessionState {
+        RdpSessionState::Connected {
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    fn desktop_dimensions(&self) -> (u16, u16) {
+        (1920, 1080)
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<RdpEvent> {
+        self.tx.subscribe()
+    }
+}
+
+#[test]
+fn batch_display_update_targets_subset_deduplicates_and_forwards_all_fields() {
+    let mgr = NativeSessionManager::default();
+    let id1 = Uuid::new_v4();
+    let id2 = Uuid::new_v4();
+    let ops1 = Arc::new(Mutex::new(RecordedDisplayOps::default()));
+    let ops2 = Arc::new(Mutex::new(RecordedDisplayOps::default()));
+
+    let (tx1, _) = broadcast::channel(8);
+    let (tx2, _) = broadcast::channel(8);
+    mgr.register_session(
+        id1,
+        Arc::new(RecordingBackend {
+            ops: Arc::clone(&ops1),
+            tx: tx1,
+        }),
+    );
+    mgr.register_session(
+        id2,
+        Arc::new(RecordingBackend {
+            ops: Arc::clone(&ops2),
+            tx: tx2,
+        }),
+    );
+
+    // 仅更新子集 [id1, id1]（含重复 ID 应自动去重，且不得触及 id2）
+    let n = mgr
+        .apply_batch_display_update(
+            Some(&[id1, id1]),
+            BatchDisplayUpdate {
+                resolution_locked: Some(true),
+                scale_mode: Some(RdpScaleMode::StretchFill),
+                zoom_percent: None,
+                desktop_scale: Some(150),
+                compact_chrome: Some(true),
+                remote_resolution: Some((1080, 1080)),
+                fit_to_window: true, // 有 remote_resolution 时不重复触发 fit_to_window
+            },
+        )
+        .expect("subset batch update");
+    assert_eq!(n, 1);
+    {
+        let r1 = ops1.lock();
+        assert_eq!(r1.locked, vec![true]);
+        assert_eq!(r1.scale_modes, vec![RdpScaleMode::StretchFill]);
+        assert_eq!(r1.dpis, vec![150]);
+        assert_eq!(r1.compact_chromes, vec![true]);
+        assert_eq!(r1.presets, vec![(1080, 1080)]);
+        assert_eq!(r1.fit_count, 0);
+    }
+    assert!(ops2.lock().locked.is_empty());
+
+    // 全量更新 fit_to_window 应触达两台会话
+    let all = mgr
+        .apply_batch_display_update(
+            None,
+            BatchDisplayUpdate {
+                fit_to_window: true,
+                ..BatchDisplayUpdate::default()
+            },
+        )
+        .expect("all fit_to_window");
+    assert_eq!(all, 2);
+    assert_eq!(ops1.lock().fit_count, 1);
+    assert_eq!(ops2.lock().fit_count, 1);
+
+    mgr.toggle_focus_zoom(id2).expect("toggle focus zoom");
+    assert_eq!(ops2.lock().focus_zoom_toggles, 1);
 }

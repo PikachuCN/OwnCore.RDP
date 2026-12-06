@@ -19,6 +19,11 @@ const SW_HIDE: i32 = 0;
 const SW_MAXIMIZE: i32 = 3;
 const SW_SHOW: i32 = 5;
 const SW_RESTORE: i32 = 9;
+const HWND_TOPMOST: isize = -1;
+const HWND_NOTOPMOST: isize = -2;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
@@ -72,6 +77,15 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
     fn ShowWindowAsync(hwnd: isize, n_cmd_show: i32) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        hwnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn IsZoomed(hwnd: isize) -> i32;
     fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
@@ -361,6 +375,40 @@ pub fn toggle_maximize_window(hwnd: isize) {
     }
 }
 
+/// 设置指定顶层窗口的置顶状态（`SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE`，不改变尺寸位置且不抢焦点）。
+pub fn set_window_topmost(hwnd: isize, topmost: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    // SAFETY: `SetWindowPos` 对非零 HWND 设置 Z 序标志，不改变位置与尺寸且不激活窗口。
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 按当前进程内窗口标题查找并设置置顶状态（用于置顶迷你总控条窗口）。
+pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
+    if let Some(hwnd) = find_current_process_window(title) {
+        set_window_topmost(hwnd, topmost);
+        true
+    } else {
+        false
+    }
+}
+
 fn set_window_class_icon(hwnd: isize, index: i32, hicon: isize) {
     if hwnd == 0 || hicon == 0 {
         return;
@@ -459,6 +507,8 @@ mod tests {
         hide_window(0);
         restore_and_focus_window(0);
         toggle_maximize_window(0);
+        set_window_topmost(0, true);
+        set_window_topmost(0, false);
         assert!(!apply_window_icon(0));
     }
 

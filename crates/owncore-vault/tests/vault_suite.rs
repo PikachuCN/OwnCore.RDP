@@ -20,14 +20,15 @@ use owncore_crypto::{
     encrypt_rdp_credential_envelope, encrypt_vmk_handoff_envelope,
 };
 use owncore_protocol::{
-    ApiEnvelope, ApiError, AudioRedirectionMode, ClaimTicketRequest, ClaimTicketResponse,
-    ColorDepth, ColumnDef, CreatePairingRequest, CreatePairingResponse, CredentialSource,
-    ErrorCode, GroupEntry, HostEntry, HostMark, PairTicketSummary, PairingHeartbeatRequest,
-    PairingHeartbeatResponse, PairingSessionMode, PairingState, PairingStatus, PhoneVaultRef,
-    ProxyBinding, RdpDisplayMode, RdpOptionsOverride, ReportTicketRequest, ResolvedProxyTarget,
-    SecurityTier, SensitiveString, TicketSessionState, TicketStatus, TotpUnlockRequest,
-    TotpUnlockResponse, UserRole, UserSummary, VaultChangesResponse, VaultConflictItem,
-    VaultItemCiphertext, VaultPushRequest, VaultPushResponse, VaultRuntimeMode,
+    ApiEnvelope, ApiError, AudioRedirectionMode, BuiltInColumnKind, ClaimTicketRequest,
+    ClaimTicketResponse, ColorDepth, ColumnDef, CreatePairingRequest, CreatePairingResponse,
+    CredentialSource, ErrorCode, GroupEntry, HostEntry, HostMark, PairTicketSummary,
+    PairingHeartbeatRequest, PairingHeartbeatResponse, PairingSessionMode, PairingState,
+    PairingStatus, PhoneVaultRef, ProxyBinding, RdpDisplayMode, RdpOptionsOverride,
+    ReportTicketRequest, ResolvedProxyTarget, SecurityTier, SensitiveString, TicketSessionState,
+    TicketStatus, TotpUnlockRequest, TotpUnlockResponse, UserRole, UserSummary,
+    VaultChangesResponse, VaultConflictItem, VaultItemCiphertext, VaultPushRequest,
+    VaultPushResponse, VaultRuntimeMode, VaultSettings, VaultSnapshot,
 };
 use owncore_vault::{
     BACKUP_AEAD_ALGORITHM, BackupManager, BatchFieldState, BatchRdpOverrideState,
@@ -2317,4 +2318,261 @@ fn large_payload_serialization_over_1kib_roundtrips_cleanly() {
     )
     .expect("export large plain csv");
     assert!(plain_csv.len() > 8_192);
+}
+
+#[test]
+fn legacy_vault_snapshot_and_ocdb_auto_insert_latency_column_preserving_custom_columns() {
+    let dir = TempTestDir::new("legacy_column_migration");
+    let ocdb_path = dir.path().join("legacy.ocdb");
+    let store = LocalVaultStore::new(&ocdb_path).with_argon2_params(Argon2idParams::FAST_TEST);
+    let pass = SecretString::new("LegacyColumnsPass#2026".to_string());
+    let vmk = VaultMasterKey::generate().expect("vmk");
+
+    // 构造不含 Latency 列的旧版列清单 + 自定义列
+    let custom_col_id = Uuid::new_v4();
+    let mut legacy_cols: Vec<ColumnDef> = ColumnDef::default_columns()
+        .into_iter()
+        .filter(|c| c.built_in_kind != Some(BuiltInColumnKind::Latency))
+        .enumerate()
+        .map(|(idx, mut c)| {
+            c.sort_order = idx as i64;
+            c
+        })
+        .collect();
+    legacy_cols.push(ColumnDef {
+        id: custom_col_id,
+        key: "rack".to_string(),
+        name: "机柜".to_string(),
+        width_px: 120,
+        visible: true,
+        pinned: false,
+        built_in_kind: None,
+        sort_order: 20,
+    });
+    assert!(
+        !legacy_cols
+            .iter()
+            .any(|c| c.built_in_kind == Some(BuiltInColumnKind::Latency))
+    );
+
+    let legacy_snapshot = VaultSnapshot {
+        schema_version: 1,
+        exported_at: 1_765_000_000,
+        hosts: vec![sample_host("老库主机", "10.10.1.8", 3389, "ops")],
+        groups: Vec::new(),
+        columns: legacy_cols,
+        proxies: Vec::new(),
+        settings: VaultSettings::default(),
+        secrets: Vec::new(),
+    };
+
+    // 1. 通过 LocalVaultStore 写入旧快照，再经 unlock_local_offline 解锁自动补齐 Latency 列
+    store
+        .create_new(
+            VaultRuntimeMode::LocalOffline,
+            &pass,
+            &vmk,
+            &owncore_vault::LocalVaultPayload {
+                snapshot: legacy_snapshot.clone(),
+                item_versions: BTreeMap::new(),
+                dirty_items: BTreeMap::new(),
+                user_id: None,
+            },
+            0,
+        )
+        .expect("write legacy ocdb");
+
+    let mut mgr = VaultManager::new(VaultRuntimeMode::LocalOffline);
+    mgr.unlock_local_offline(store, &pass)
+        .expect("unlock legacy ocdb");
+
+    let cols = mgr.columns().expect("columns");
+    assert_eq!(cols[0].built_in_kind, Some(BuiltInColumnKind::Name));
+    assert_eq!(cols[1].built_in_kind, Some(BuiltInColumnKind::HostAddress));
+    assert_eq!(cols[2].built_in_kind, Some(BuiltInColumnKind::Latency));
+    assert_eq!(cols[2].key, "latency");
+    assert_eq!(cols[2].name, "延迟");
+    assert_eq!(cols[2].width_px, 86);
+    assert!(cols[2].visible);
+    assert_eq!(cols.last().map(|c| c.id), Some(custom_col_id));
+    for (idx, col) in cols.iter().enumerate() {
+        assert_eq!(col.sort_order, idx as i64);
+    }
+
+    // 2. 快照无 HostAddress 时应插在索引 1 并保留其他列
+    let no_host_addr_snap = VaultSnapshot {
+        schema_version: 1,
+        exported_at: 1_765_000_001,
+        hosts: Vec::new(),
+        groups: Vec::new(),
+        columns: vec![
+            ColumnDef {
+                id: Uuid::from_u128(0x4f43_0001_0000_0000_0000_0000_0000_0001),
+                key: "name".to_string(),
+                name: "名称".to_string(),
+                width_px: 180,
+                visible: true,
+                pinned: true,
+                built_in_kind: Some(BuiltInColumnKind::Name),
+                sort_order: 0,
+            },
+            ColumnDef {
+                id: custom_col_id,
+                key: "rack".to_string(),
+                name: "机柜".to_string(),
+                width_px: 120,
+                visible: true,
+                pinned: false,
+                built_in_kind: None,
+                sort_order: 5,
+            },
+        ],
+        proxies: Vec::new(),
+        settings: VaultSettings::default(),
+        secrets: Vec::new(),
+    };
+    mgr.restore_snapshot(no_host_addr_snap, false)
+        .expect("restore without host address");
+    let cols2 = mgr.columns().expect("columns 2");
+    assert_eq!(cols2.len(), 3);
+    assert_eq!(cols2[0].built_in_kind, Some(BuiltInColumnKind::Name));
+    assert_eq!(cols2[1].built_in_kind, Some(BuiltInColumnKind::Latency));
+    assert_eq!(cols2[2].id, custom_col_id);
+    assert_eq!(cols2[0].sort_order, 0);
+    assert_eq!(cols2[1].sort_order, 1);
+    assert_eq!(cols2[2].sort_order, 2);
+
+    // 3. 已有用户自定义的 Latency 列（例如隐藏并改宽）时严禁覆盖
+    let mut customized_latency = ColumnDef::default_latency_column();
+    customized_latency.visible = false;
+    customized_latency.width_px = 110;
+    customized_latency.sort_order = 9;
+    let customized_snap = VaultSnapshot {
+        schema_version: 1,
+        exported_at: 1_765_000_002,
+        hosts: Vec::new(),
+        groups: Vec::new(),
+        columns: vec![
+            ColumnDef {
+                id: Uuid::from_u128(0x4f43_0001_0000_0000_0000_0000_0000_0001),
+                key: "name".to_string(),
+                name: "名称".to_string(),
+                width_px: 180,
+                visible: true,
+                pinned: true,
+                built_in_kind: Some(BuiltInColumnKind::Name),
+                sort_order: 0,
+            },
+            customized_latency.clone(),
+        ],
+        proxies: Vec::new(),
+        settings: VaultSettings::default(),
+        secrets: Vec::new(),
+    };
+    mgr.restore_snapshot(customized_snap, false)
+        .expect("restore with customized latency");
+    let cols3 = mgr.columns().expect("columns 3");
+    assert_eq!(cols3.len(), 2);
+    assert_eq!(cols3[1], customized_latency);
+}
+
+#[tokio::test]
+async fn cloud_sync_pull_column_ensures_latency_column_present() {
+    let user_id = Uuid::new_v4();
+    let vmk = VaultMasterKey::generate().expect("vmk");
+    let now_unix = 1_765_000_000i64;
+    let token = SensitiveString::from("sync_col_token");
+
+    let state = Arc::new(Mutex::new(MockServerState {
+        user: UserSummary {
+            id: user_id,
+            username: "col_user".to_string(),
+            display_name: "列同步测试".to_string(),
+            role: UserRole::User,
+            enabled: true,
+            auth_epoch: 1,
+            handle: "h_col".to_string(),
+            totp_enabled: false,
+            passkey_count: 1,
+            created_at: now_unix,
+        },
+        vmk: vmk.duplicate(),
+        desktop_session_token: token.expose().to_string(),
+        pairing_id: "p".to_string(),
+        client_secret: "s".to_string(),
+        qr_token: "q".to_string(),
+        client_public_key: String::new(),
+        rdp_ticket_id: "r".to_string(),
+        vmk_handoff_ticket_id: "v".to_string(),
+        now_unix,
+        heartbeat_calls: 0,
+        reported_states: Vec::new(),
+        pairing_closed: false,
+        vault_items: HashMap::new(),
+        sync_seq: 0,
+        phone_refs: HashMap::new(),
+        saw_origin_or_cookie: false,
+    }));
+
+    let client = ControlPlaneClient::with_transport(
+        "https://mock.owncore.test",
+        Arc::new(MockHttpTransport { state }),
+    )
+    .expect("client");
+
+    // 远端推送一条自定义列
+    let mut pusher = VaultManager::cloud_session();
+    pusher.unlock_cloud_session(user_id, token.clone(), vmk.duplicate());
+    let custom_col_id = Uuid::new_v4();
+    pusher
+        .upsert_column(ColumnDef {
+            id: custom_col_id,
+            key: "idc".to_string(),
+            name: "机房".to_string(),
+            width_px: 100,
+            visible: true,
+            pinned: false,
+            built_in_kind: None,
+            sort_order: 15,
+        })
+        .expect("upsert custom col");
+    VaultSyncEngine::push_dirty_items(&client, &mut pusher)
+        .await
+        .expect("push custom col");
+
+    // 接收端先处于不含 Latency 列的状态，拉取云端列同步后自动补齐 Latency 列
+    let mut puller = VaultManager::cloud_session();
+    puller.unlock_cloud_session(user_id, token, vmk);
+    let legacy_only: Vec<ColumnDef> = ColumnDef::default_columns()
+        .into_iter()
+        .filter(|c| c.built_in_kind != Some(BuiltInColumnKind::Latency))
+        .collect();
+    puller.set_columns(legacy_only).expect("set legacy cols");
+    assert!(
+        !puller
+            .columns()
+            .unwrap()
+            .iter()
+            .any(|c| c.built_in_kind == Some(BuiltInColumnKind::Latency))
+    );
+
+    VaultSyncEngine::pull_changes(&client, &mut puller, None)
+        .await
+        .expect("pull remote column");
+
+    let pulled_cols = puller.columns().expect("pulled cols");
+    assert!(
+        pulled_cols
+            .iter()
+            .any(|c| c.built_in_kind == Some(BuiltInColumnKind::Latency))
+    );
+    assert!(pulled_cols.iter().any(|c| c.id == custom_col_id));
+    let host_idx = pulled_cols
+        .iter()
+        .position(|c| c.built_in_kind == Some(BuiltInColumnKind::HostAddress))
+        .expect("host addr col");
+    assert_eq!(
+        pulled_cols[host_idx + 1].built_in_kind,
+        Some(BuiltInColumnKind::Latency)
+    );
 }

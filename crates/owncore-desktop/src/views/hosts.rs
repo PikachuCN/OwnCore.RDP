@@ -12,8 +12,8 @@ use gpui::{
 };
 use owncore_protocol::{
     AUTO_DPI_SCALE_FACTOR, BuiltInColumnKind, ColumnDef, CredentialSource, GroupEntry, HostEntry,
-    HostMark, ProxyBinding, RdpDisplayMode, SecurityTier, VaultRuntimeMode, mask_host,
-    mask_if_private, mask_username, parse_url_cell,
+    HostMark, ProxyBinding, ProxyProbeResult, RdpScaleMode, SecurityTier, VaultRuntimeMode,
+    mask_host, mask_if_private, mask_username, parse_url_cell,
 };
 use owncore_skin::{ResolvedTheme, SemanticTone};
 use owncore_vault::{DuplicatePolicy, ImportFieldTarget, MULTI_VALUE_PLACEHOLDER};
@@ -28,7 +28,7 @@ use crate::ui::icons::{IconName, icon};
 use crate::ui::primitives::{
     ButtonSize, ButtonVariant, CheckState, FontFallbacksExt, SegmentOption, TabularNumsExt, badge,
     button, checkbox, empty_state, field_label, glass_card_shadow, host_mark_color, modal_shell,
-    segmented_control, toggle_switch,
+    segmented_control, toggle_switch, tone_colors,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::{UiAction, UiCallback, UiCallback2};
@@ -39,6 +39,8 @@ pub struct HostsViewCallbacks {
     pub on_open_new_host: UiAction,
     pub on_edit_selected: UiAction,
     pub on_delete_selected: UiAction,
+    pub on_probe_hosts: UiAction,
+    pub on_probe_single_host: UiCallback<Uuid>,
     pub on_toggle_group_menu: UiAction,
     pub on_open_sessions: UiAction,
     pub on_toggle_sessions_menu: UiAction,
@@ -61,15 +63,51 @@ pub struct HostsViewCallbacks {
     pub on_open_safe_url: UiCallback<String>,
 }
 
-/// 根据紧凑 980px 窗口优化单列基础宽度，让常用默认列一屏完整呈现不拥挤。
+/// 格式化主机列表延迟单元格文案、语义色调与是否展示 6px 状态圆点（零 Emoji）。
+#[must_use]
+pub fn format_latency_cell(
+    is_probing: bool,
+    probe: Option<&ProxyProbeResult>,
+) -> (String, SemanticTone, bool) {
+    if is_probing {
+        return ("测速...".to_string(), SemanticTone::Neutral, false);
+    }
+    match probe {
+        Some(p) if p.reachable => match p.latency_ms {
+            Some(ms) => {
+                let tone = if ms <= 80 {
+                    SemanticTone::Emerald
+                } else if ms <= 200 {
+                    SemanticTone::Amber
+                } else {
+                    SemanticTone::Rose
+                };
+                (format!("{ms} ms"), tone, true)
+            }
+            None => ("可达".to_string(), SemanticTone::Emerald, true),
+        },
+        Some(p) => {
+            let label = if p.error.as_deref().is_some_and(|e| e.contains("超时")) {
+                "超时"
+            } else {
+                "不可达"
+            };
+            (label.to_string(), SemanticTone::Rose, true)
+        }
+        None => ("--".to_string(), SemanticTone::Neutral, false),
+    }
+}
+
+/// 根据紧凑 980px 窗口优化单列基础宽度，让常用默认列（含独立延迟列）一屏完整呈现不拥挤。
 fn compact_col_width(col: &ColumnDef) -> f32 {
     match col.built_in_kind {
-        Some(BuiltInColumnKind::Name) => 148.0,
-        Some(BuiltInColumnKind::HostAddress) => 162.0,
-        Some(BuiltInColumnKind::Username) => 104.0,
-        Some(BuiltInColumnKind::SecurityTier) => 92.0,
-        Some(BuiltInColumnKind::Proxy) => 94.0,
-        Some(BuiltInColumnKind::Notes) => 140.0,
+        Some(BuiltInColumnKind::Name) => 136.0,
+        Some(BuiltInColumnKind::HostAddress) => 148.0,
+        Some(BuiltInColumnKind::Latency) => 86.0,
+        Some(BuiltInColumnKind::Username) => 96.0,
+        Some(BuiltInColumnKind::SecurityTier) => 88.0,
+        Some(BuiltInColumnKind::Proxy) => 86.0,
+        Some(BuiltInColumnKind::Notes) => 124.0,
         _ => f32::from(col.width_px.clamp(84, 180)),
     }
 }
@@ -86,6 +124,8 @@ pub fn render_hosts_view(
     let on_new_host = Rc::new(cb.on_open_new_host);
     let on_edit_sel = cb.on_edit_selected;
     let on_del_sel = cb.on_delete_selected;
+    let on_probe_hosts = cb.on_probe_hosts;
+    let on_probe_single = Rc::new(cb.on_probe_single_host);
     let on_grp_menu = cb.on_toggle_group_menu;
     let on_open_sess = cb.on_open_sessions;
     let on_sess_menu = cb.on_toggle_sessions_menu;
@@ -290,13 +330,41 @@ pub fn render_hosts_view(
                     }),
                 ),
         )
-        // 右侧：会话 (N) + 更多 ▾
-        .child(
+        // 右侧：测速 + 会话 (N) + 更多 ▾
+        .child({
+            let probing_cnt = state.host_probing_ids.len().max(state.batch_probe_remaining);
+            let can_probe = visible_count > 0 || selected_count > 0;
+            let probe_label: SharedString = if probing_cnt > 0 {
+                format!("测速({probing_cnt})").into()
+            } else {
+                "测速".into()
+            };
             div()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(5.0))
+                .child(
+                    button(
+                        "rdm-tb-probe",
+                        theme,
+                        probe_label,
+                        Some(if probing_cnt > 0 {
+                            IconName::RefreshCw
+                        } else {
+                            IconName::Activity
+                        }),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        !can_probe,
+                    )
+                    .tabular_nums()
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        if can_probe {
+                            on_probe_hosts(w, cx);
+                        }
+                    }),
+                )
                 .child(
                     div()
                         .flex()
@@ -400,8 +468,8 @@ pub fn render_hosts_view(
                         cx.stop_propagation();
                         on_more_menu(w, cx);
                     }),
-                ),
-        );
+                )
+        });
 
     // ------------------------------------------------------------------------
     // 2. 多选批量条（仅勾选 >= 2 台时平滑显示，单行 38px）
@@ -669,6 +737,7 @@ pub fn render_hosts_view(
             .unwrap_or_default(),
     );
     let target_probes = Rc::new(state.target_probes.clone());
+    let host_probing_ids = Rc::new(state.host_probing_ids.clone());
     let can_cloud_sync = state.vault.user_id().is_some() && state.vault.session_token().is_some();
 
     let table_body = if visible_count == 0 {
@@ -750,6 +819,7 @@ pub fn render_hosts_view(
         let grp_map = Rc::clone(&groups_lookup);
         let prx_map = Rc::clone(&proxies_lookup);
         let probe_map = Rc::clone(&target_probes);
+        let probing_set = Rc::clone(&host_probing_ids);
 
         uniform_list(
             "hosts-virtual-table",
@@ -867,6 +937,62 @@ pub fn render_hosts_view(
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme_rows.text_primary)
                                                 .child(SharedString::from(raw_val)),
+                                        )
+                                        .into_any_element()
+                                } else if matches!(
+                                    col.built_in_kind,
+                                    Some(BuiltInColumnKind::Latency)
+                                ) {
+                                    let is_probing = probing_set.contains(&hid);
+                                    let (lat_label, lat_tone, with_dot) =
+                                        format_latency_cell(is_probing, probe_map.get(&hid));
+                                    let lat_colors = tone_colors(&theme_rows, lat_tone);
+                                    let lat_fg = if is_probing || !with_dot {
+                                        theme_rows.text_muted
+                                    } else {
+                                        lat_colors.fg
+                                    };
+                                    let probe_one_cb = Rc::clone(&on_probe_single);
+                                    let lat_hover_bg = theme_rows.inset_bg_hover;
+                                    div()
+                                        .id(("host-latency-cell", row_idx))
+                                        .px(px(5.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(lat_hover_bg))
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            probe_one_cb(hid, w, cx);
+                                        })
+                                        .when(with_dot, |el| {
+                                            el.child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(lat_colors.fg)
+                                                    .flex_shrink_0(),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .font_family(theme_rows.fonts.mono_family.clone())
+                                                .font_fallbacks(
+                                                    theme_rows.fonts.mono_font_fallbacks(),
+                                                )
+                                                .tabular_nums()
+                                                .text_size(px(11.5))
+                                                .font_weight(if with_dot {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(lat_fg)
+                                                .child(SharedString::from(lat_label)),
                                         )
                                         .into_any_element()
                                 } else if matches!(
@@ -1184,18 +1310,9 @@ fn render_host_cell_text(
             } else {
                 format!("{}:{}", host.host, host.port)
             };
-            let base = mask_if_private(&raw, privacy, mask_host);
-            if let Some(p) = probe {
-                if p.reachable {
-                    if let Some(ms) = p.latency_ms {
-                        return format!("{base} ({ms}ms)");
-                    }
-                } else {
-                    return format!("{base} (不可达)");
-                }
-            }
-            base
+            mask_if_private(&raw, privacy, mask_host)
         }
+        Some(BuiltInColumnKind::Latency) => format_latency_cell(false, probe).0,
         Some(BuiltInColumnKind::Username) => {
             let full = match &host.domain {
                 Some(d) if !d.is_empty() => format!("{d}\\{}", host.username),
@@ -1263,10 +1380,11 @@ pub struct HostModalInputs<'a> {
     pub notes: &'a Entity<TextInput>,
 }
 
-/// 单主机编辑弹窗中的 RDP 显示与缩放局部覆盖回调集合。
+/// 单主机编辑弹窗中的 RDP 显示与缩放局部覆盖回调集合（远端分辨率策略与窗口缩放填充已正交解耦）。
 pub struct HostRdpOverrideCallbacks {
     pub on_set_resolution: UiCallback<Option<(u16, u16)>>,
-    pub on_set_display_mode: UiCallback<Option<RdpDisplayMode>>,
+    pub on_set_resolution_locked: UiCallback<Option<bool>>,
+    pub on_set_scale_mode: UiCallback<Option<RdpScaleMode>>,
     pub on_set_dpi: UiCallback<Option<u16>>,
     pub on_set_fullscreen: UiCallback<Option<bool>>,
 }
@@ -1485,53 +1603,30 @@ pub fn render_host_editor_modal(
 
     let rdp_override_section = if !is_batch {
         let on_res = Rc::new(rdp_override_cb.on_set_resolution);
-        let on_mode = Rc::new(rdp_override_cb.on_set_display_mode);
+        let on_lock = Rc::new(rdp_override_cb.on_set_resolution_locked);
+        let on_scale = Rc::new(rdp_override_cb.on_set_scale_mode);
         let on_dpi = Rc::new(rdp_override_cb.on_set_dpi);
         let on_full = Rc::new(rdp_override_cb.on_set_fullscreen);
 
         let res_presets: &[(Option<(u16, u16)>, &str)] = &[
             (None, "继承全局"),
             (Some((0, 0)), "自适应"),
+            (Some((1024, 768)), "1024x768"),
             (Some((1280, 720)), "1280x720"),
             (Some((1920, 1080)), "1920x1080"),
             (Some((2560, 1440)), "2560x1440"),
+            (Some((1024, 1024)), "1024x1024 (1:1)"),
+            (Some((1080, 1080)), "1080x1080 (1:1)"),
         ];
-        let mut res_row = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .w(px(54.0))
-                    .flex_shrink_0()
-                    .text_size(px(11.5))
-                    .text_color(theme.text_muted)
-                    .child("分辨率"),
-            );
-        for (idx, &(val, label)) in res_presets.iter().enumerate() {
-            let active = state.host_modal_rdp_resolution == val;
-            let cb = Rc::clone(&on_res);
-            res_row = res_row.child(
-                button(
-                    ("hm-rdp-res", idx),
-                    theme,
-                    label,
-                    None,
-                    if active {
-                        ButtonVariant::Accent
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    ButtonSize::Xs,
-                    false,
-                )
-                .tabular_nums()
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| cb(val, w, cx)),
-            );
-        }
+        let mut res_row = render_override_chip_row(
+            theme,
+            "hm-rdp-res",
+            "分辨率",
+            state.host_modal_rdp_resolution,
+            res_presets,
+            true,
+            on_res,
+        );
         if let Some((cw, ch)) = state.host_modal_rdp_resolution
             && !res_presets.iter().any(|&(v, _)| v == Some((cw, ch)))
         {
@@ -1543,47 +1638,36 @@ pub fn render_host_editor_modal(
             ));
         }
 
-        let mode_presets: &[(Option<RdpDisplayMode>, &str)] = &[
+        let lock_presets: &[(Option<bool>, &str)] = &[
             (None, "继承全局"),
-            (Some(RdpDisplayMode::DynamicResolution), "动态分辨率"),
-            (Some(RdpDisplayMode::FitAspect), "等比适应"),
-            (Some(RdpDisplayMode::FixedZoom), "1:1 像素"),
+            (Some(true), "锁定分辨率"),
+            (Some(false), "跟随窗口"),
         ];
-        let mut mode_row = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .w(px(54.0))
-                    .flex_shrink_0()
-                    .text_size(px(11.5))
-                    .text_color(theme.text_muted)
-                    .child("缩放模式"),
-            );
-        for (idx, &(val, label)) in mode_presets.iter().enumerate() {
-            let active = state.host_modal_rdp_mode == val;
-            let cb = Rc::clone(&on_mode);
-            mode_row = mode_row.child(
-                button(
-                    ("hm-rdp-mode", idx),
-                    theme,
-                    label,
-                    None,
-                    if active {
-                        ButtonVariant::Accent
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    ButtonSize::Xs,
-                    false,
-                )
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| cb(val, w, cx)),
-            );
-        }
+        let lock_row = render_override_chip_row(
+            theme,
+            "hm-rdp-lock",
+            "分辨率策略",
+            state.host_modal_rdp_resolution_locked,
+            lock_presets,
+            false,
+            on_lock,
+        );
+
+        let scale_presets: &[(Option<RdpScaleMode>, &str)] = &[
+            (None, "继承全局"),
+            (Some(RdpScaleMode::FitAspect), "等比"),
+            (Some(RdpScaleMode::StretchFill), "铺满"),
+            (Some(RdpScaleMode::FixedZoom), "1:1"),
+        ];
+        let scale_row = render_override_chip_row(
+            theme,
+            "hm-rdp-scale",
+            "缩放填充",
+            state.host_modal_rdp_scale_mode,
+            scale_presets,
+            false,
+            on_scale,
+        );
 
         let dpi_presets: &[(Option<u16>, &str)] = &[
             (None, "继承全局"),
@@ -1593,42 +1677,15 @@ pub fn render_host_editor_modal(
             (Some(150), "150%"),
             (Some(200), "200%"),
         ];
-        let mut dpi_row = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .w(px(54.0))
-                    .flex_shrink_0()
-                    .text_size(px(11.5))
-                    .text_color(theme.text_muted)
-                    .child("远程 DPI"),
-            );
-        for (idx, &(val, label)) in dpi_presets.iter().enumerate() {
-            let active = state.host_modal_rdp_dpi == val;
-            let cb = Rc::clone(&on_dpi);
-            dpi_row = dpi_row.child(
-                button(
-                    ("hm-rdp-dpi", idx),
-                    theme,
-                    label,
-                    None,
-                    if active {
-                        ButtonVariant::Accent
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    ButtonSize::Xs,
-                    false,
-                )
-                .tabular_nums()
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| cb(val, w, cx)),
-            );
-        }
+        let mut dpi_row = render_override_chip_row(
+            theme,
+            "hm-rdp-dpi",
+            "远程 DPI",
+            state.host_modal_rdp_dpi,
+            dpi_presets,
+            true,
+            on_dpi,
+        );
         if let Some(cdpi) = state.host_modal_rdp_dpi
             && !dpi_presets.iter().any(|&(v, _)| v == Some(cdpi))
         {
@@ -1645,41 +1702,15 @@ pub fn render_host_editor_modal(
             (Some(false), "窗口"),
             (Some(true), "全屏"),
         ];
-        let mut full_row = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .w(px(54.0))
-                    .flex_shrink_0()
-                    .text_size(px(11.5))
-                    .text_color(theme.text_muted)
-                    .child("启动模式"),
-            );
-        for (idx, &(val, label)) in full_presets.iter().enumerate() {
-            let active = state.host_modal_rdp_fullscreen == val;
-            let cb = Rc::clone(&on_full);
-            full_row = full_row.child(
-                button(
-                    ("hm-rdp-full", idx),
-                    theme,
-                    label,
-                    None,
-                    if active {
-                        ButtonVariant::Accent
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    ButtonSize::Xs,
-                    false,
-                )
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| cb(val, w, cx)),
-            );
-        }
+        let full_row = render_override_chip_row(
+            theme,
+            "hm-rdp-full",
+            "启动模式",
+            state.host_modal_rdp_fullscreen,
+            full_presets,
+            false,
+            on_full,
+        );
 
         Some(
             div()
@@ -1699,7 +1730,8 @@ pub fn render_host_editor_modal(
                     None,
                 ))
                 .child(res_row)
-                .child(mode_row)
+                .child(lock_row)
+                .child(scale_row)
                 .child(dpi_row)
                 .child(full_row),
         )
@@ -2287,6 +2319,52 @@ pub fn render_import_modal(
         footer,
         on_close,
     )
+}
+
+fn render_override_chip_row<T: Copy + PartialEq + 'static>(
+    theme: &ResolvedTheme,
+    id_prefix: &'static str,
+    title: &'static str,
+    current: T,
+    presets: &[(T, &'static str)],
+    tabular: bool,
+    on_select: Rc<UiCallback<T>>,
+) -> Div {
+    let mut row = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            div()
+                .w(px(64.0))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(theme.text_muted)
+                .child(title),
+        );
+    for (idx, &(val, label)) in presets.iter().enumerate() {
+        let active = current == val;
+        let cb = Rc::clone(&on_select);
+        let btn = button(
+            (SharedString::from(id_prefix), idx),
+            theme,
+            label,
+            None,
+            if active {
+                ButtonVariant::Accent
+            } else {
+                ButtonVariant::Secondary
+            },
+            ButtonSize::Xs,
+            false,
+        )
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| cb(val, w, cx));
+        row = row.child(if tabular { btn.tabular_nums() } else { btn });
+    }
+    row
 }
 
 fn format_import_target(t: &ImportFieldTarget) -> &'static str {

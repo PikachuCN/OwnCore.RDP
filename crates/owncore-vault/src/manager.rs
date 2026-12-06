@@ -14,9 +14,10 @@ use std::fmt;
 
 use owncore_crypto::{KdfParams, SecretString, VaultMasterKey, WrappedVmk, unwrap_vmk, wrap_vmk};
 use owncore_protocol::{
-    ColumnDef, CredentialSource, GroupEntry, HostEntry, HostMark, ProxyAuth, ProxyBinding,
-    ProxyProfile, RdpOptions, ResolvedProxyTarget, SecretRecord, SecurityTier, SensitiveString,
-    SshAuth, VaultItemType, VaultRuntimeMode, VaultSettings, VaultSnapshot, resolve_proxy_chain,
+    BuiltInColumnKind, ColumnDef, CredentialSource, GroupEntry, HostEntry, HostMark, ProxyAuth,
+    ProxyBinding, ProxyProfile, RdpOptions, ResolvedProxyTarget, SecretRecord, SecurityTier,
+    SensitiveString, SshAuth, VaultItemType, VaultRuntimeMode, VaultSettings, VaultSnapshot,
+    resolve_proxy_chain,
 };
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -1243,6 +1244,7 @@ impl VaultManager {
             self.columns.push(column);
         }
         self.columns.sort_by_key(|c| (c.sort_order, c.id));
+        self.ensure_builtin_columns_present();
     }
 
     pub(crate) fn apply_remote_proxy(&mut self, proxy: ProxyProfile) {
@@ -1318,12 +1320,39 @@ impl VaultManager {
             snapshot.columns
         };
         self.columns.sort_by_key(|c| (c.sort_order, c.id));
+        self.ensure_builtin_columns_present();
         self.proxies = snapshot.proxies.into_iter().map(|p| (p.id, p)).collect();
         self.settings = snapshot.settings;
         if matches!(self.mode, VaultRuntimeMode::GuestZeroDisk) {
             self.settings.auto_backup_enabled = false;
         }
         self.secrets = snapshot.secrets.into_iter().map(|s| (s.id, s)).collect();
+    }
+
+    /// 确保旧版 `.ocdb` / 云端快照升级后均包含新增内置「延迟」列，保留既有列顺序与自定义列。
+    fn ensure_builtin_columns_present(&mut self) {
+        if self
+            .columns
+            .iter()
+            .any(|c| c.built_in_kind == Some(BuiltInColumnKind::Latency))
+        {
+            return;
+        }
+
+        self.columns.sort_by_key(|c| (c.sort_order, c.id));
+        let insert_idx = self
+            .columns
+            .iter()
+            .position(|c| c.built_in_kind == Some(BuiltInColumnKind::HostAddress))
+            .map(|pos| pos + 1)
+            .unwrap_or_else(|| self.columns.len().min(1));
+
+        self.columns
+            .insert(insert_idx, ColumnDef::default_latency_column());
+
+        for (idx, col) in self.columns.iter_mut().enumerate() {
+            col.sort_order = idx as i64;
+        }
     }
 
     fn collect_group_proxy_chain(&self, start_group_id: Option<Uuid>) -> Vec<ProxyBinding> {

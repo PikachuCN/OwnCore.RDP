@@ -14,6 +14,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_tile_gap_px() -> i32 {
+    4
+}
+
 fn default_emergency_hotkey() -> String {
     DEFAULT_EMERGENCY_STOP_HOTKEY.to_string()
 }
@@ -293,6 +297,52 @@ pub enum WindowArrangeMode {
     Horizontal,
     Vertical,
     Cascade,
+    /// 方格微窗网格：最大化单格正方形边长并均匀排布。
+    SquareGrid,
+    /// 1 主大窗 + 小方窗带布局。
+    FocusAndStrip,
+}
+
+/// 拆出窗口批量排列扩展参数（支持边缘预留、间隙、自动锁分辨率与紧凑微窗切换）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArrangeOptions {
+    pub mode: WindowArrangeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_index: Option<usize>,
+    #[serde(default)]
+    pub reserve_top_px: i32,
+    #[serde(default)]
+    pub reserve_bottom_px: i32,
+    #[serde(default = "default_tile_gap_px")]
+    pub tile_gap_px: i32,
+    #[serde(default = "default_true")]
+    pub lock_resolution: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_compact_chrome: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_session_id: Option<Uuid>,
+}
+
+impl Default for ArrangeOptions {
+    fn default() -> Self {
+        Self::new(WindowArrangeMode::default())
+    }
+}
+
+impl ArrangeOptions {
+    /// 以指定排列模式及默认安全选项构造 [`ArrangeOptions`]。
+    pub const fn new(mode: WindowArrangeMode) -> Self {
+        Self {
+            mode,
+            monitor_index: None,
+            reserve_top_px: 0,
+            reserve_bottom_px: 0,
+            tile_gap_px: 4,
+            lock_resolution: true,
+            enable_compact_chrome: None,
+            focus_session_id: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -399,5 +449,52 @@ mod tests {
 
         assert_eq!(WorkspaceLayoutMode::default(), WorkspaceLayoutMode::Tabs);
         assert_eq!(WindowArrangeMode::default(), WindowArrangeMode::Grid);
+
+        for (mode, expected) in [
+            (WindowArrangeMode::Grid, "\"grid\""),
+            (WindowArrangeMode::Horizontal, "\"horizontal\""),
+            (WindowArrangeMode::Vertical, "\"vertical\""),
+            (WindowArrangeMode::Cascade, "\"cascade\""),
+            (WindowArrangeMode::SquareGrid, "\"square_grid\""),
+            (WindowArrangeMode::FocusAndStrip, "\"focus_and_strip\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).expect("serialize WindowArrangeMode");
+            assert_eq!(encoded, expected);
+            let decoded: WindowArrangeMode =
+                serde_json::from_str(&encoded).expect("deserialize WindowArrangeMode");
+            assert_eq!(decoded, mode);
+        }
+
+        let def_arrange = ArrangeOptions::default();
+        assert_eq!(def_arrange.mode, WindowArrangeMode::Grid);
+        assert_eq!(def_arrange.monitor_index, None);
+        assert_eq!(def_arrange.reserve_top_px, 0);
+        assert_eq!(def_arrange.reserve_bottom_px, 0);
+        assert_eq!(def_arrange.tile_gap_px, 4);
+        assert!(def_arrange.lock_resolution);
+        assert_eq!(def_arrange.enable_compact_chrome, None);
+        assert_eq!(def_arrange.focus_session_id, None);
+
+        let partial_arrange: ArrangeOptions =
+            serde_json::from_str(r#"{"mode":"square_grid"}"#).expect("deserialize partial arrange");
+        assert_eq!(
+            partial_arrange,
+            ArrangeOptions::new(WindowArrangeMode::SquareGrid)
+        );
+
+        let full_arrange = ArrangeOptions {
+            mode: WindowArrangeMode::FocusAndStrip,
+            monitor_index: Some(1),
+            reserve_top_px: 52,
+            reserve_bottom_px: 0,
+            tile_gap_px: 6,
+            lock_resolution: true,
+            enable_compact_chrome: Some(true),
+            focus_session_id: Some(Uuid::from_u128(300)),
+        };
+        let arrange_json = serde_json::to_string(&full_arrange).expect("serialize ArrangeOptions");
+        let arrange_back: ArrangeOptions =
+            serde_json::from_str(&arrange_json).expect("deserialize ArrangeOptions");
+        assert_eq!(arrange_back, full_arrange);
     }
 }

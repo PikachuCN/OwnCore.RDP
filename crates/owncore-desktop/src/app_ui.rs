@@ -67,6 +67,7 @@ impl OwnCoreApp {
                                         this.state.open_menu = ToolbarMenu::None;
                                         this.state
                                             .switch_runtime_mode(VaultRuntimeMode::GuestZeroDisk);
+                                        this.maybe_auto_probe_visible_hosts_on_unlock();
                                         cx.notify();
                                     });
                                 }
@@ -307,7 +308,64 @@ impl OwnCoreApp {
                             }
                         },
                     ))
+                    .child(dropdown_item(
+                        "sm-mini-dock",
+                        theme,
+                        IconName::Sliders,
+                        "切换至置顶迷你总控条",
+                        None,
+                        false,
+                        self.state.mini_dock_open,
+                        {
+                            let e = me.clone();
+                            move |w, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.state.open_menu = ToolbarMenu::None;
+                                    this.open_mini_dock(w, cx);
+                                });
+                            }
+                        },
+                    ))
                     .child(dropdown_divider(theme))
+                    .child(dropdown_item(
+                        "sm-square-grid",
+                        theme,
+                        IconName::Grid,
+                        "方格微窗排列（10 窗推荐）",
+                        None,
+                        false,
+                        false,
+                        {
+                            let e = me.clone();
+                            move |_w, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.state.open_menu = ToolbarMenu::None;
+                                    this.arrange_native_windows(WindowArrangeMode::SquareGrid, cx);
+                                });
+                            }
+                        },
+                    ))
+                    .child(dropdown_item(
+                        "sm-focus-strip",
+                        theme,
+                        IconName::Columns,
+                        "1 主大窗 + 小方窗",
+                        None,
+                        false,
+                        false,
+                        {
+                            let e = me.clone();
+                            move |_w, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.state.open_menu = ToolbarMenu::None;
+                                    this.arrange_native_windows(
+                                        WindowArrangeMode::FocusAndStrip,
+                                        cx,
+                                    );
+                                });
+                            }
+                        },
+                    ))
                     .child(dropdown_item(
                         "sm-tile",
                         theme,
@@ -824,6 +882,8 @@ impl OwnCoreApp {
         });
         self.state.sessions.clear();
         self.state.active_session_id = None;
+        self.state.selected_session_ids.clear();
+        self.state.expanded_session_id = None;
         self.state.broadcast_state = self.state.session_manager.broadcast().state();
         self.state.in_session_workspace = false;
         self.state
@@ -911,6 +971,7 @@ impl OwnCoreApp {
                             this.state
                                 .switch_runtime_mode(VaultRuntimeMode::GuestZeroDisk);
                             this.state.in_session_workspace = false;
+                            this.maybe_auto_probe_visible_hosts_on_unlock();
                             cx.notify();
                         });
                     },
@@ -1865,6 +1926,19 @@ impl OwnCoreApp {
                             });
                         })
                     },
+                    on_set_auto_probe_on_unlock: {
+                        let e = me.clone();
+                        Box::new(move |val, _w, cx| {
+                            e.update(cx, |this, cx| {
+                                if let Ok(mut st) = this.state.vault.settings().cloned() {
+                                    st.auto_probe_latency_on_unlock = val;
+                                    let _ = this.state.vault.update_settings(st);
+                                    this.state.persist_vault_if_local();
+                                }
+                                cx.notify();
+                            });
+                        })
+                    },
                     on_update_rdp_defaults: {
                         let e = me.clone();
                         Box::new(move |opts: RdpOptions, _w, cx| {
@@ -1969,6 +2043,33 @@ impl OwnCoreApp {
                     let e = me.clone();
                     Box::new(move |_w, cx| {
                         e.update(cx, |this, cx| this.delete_selected_hosts(cx));
+                    })
+                },
+                on_probe_hosts: {
+                    let e = me.clone();
+                    Box::new(move |_w, cx| {
+                        e.update(cx, |this, cx| {
+                            let ids: Vec<Uuid> = if !this.state.selected_host_ids.is_empty() {
+                                this.state.selected_host_ids.iter().copied().collect()
+                            } else {
+                                this.state
+                                    .filtered_sorted_hosts()
+                                    .into_iter()
+                                    .map(|h| h.id)
+                                    .collect()
+                            };
+                            this.spawn_probe_hosts_batch(ids, false);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_probe_single_host: {
+                    let e = me.clone();
+                    Box::new(move |hid, _w, cx| {
+                        e.update(cx, |this, cx| {
+                            this.spawn_probe_hosts_batch(vec![hid], true);
+                            cx.notify();
+                        });
                     })
                 },
                 on_toggle_group_menu: {
@@ -2242,6 +2343,14 @@ impl OwnCoreApp {
                         });
                     })
                 },
+                on_open_mini_dock: {
+                    let e = me.clone();
+                    Box::new(move |w, cx| {
+                        e.update(cx, |this, cx| {
+                            this.open_mini_dock(w, cx);
+                        });
+                    })
+                },
                 on_minimize_all: {
                     let e = me.clone();
                     Box::new(move |_w, cx| {
@@ -2258,6 +2367,79 @@ impl OwnCoreApp {
                     let e = me.clone();
                     Box::new(move |_w, cx| {
                         e.update(cx, |this, cx| this.disconnect_all_sessions(cx));
+                    })
+                },
+                on_toggle_select_all_sessions: {
+                    let e = me.clone();
+                    Box::new(move |_w, cx| {
+                        e.update(cx, |this, cx| {
+                            let all_sel = !this.state.sessions.is_empty()
+                                && this
+                                    .state
+                                    .sessions
+                                    .iter()
+                                    .all(|s| this.state.selected_session_ids.contains(&s.session_id));
+                            if all_sel {
+                                this.state.selected_session_ids.clear();
+                            } else {
+                                for s in &this.state.sessions {
+                                    this.state.selected_session_ids.insert(s.session_id);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_select_session: {
+                    let e = me.clone();
+                    Box::new(move |sid, _w, cx| {
+                        e.update(cx, |this, cx| {
+                            if !this.state.selected_session_ids.remove(&sid) {
+                                this.state.selected_session_ids.insert(sid);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_toggle_expand_session: {
+                    let e = me.clone();
+                    Box::new(move |sid, _w, cx| {
+                        e.update(cx, |this, cx| {
+                            if this.state.expanded_session_id == Some(sid) {
+                                this.state.expanded_session_id = None;
+                            } else {
+                                this.state.expanded_session_id = Some(sid);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_apply_batch_display: {
+                    let e = me.clone();
+                    Box::new(move |update, _w, cx| {
+                        e.update(cx, |this, cx| {
+                            this.apply_batch_display_to_sessions(update, false, cx);
+                        });
+                    })
+                },
+                on_toggle_focus_zoom: {
+                    let e = me.clone();
+                    Box::new(move |sid, _w, cx| {
+                        e.update(cx, |this, cx| {
+                            match this.state.session_manager.toggle_focus_zoom(sid) {
+                                Ok(()) => {
+                                    let _ = this.state.sync_native_session_snapshots();
+                                }
+                                Err(err) => {
+                                    this.state.push_toast(
+                                        SemanticTone::Amber,
+                                        "切换焦点放大失败",
+                                        Some(err.to_string()),
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        });
                     })
                 },
                 on_focus_session: {
@@ -2300,38 +2482,82 @@ impl OwnCoreApp {
                         });
                     })
                 },
-                on_set_display_mode: {
+                on_set_resolution_locked: {
                     let e = me.clone();
-                    Box::new(move |sid, mode, _w, cx| {
+                    Box::new(move |sid, locked, _w, cx| {
                         e.update(cx, |this, cx| {
-                            match this.state.session_manager.set_display_mode(sid, mode) {
+                            match this.state.session_manager.set_resolution_locked(sid, locked) {
                                 Ok(()) => {
-                                    if let Some(s) =
-                                        this.state.sessions.iter_mut().find(|s| s.session_id == sid)
-                                    {
-                                        s.display_mode = mode;
-                                        match mode {
-                                            RdpDisplayMode::DynamicResolution => {
-                                                s.smart_sizing = false;
-                                                s.zoom_percent = 100;
-                                            }
-                                            RdpDisplayMode::FitAspect => {
-                                                s.smart_sizing = true;
-                                                s.zoom_percent = 0;
-                                            }
-                                            RdpDisplayMode::FixedZoom => {
-                                                s.smart_sizing = false;
-                                                if s.zoom_percent == 0 {
-                                                    s.zoom_percent = 100;
-                                                }
-                                            }
-                                        }
-                                    }
+                                    let _ = this.state.sync_native_session_snapshots();
                                 }
                                 Err(err) => {
                                     this.state.push_toast(
                                         SemanticTone::Amber,
-                                        "切换显示模式失败",
+                                        "切换分辨率锁定失败",
+                                        Some(err.to_string()),
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_set_scale_mode: {
+                    let e = me.clone();
+                    Box::new(move |sid, mode, _w, cx| {
+                        e.update(cx, |this, cx| {
+                            match this.state.session_manager.set_scale_mode(sid, mode) {
+                                Ok(()) => {
+                                    let _ = this.state.sync_native_session_snapshots();
+                                }
+                                Err(err) => {
+                                    this.state.push_toast(
+                                        SemanticTone::Amber,
+                                        "切换缩放填充模式失败",
+                                        Some(err.to_string()),
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_set_compact_chrome: {
+                    let e = me.clone();
+                    Box::new(move |sid, compact, _w, cx| {
+                        e.update(cx, |this, cx| {
+                            match this.state.session_manager.set_compact_chrome(sid, compact) {
+                                Ok(()) => {
+                                    let _ = this.state.sync_native_session_snapshots();
+                                }
+                                Err(err) => {
+                                    this.state.push_toast(
+                                        SemanticTone::Amber,
+                                        "切换紧凑微窗顶栏失败",
+                                        Some(err.to_string()),
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_apply_remote_preset: {
+                    let e = me.clone();
+                    Box::new(move |sid, (w_px, h_px), _w, cx| {
+                        e.update(cx, |this, cx| {
+                            match this
+                                .state
+                                .session_manager
+                                .apply_remote_resolution_preset(sid, w_px, h_px)
+                            {
+                                Ok(()) => {
+                                    let _ = this.state.sync_native_session_snapshots();
+                                }
+                                Err(err) => {
+                                    this.state.push_toast(
+                                        SemanticTone::Amber,
+                                        "切换远端分辨率预设失败",
                                         Some(err.to_string()),
                                     );
                                 }
@@ -2350,15 +2576,18 @@ impl OwnCoreApp {
                                         this.state.sessions.iter_mut().find(|s| s.session_id == sid)
                                     {
                                         if pct == 0 {
+                                            s.scale_mode = RdpScaleMode::FitAspect;
                                             s.display_mode = RdpDisplayMode::FitAspect;
                                             s.smart_sizing = true;
                                             s.zoom_percent = 0;
                                         } else {
+                                            s.scale_mode = RdpScaleMode::FixedZoom;
                                             s.display_mode = RdpDisplayMode::FixedZoom;
                                             s.smart_sizing = false;
                                             s.zoom_percent = pct;
                                         }
                                     }
+                                    let _ = this.state.sync_native_session_snapshots();
                                 }
                                 Err(err) => {
                                     this.state.push_toast(
@@ -2478,75 +2707,7 @@ impl OwnCoreApp {
                     let e = me.clone();
                     Box::new(move |start, _w, cx| {
                         e.update(cx, |this, cx| {
-                            let bcast = this.state.session_manager.broadcast();
-                            if start {
-                                let master = this
-                                    .state
-                                    .broadcast_state
-                                    .master_session_id
-                                    .or_else(|| {
-                                        this.state.active_session_id.filter(|id| {
-                                            !this
-                                                .state
-                                                .broadcast_state
-                                                .target_session_ids
-                                                .contains(id)
-                                        })
-                                    })
-                                    .or_else(|| {
-                                        this.state.sessions.iter().map(|s| s.session_id).find(
-                                            |id| {
-                                                !this
-                                                    .state
-                                                    .broadcast_state
-                                                    .target_session_ids
-                                                    .contains(id)
-                                            },
-                                        )
-                                    })
-                                    .or_else(|| this.state.sessions.first().map(|s| s.session_id));
-                                if let Some(mid) = master {
-                                    let targets: Vec<Uuid> =
-                                        if this.state.broadcast_state.target_session_ids.is_empty()
-                                        {
-                                            this.state
-                                                .sessions
-                                                .iter()
-                                                .map(|s| s.session_id)
-                                                .filter(|id| *id != mid)
-                                                .collect()
-                                        } else {
-                                            this.state
-                                                .broadcast_state
-                                                .target_session_ids
-                                                .iter()
-                                                .copied()
-                                                .filter(|id| *id != mid)
-                                                .collect()
-                                        };
-                                    match bcast.start(mid, targets) {
-                                        Ok(()) => {
-                                            this.state.broadcast_state = bcast.state();
-                                            this.state.push_toast(
-                                                SemanticTone::Amber,
-                                                "原生窗口层群控广播已启动",
-                                                Some("随时按 Ctrl+Alt+Pause 触发紧急熔断".into()),
-                                            );
-                                        }
-                                        Err(err) => {
-                                            this.state.push_toast(
-                                                SemanticTone::Rose,
-                                                "启动群控失败",
-                                                Some(err.to_string()),
-                                            );
-                                        }
-                                    }
-                                }
-                            } else {
-                                bcast.stop();
-                                this.state.broadcast_state = bcast.state();
-                            }
-                            cx.notify();
+                            this.set_broadcast_active(start, cx);
                         });
                     })
                 },
@@ -3060,7 +3221,8 @@ impl Render for OwnCoreApp {
             let e_prx = me.clone();
             let e_fav = me.clone();
             let e_res = me.clone();
-            let e_mode = me.clone();
+            let e_lock = me.clone();
+            let e_scale = me.clone();
             let e_dpi = me.clone();
             let e_full = me.clone();
             let e_save = me.clone();
@@ -3140,9 +3302,15 @@ impl Render for OwnCoreApp {
                             cx.notify();
                         });
                     }),
-                    on_set_display_mode: Box::new(move |m, _w, cx| {
-                        e_mode.update(cx, |this, cx| {
-                            this.state.host_modal_rdp_mode = m;
+                    on_set_resolution_locked: Box::new(move |locked, _w, cx| {
+                        e_lock.update(cx, |this, cx| {
+                            this.state.host_modal_rdp_resolution_locked = locked;
+                            cx.notify();
+                        });
+                    }),
+                    on_set_scale_mode: Box::new(move |scale, _w, cx| {
+                        e_scale.update(cx, |this, cx| {
+                            this.state.host_modal_rdp_scale_mode = scale;
                             cx.notify();
                         });
                     }),

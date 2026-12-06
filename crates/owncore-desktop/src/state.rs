@@ -15,7 +15,7 @@ use owncore_crypto::{SecretString, VaultMasterKey};
 use owncore_protocol::{
     BroadcastState, CredentialSource, HostEntry, HostMark, PairingSessionMode, PairingState,
     ProxyAuth, ProxyBinding, ProxyKind, ProxyProbeResult, ProxyProfile, RdpDisplayMode, RdpOptions,
-    RdpOptionsOverride, RdpSessionState, SecurityTier, SensitiveString, SshAuth,
+    RdpOptionsOverride, RdpScaleMode, RdpSessionState, SecurityTier, SensitiveString, SshAuth,
     TotpUnlockResponse, VaultChangesResponse, VaultRuntimeMode,
 };
 use owncore_proxy::{ProxyDialer, ProxySecretResolver, ResolvedSecret};
@@ -168,6 +168,8 @@ pub struct NativeSessionItem {
     pub hwnd: Option<isize>,
     pub fullscreen: bool,
     pub display_mode: RdpDisplayMode,
+    pub resolution_locked: bool,
+    pub scale_mode: RdpScaleMode,
     pub smart_sizing: bool,
     pub zoom_percent: u16,
     pub requested_dpi_scale: u16,
@@ -176,6 +178,9 @@ pub struct NativeSessionItem {
     /// 是否已推送过“远端不支持动态分辨率回退”提示（确保单会话最多提醒一次）。
     pub dynamic_fallback_notified: bool,
     pub topmost: bool,
+    pub compact_chrome: bool,
+    pub focus_zoomed: bool,
+    pub tile_index: Option<usize>,
     pub desktop_dimensions: (u16, u16),
     /// 若此会话由手机端一次性审批信封创建，记录其票据 ID 以便回报连接/失败/结束状态。
     pub approval_ticket_id: Option<String>,
@@ -201,6 +206,8 @@ impl NativeSessionItem {
             hwnd: snap.hwnd,
             fullscreen: snap.fullscreen,
             display_mode: snap.display_mode,
+            resolution_locked: snap.resolution_locked,
+            scale_mode: snap.scale_mode,
             smart_sizing: snap.smart_sizing,
             zoom_percent: snap.zoom_percent,
             requested_dpi_scale: snap.requested_dpi_scale,
@@ -208,6 +215,9 @@ impl NativeSessionItem {
             dynamic_supported: snap.dynamic_supported,
             dynamic_fallback_notified: !snap.dynamic_supported,
             topmost: snap.topmost,
+            compact_chrome: snap.compact_chrome,
+            focus_zoomed: snap.focus_zoomed,
+            tile_index: snap.tile_index,
             desktop_dimensions: snap.desktop_dimensions,
             approval_ticket_id: None,
             ticket_connected_reported: false,
@@ -238,6 +248,14 @@ impl NativeSessionItem {
             self.display_mode = snap.display_mode;
             changed = true;
         }
+        if self.resolution_locked != snap.resolution_locked {
+            self.resolution_locked = snap.resolution_locked;
+            changed = true;
+        }
+        if self.scale_mode != snap.scale_mode {
+            self.scale_mode = snap.scale_mode;
+            changed = true;
+        }
         if self.smart_sizing != snap.smart_sizing {
             self.smart_sizing = snap.smart_sizing;
             changed = true;
@@ -262,6 +280,18 @@ impl NativeSessionItem {
             self.topmost = snap.topmost;
             changed = true;
         }
+        if self.compact_chrome != snap.compact_chrome {
+            self.compact_chrome = snap.compact_chrome;
+            changed = true;
+        }
+        if self.focus_zoomed != snap.focus_zoomed {
+            self.focus_zoomed = snap.focus_zoomed;
+            changed = true;
+        }
+        if self.tile_index != snap.tile_index {
+            self.tile_index = snap.tile_index;
+            changed = true;
+        }
         if self.desktop_dimensions != snap.desktop_dimensions {
             self.desktop_dimensions = snap.desktop_dimensions;
             changed = true;
@@ -270,28 +300,40 @@ impl NativeSessionItem {
     }
 
     /// 应用 `RdpEvent::DisplaySettingsChanged` 更新；当首次因远端不支持动态分辨率回退时返回 `true`。
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_display_settings_change(
         &mut self,
         display_mode: RdpDisplayMode,
+        resolution_locked: bool,
+        scale_mode: RdpScaleMode,
         smart_sizing: bool,
         zoom_percent: u16,
         requested_dpi_scale: u16,
         effective_dpi_scale: u16,
         dynamic_supported: bool,
+        compact_chrome: bool,
+        focus_zoomed: bool,
     ) -> bool {
         let prev_mode = self.display_mode;
+        let was_locked = self.resolution_locked;
         let was_supported = self.dynamic_supported;
         self.display_mode = display_mode;
+        self.resolution_locked = resolution_locked;
+        self.scale_mode = scale_mode;
         self.smart_sizing = smart_sizing;
         self.zoom_percent = zoom_percent;
         self.requested_dpi_scale = requested_dpi_scale;
         self.effective_dpi_scale = effective_dpi_scale;
         self.dynamic_supported = dynamic_supported;
+        self.compact_chrome = compact_chrome;
+        self.focus_zoomed = focus_zoomed;
 
         let entered_fallback = was_supported
             && !dynamic_supported
             && !self.dynamic_fallback_notified
-            && (display_mode == RdpDisplayMode::DynamicResolution
+            && (!was_locked
+                || !resolution_locked
+                || display_mode == RdpDisplayMode::DynamicResolution
                 || prev_mode == RdpDisplayMode::DynamicResolution);
         if entered_fallback {
             self.dynamic_fallback_notified = true;
@@ -386,6 +428,7 @@ pub enum AppAsyncEvent {
     TargetProbeFinished {
         host_id: Uuid,
         result: ProxyProbeResult,
+        silent: bool,
     },
     PairingCreated(Result<ActivePairingSession, String>),
     PairingHeartbeat {
@@ -451,12 +494,13 @@ impl ControlPlaneTransport for MemoryReplayTransport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostRdpOverrideFields {
     pub resolution: Option<(u16, u16)>,
-    pub display_mode: Option<RdpDisplayMode>,
+    pub resolution_locked: Option<bool>,
+    pub scale_mode: Option<RdpScaleMode>,
     pub dpi: Option<u16>,
     pub fullscreen: Option<bool>,
 }
 
-/// 从 `HostEntry::rdp_override` 提取单主机编辑弹窗展示用的 4 项显示覆盖状态（`None` 表示继承全局）。
+/// 从 `HostEntry::rdp_override` 提取单主机编辑弹窗展示用的 5 项正交显示覆盖状态（`None` 表示继承全局）。
 #[must_use]
 pub fn load_host_rdp_override_fields(ov: &RdpOptionsOverride) -> HostRdpOverrideFields {
     let resolution = match (ov.width, ov.height) {
@@ -465,28 +509,47 @@ pub fn load_host_rdp_override_fields(ov: &RdpOptionsOverride) -> HostRdpOverride
         (Some(w), Some(h)) => Some((w, h)),
         (Some(_), None) | (None, Some(_)) => None,
     };
-    let display_mode = ov
-        .display_mode
-        .or(match (ov.dynamic_resolution, ov.smart_sizing) {
-            (Some(true), _) => Some(RdpDisplayMode::DynamicResolution),
-            (Some(false), Some(false)) | (None, Some(false)) => Some(RdpDisplayMode::FixedZoom),
-            (Some(false), Some(true)) | (Some(false), None) => Some(RdpDisplayMode::FitAspect),
-            _ => None,
-        });
+    let resolution_locked = ov.resolution_locked.or_else(|| {
+        if let Some(mode) = ov.display_mode {
+            Some(!matches!(mode, RdpDisplayMode::DynamicResolution))
+        } else {
+            ov.dynamic_resolution.map(|dyn_res| !dyn_res)
+        }
+    });
+    let scale_mode = ov.scale_mode.or_else(|| {
+        if let Some(mode) = ov.display_mode {
+            Some(match mode {
+                RdpDisplayMode::FixedZoom => RdpScaleMode::FixedZoom,
+                RdpDisplayMode::DynamicResolution | RdpDisplayMode::FitAspect => {
+                    RdpScaleMode::FitAspect
+                }
+            })
+        } else {
+            ov.smart_sizing.map(|smart| {
+                if smart {
+                    RdpScaleMode::FitAspect
+                } else {
+                    RdpScaleMode::FixedZoom
+                }
+            })
+        }
+    });
     let dpi = ov.desktop_scale_factor.map(RdpOptions::clamp_dpi_scale);
     HostRdpOverrideFields {
         resolution,
-        display_mode,
+        resolution_locked,
+        scale_mode,
         dpi,
         fullscreen: ov.fullscreen,
     }
 }
 
-/// 将单主机编辑弹窗中的 4 项 RDP 显示覆盖状态写回 `RdpOptionsOverride`，严格保留其他未展示覆盖字段不变。
+/// 将单主机编辑弹窗中的 5 项正交 RDP 显示覆盖状态写回 `RdpOptionsOverride`，严格保留其他未展示覆盖字段不变。
 pub fn apply_host_rdp_override_fields(
     ov: &mut RdpOptionsOverride,
     resolution: Option<(u16, u16)>,
-    display_mode: Option<RdpDisplayMode>,
+    resolution_locked: Option<bool>,
+    scale_mode: Option<RdpScaleMode>,
     dpi: Option<u16>,
     fullscreen: Option<bool>,
 ) {
@@ -504,17 +567,18 @@ pub fn apply_host_rdp_override_fields(
             ov.height = Some(h);
         }
     }
-    ov.display_mode = display_mode;
-    match display_mode {
-        None => {
-            ov.dynamic_resolution = None;
-            ov.smart_sizing = None;
+    ov.resolution_locked = resolution_locked;
+    ov.scale_mode = scale_mode;
+    ov.dynamic_resolution = resolution_locked.map(|locked| !locked);
+    ov.smart_sizing = scale_mode.map(|mode| !matches!(mode, RdpScaleMode::FixedZoom));
+    ov.display_mode = match (resolution_locked, scale_mode) {
+        (Some(false), Some(_)) => Some(RdpDisplayMode::DynamicResolution),
+        (Some(true), Some(RdpScaleMode::FixedZoom)) => Some(RdpDisplayMode::FixedZoom),
+        (Some(true), Some(RdpScaleMode::FitAspect | RdpScaleMode::StretchFill)) => {
+            Some(RdpDisplayMode::FitAspect)
         }
-        Some(mode) => {
-            ov.dynamic_resolution = Some(mode == RdpDisplayMode::DynamicResolution);
-            ov.smart_sizing = Some(mode != RdpDisplayMode::FixedZoom);
-        }
-    }
+        _ => None,
+    };
     ov.desktop_scale_factor = dpi.map(RdpOptions::clamp_dpi_scale);
     ov.fullscreen = fullscreen;
 }
@@ -747,23 +811,34 @@ pub struct DesktopState {
     pub host_modal_proxy: ProxyBinding,
     pub host_modal_favorite: bool,
     pub host_modal_rdp_resolution: Option<(u16, u16)>,
-    pub host_modal_rdp_mode: Option<RdpDisplayMode>,
+    pub host_modal_rdp_resolution_locked: Option<bool>,
+    pub host_modal_rdp_scale_mode: Option<RdpScaleMode>,
     pub host_modal_rdp_dpi: Option<u16>,
     pub host_modal_rdp_fullscreen: Option<bool>,
     pub import_modal: Option<ImportModalState>,
     pub group_modal: Option<GroupEditorState>,
 
-    // 代理中心状态
+    // 代理中心与主机列表并发延迟测速状态
     pub proxy_dialer: ProxyDialer,
     pub proxy_probes: HashMap<Uuid, ProxyProbeResult>,
     pub target_probes: HashMap<Uuid, ProxyProbeResult>,
     pub probing_ids: HashSet<Uuid>,
+    pub host_probing_ids: HashSet<Uuid>,
+    pub batch_probe_remaining: usize,
+    pub manual_probe_pending_ids: HashSet<Uuid>,
+    pub manual_probe_total: usize,
+    pub manual_probe_reachable: usize,
     pub proxy_modal: Option<ProxyEditorState>,
 
-    // 原生 `mstscax.dll` 多会话工作台与群控状态
+    // 原生 `mstscax.dll` 多会话工作台、置顶迷你总控条与群控状态
     pub session_manager: Arc<NativeSessionManager>,
     pub sessions: Vec<NativeSessionItem>,
     pub active_session_id: Option<Uuid>,
+    pub selected_session_ids: HashSet<Uuid>,
+    pub expanded_session_id: Option<Uuid>,
+    pub mini_dock_open: bool,
+    pub mini_dock_top: bool,
+    pub mini_dock_reserve_physical_px: i32,
     pub monitors: Vec<DisplayMonitorInfo>,
     pub selected_monitor_index: Option<usize>,
     pub broadcast_state: BroadcastState,
@@ -889,7 +964,8 @@ impl DesktopState {
             host_modal_proxy: ProxyBinding::Inherit,
             host_modal_favorite: false,
             host_modal_rdp_resolution: None,
-            host_modal_rdp_mode: None,
+            host_modal_rdp_resolution_locked: None,
+            host_modal_rdp_scale_mode: None,
             host_modal_rdp_dpi: None,
             host_modal_rdp_fullscreen: None,
             import_modal: None,
@@ -898,10 +974,20 @@ impl DesktopState {
             proxy_probes: HashMap::new(),
             target_probes: HashMap::new(),
             probing_ids: HashSet::new(),
+            host_probing_ids: HashSet::new(),
+            batch_probe_remaining: 0,
+            manual_probe_pending_ids: HashSet::new(),
+            manual_probe_total: 0,
+            manual_probe_reachable: 0,
             proxy_modal: None,
             session_manager,
             sessions: Vec::new(),
             active_session_id: None,
+            selected_session_ids: HashSet::new(),
+            expanded_session_id: None,
+            mini_dock_open: false,
+            mini_dock_top: true,
+            mini_dock_reserve_physical_px: 0,
             monitors,
             selected_monitor_index: None,
             broadcast_state: BroadcastState::default(),
@@ -1042,7 +1128,8 @@ impl DesktopState {
         self.last_selected_host_id = None;
         self.host_modal = None;
         self.host_modal_rdp_resolution = None;
-        self.host_modal_rdp_mode = None;
+        self.host_modal_rdp_resolution_locked = None;
+        self.host_modal_rdp_scale_mode = None;
         self.host_modal_rdp_dpi = None;
         self.host_modal_rdp_fullscreen = None;
         self.import_modal = None;
@@ -1050,6 +1137,17 @@ impl DesktopState {
         self.proxy_modal = None;
         self.password_prompt = None;
         self.sync_conflicts.clear();
+        self.target_probes.clear();
+        self.host_probing_ids.clear();
+        self.batch_probe_remaining = 0;
+        self.manual_probe_pending_ids.clear();
+        self.manual_probe_total = 0;
+        self.manual_probe_reachable = 0;
+        self.selected_session_ids.clear();
+        self.expanded_session_id = None;
+        self.mini_dock_open = false;
+        self.mini_dock_reserve_physical_px = 0;
+        self.session_manager.set_work_area_reservation(0, 0);
 
         tracing::info!(reason = %reason, "保险库已锁定并清零内存敏感数据");
         self.push_toast(
@@ -1178,6 +1276,15 @@ impl DesktopState {
 
         if let Some((ref col_key, dir)) = self.host_sort {
             rows.sort_by(|a, b| {
+                if col_key == "latency" {
+                    return compare_host_latency(
+                        self.target_probes.get(&a.id),
+                        self.target_probes.get(&b.id),
+                        dir,
+                    )
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    .then_with(|| a.id.cmp(&b.id));
+                }
                 let ord = match col_key.as_str() {
                     "name" => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                     "host_address" => a
@@ -1290,6 +1397,7 @@ impl DesktopState {
                 .find(|s| s.session_id == snap.session_id)
             {
                 let prev_mode = item.display_mode;
+                let was_locked = item.resolution_locked;
                 let was_supported = item.dynamic_supported;
                 if item.sync_from_snapshot(snap) {
                     dirty = true;
@@ -1297,7 +1405,9 @@ impl DesktopState {
                 if was_supported
                     && !item.dynamic_supported
                     && !item.dynamic_fallback_notified
-                    && (item.display_mode == RdpDisplayMode::DynamicResolution
+                    && (!was_locked
+                        || !item.resolution_locked
+                        || item.display_mode == RdpDisplayMode::DynamicResolution
                         || prev_mode == RdpDisplayMode::DynamicResolution)
                 {
                     item.dynamic_fallback_notified = true;
@@ -1352,7 +1462,7 @@ impl DesktopState {
         (dirty, closed_ids)
     }
 
-    /// 设置单主机编辑弹窗中的分辨率覆盖，并按防打架策略联动更新缩放模式覆盖。
+    /// 设置单主机编辑弹窗中的分辨率覆盖（与远端分辨率锁、本地缩放填充解耦；仅当选固定分辨率且已显式设动态跟随时切回锁定）。
     pub fn set_host_modal_rdp_resolution(&mut self, resolution: Option<(u16, u16)>) {
         match resolution {
             None => {
@@ -1360,18 +1470,82 @@ impl DesktopState {
             }
             Some((0, _)) | Some((_, 0)) => {
                 self.host_modal_rdp_resolution = Some((0, 0));
-                self.host_modal_rdp_mode = Some(RdpDisplayMode::DynamicResolution);
             }
             Some((w, h)) => {
                 self.host_modal_rdp_resolution = Some((w, h));
-                if matches!(
-                    self.host_modal_rdp_mode,
-                    None | Some(RdpDisplayMode::DynamicResolution)
-                ) {
-                    self.host_modal_rdp_mode = Some(RdpDisplayMode::FitAspect);
+                if self.host_modal_rdp_resolution_locked == Some(false) {
+                    self.host_modal_rdp_resolution_locked = Some(true);
                 }
             }
         }
+    }
+
+    /// 返回当前生效的置顶迷你总控条顶部/底部物理像素工作区预留 `(reserve_top_px, reserve_bottom_px)`。
+    #[must_use]
+    pub const fn effective_mini_dock_reservation(&self) -> (i32, i32) {
+        if !self.mini_dock_open || self.mini_dock_reserve_physical_px <= 0 {
+            return (0, 0);
+        }
+        if self.mini_dock_top {
+            (self.mini_dock_reserve_physical_px, 0)
+        } else {
+            (0, self.mini_dock_reserve_physical_px)
+        }
+    }
+
+    /// 登记一批待测速主机并返回需要新派生异步探测任务的主机 ID 列表。
+    ///
+    /// 手动批量测速（`silent == false`）单独维护 `manual_probe_pending_ids` 集合，
+    /// 严格隔离在途静默自动测速与单机重测，杜绝汇总计数出现 `reachable > total`。
+    pub fn begin_host_probe_batch(&mut self, valid_host_ids: &[Uuid], silent: bool) -> Vec<Uuid> {
+        let mut to_spawn = Vec::new();
+        let mut seen = HashSet::new();
+        for &hid in valid_host_ids {
+            if !seen.insert(hid) {
+                continue;
+            }
+            let newly_probing = self.host_probing_ids.insert(hid);
+            if newly_probing {
+                self.batch_probe_remaining = self.batch_probe_remaining.saturating_add(1);
+                to_spawn.push(hid);
+            }
+            if !silent && self.manual_probe_pending_ids.insert(hid) {
+                self.manual_probe_total = self.manual_probe_total.saturating_add(1);
+            }
+        }
+        to_spawn
+    }
+
+    /// 消费单台主机延迟探测结果；当手动批量测速集合全部完成时返回 `Some((reachable, total))`。
+    pub fn finish_host_probe_result(
+        &mut self,
+        host_id: Uuid,
+        result: ProxyProbeResult,
+    ) -> Option<(usize, usize)> {
+        let reachable = result.reachable;
+        if host_id == Uuid::nil() {
+            return None;
+        }
+        let was_probing = self.host_probing_ids.remove(&host_id);
+        self.target_probes.insert(host_id, result);
+        if was_probing {
+            self.batch_probe_remaining = self.batch_probe_remaining.saturating_sub(1);
+        }
+        if self.manual_probe_pending_ids.remove(&host_id) {
+            if reachable {
+                self.manual_probe_reachable = self.manual_probe_reachable.saturating_add(1);
+            }
+            if self.manual_probe_pending_ids.is_empty() {
+                let total = self.manual_probe_total;
+                let ok = self.manual_probe_reachable;
+                self.manual_probe_total = 0;
+                self.manual_probe_reachable = 0;
+                if total > 0 {
+                    return Some((ok, total));
+                }
+            }
+        }
+        None
     }
 
     /// 重置当前激活皮肤至默认液态玻璃皮肤（`aurora-glass`）。
@@ -1381,6 +1555,34 @@ impl DesktopState {
         self.recompute_backdrop_image();
         self.save_desktop_prefs();
     }
+}
+
+/// 延迟列 3 态排序比较器：
+/// - 升序：可达且有 `latency_ms` 按毫秒由小到大 -> 不可达 -> 未测；
+/// - 降序：可达且有 `latency_ms` 按毫秒由大到小 -> 不可达 -> 未测（未测始终垫底）。
+#[must_use]
+pub fn compare_host_latency(
+    a: Option<&ProxyProbeResult>,
+    b: Option<&ProxyProbeResult>,
+    dir: SortDirection,
+) -> std::cmp::Ordering {
+    fn classify(probe: Option<&ProxyProbeResult>) -> (u8, Option<u32>) {
+        match probe {
+            Some(p) if p.reachable && p.latency_ms.is_some() => (0, p.latency_ms),
+            Some(_) => (1, None),
+            None => (2, None),
+        }
+    }
+
+    let (ba, ma) = classify(a);
+    let (bb, mb) = classify(b);
+    ba.cmp(&bb).then_with(|| match (ma, mb) {
+        (Some(la), Some(lb)) => match dir {
+            SortDirection::Asc => la.cmp(&lb),
+            SortDirection::Desc => lb.cmp(&la),
+        },
+        _ => std::cmp::Ordering::Equal,
+    })
 }
 
 /// 获取当前 Unix 秒级时间戳。

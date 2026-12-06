@@ -1,11 +1,13 @@
 //! 代理握手连通性探活与经代理探测目标 RDP 端口存活状态。
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owncore_protocol::{ProxyKind, ProxyProbeResult, ProxyProfile};
 use tokio::io::AsyncWriteExt;
 
-use crate::dialer::{ProxyDialer, ProxyError, profile_timeout, validate_proxy_endpoint};
+use crate::dialer::{
+    BoxedAsyncStream, ProxyDialer, ProxyError, profile_timeout, validate_proxy_endpoint,
+};
 use crate::http_connect::probe_http_proxy_endpoint_with_transport;
 use crate::socks5::probe_socks5_handshake_with_transport;
 use crate::system_proxy::{DetectedSystemProxy, detect_system_proxy};
@@ -143,12 +145,52 @@ pub async fn probe_target_via_proxy(
     target_port: u16,
 ) -> ProxyProbeResult {
     let start = Instant::now();
-    let proxy_id = profile.map(|p| p.id);
-    let proxy_kind = profile.map_or(ProxyKind::Direct, |p| p.kind);
-
     let res = dialer
         .connect_via_optional_profile(profile, target_host, target_port)
         .await;
+    finish_target_probe(profile, target_host, target_port, start, res).await
+}
+
+/// 经由指定代理（或直连）并在给定总超时上限内探测目标 RDP 服务器端口存活状态与端到端建连 RTT。
+///
+/// 超过 `timeout` 后立即中止建连探测并返回不可达超时结果，适用于主机列表限流并发批量测速。
+pub async fn probe_target_via_proxy_with_timeout(
+    dialer: &ProxyDialer,
+    profile: Option<&ProxyProfile>,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> ProxyProbeResult {
+    let start = Instant::now();
+    match tokio::time::timeout(
+        timeout,
+        dialer.connect_via_optional_profile(profile, target_host, target_port),
+    )
+    .await
+    {
+        Ok(res) => finish_target_probe(profile, target_host, target_port, start, res).await,
+        Err(_) => ProxyProbeResult {
+            proxy_id: profile.map(|p| p.id),
+            proxy_kind: profile.map_or(ProxyKind::Direct, |p| p.kind),
+            reachable: false,
+            latency_ms: None,
+            target_host: Some(target_host.to_owned()),
+            target_port: Some(target_port),
+            error: Some(format!("连接探测超时 ({}ms)", timeout.as_millis())),
+            checked_at: current_unix_seconds(),
+        },
+    }
+}
+
+async fn finish_target_probe(
+    profile: Option<&ProxyProfile>,
+    target_host: &str,
+    target_port: u16,
+    start: Instant,
+    res: Result<BoxedAsyncStream, ProxyError>,
+) -> ProxyProbeResult {
+    let proxy_id = profile.map(|p| p.id);
+    let proxy_kind = profile.map_or(ProxyKind::Direct, |p| p.kind);
     let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
     let checked_at = current_unix_seconds();
 

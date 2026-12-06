@@ -57,6 +57,11 @@ mod tests {
         );
         assert_eq!(WorkspaceLayoutMode::default(), WorkspaceLayoutMode::Tabs);
         assert_eq!(WindowArrangeMode::default(), WindowArrangeMode::Grid);
+        assert_eq!(RdpScaleMode::default(), RdpScaleMode::FitAspect);
+        assert_eq!(
+            ArrangeOptions::default(),
+            ArrangeOptions::new(WindowArrangeMode::Grid)
+        );
     }
 
     #[test]

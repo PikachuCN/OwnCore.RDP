@@ -32,11 +32,16 @@ pub use broadcast::{
 #[cfg(windows)]
 pub use broadcast::{dispatch_unicode_via_clipboard, set_system_clipboard_unicode};
 pub use host_window::{
+    BatchDisplayUpdate, COMPACT_CHROME_HEADER_LOGICAL_HEIGHT,
+    CONNECTION_BAR_COMPACT_MIN_LOGICAL_WIDTH, CONNECTION_BAR_COMPACT_THRESHOLD_LOGICAL_WIDTH,
     CONNECTION_BAR_LOGICAL_HEIGHT, CONNECTION_BAR_MAX_LOGICAL_WIDTH,
-    CONNECTION_BAR_MIN_LOGICAL_WIDTH, DisplayMonitorInfo, MstscaxBackend, NativeSessionManager,
-    NativeSessionSnapshot, ScreenRect, compute_arrange_rects, compute_aspect_fit_rect,
-    compute_connection_bar_dimensions, compute_initial_window_geometry, enumerate_monitors,
-    next_dpi_cycle_step, next_mode_cycle_step,
+    CONNECTION_BAR_MIN_LOGICAL_WIDTH, DisplayLayoutInput, DisplayLayoutPlan, DisplayMonitorInfo,
+    DynamicResizeAction, MstscaxBackend, NativeSessionManager, NativeSessionSnapshot, ScreenRect,
+    apply_work_area_reservation, compute_arrange_rects, compute_aspect_fit_rect,
+    compute_connection_bar_dimensions, compute_focus_and_strip_rects, compute_focus_zoom_rect,
+    compute_initial_window_geometry, compute_square_grid_rects, derive_display_mode,
+    enumerate_monitors, format_resolution_short_tag, is_connection_bar_compact,
+    next_dpi_cycle_step, next_mode_cycle_step, plan_display_layout,
 };
 pub use input::{
     ALL_MODIFIER_SCANCODES, EmergencyStopDetector, is_vk_emergency_stop, key_combo_scancodes,
@@ -54,8 +59,9 @@ pub use mstscax_com::{
 #[cfg(windows)]
 pub use mstscax_com::{MsRdpClientHost, WinMsg, WinPoint, WinRect};
 pub use owncore_protocol::{
-    AUTO_DPI_SCALE_FACTOR, BroadcastCoordinateMode, BroadcastState, MouseButton, RdpDisplayMode,
-    RdpInputEvent, RdpKeyCombo, RdpSessionConfig, RdpSessionState, WindowArrangeMode,
+    AUTO_DPI_SCALE_FACTOR, ArrangeOptions, BroadcastCoordinateMode, BroadcastState, MouseButton,
+    RdpDisplayMode, RdpInputEvent, RdpKeyCombo, RdpScaleMode, RdpSessionConfig, RdpSessionState,
+    WindowArrangeMode,
 };
 pub use tunnel::{
     DEFAULT_TUNNEL_ACCEPT_TIMEOUT, LoopbackTunnel, ResolvedEndpoint, TunnelAcceptor,

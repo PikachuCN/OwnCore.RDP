@@ -25,7 +25,7 @@ pub use http_connect::{
     connect_http_proxy, connect_http_proxy_with_tls_config, connect_http_proxy_with_transport,
     probe_http_proxy_endpoint, probe_http_proxy_endpoint_with_transport,
 };
-pub use probe::{probe_proxy, probe_target_via_proxy};
+pub use probe::{probe_proxy, probe_target_via_proxy, probe_target_via_proxy_with_timeout};
 pub use socks5::{
     connect_socks5, connect_socks5_with_transport, probe_socks5_handshake,
     probe_socks5_handshake_with_transport,

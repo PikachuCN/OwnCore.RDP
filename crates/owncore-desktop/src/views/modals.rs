@@ -15,7 +15,7 @@ use gpui::{
 };
 use owncore_protocol::{
     AUTO_DPI_SCALE_FACTOR, ColorDepth, ControlPlaneProxyMode, GroupEntry, PairingSessionMode,
-    PairingStatus, ProxyAuth, ProxyKind, ProxyProfile, RdpDisplayMode, RdpOptions, SshAuth,
+    PairingStatus, ProxyAuth, ProxyKind, ProxyProfile, RdpOptions, RdpScaleMode, SshAuth,
     VaultRuntimeMode, mask_host, mask_if_private,
 };
 use owncore_skin::{
@@ -41,13 +41,16 @@ use crate::ui::text_input::TextInput;
 use crate::ui::{UiAction, UiCallback, UiCallback2};
 use crate::views::pairing_home::format_pairing_code_grouped;
 
-/// 默认 RDP 分辨率预设选项（`(0, 0)` 为自适应窗口，其余为常见固定分辨率）。
+/// 默认 RDP 分辨率预设选项（`(0, 0)` 为自适应窗口，其余为常见固定及方形微窗分辨率）。
 pub const DEFAULT_RDP_RESOLUTION_PRESETS: &[(u16, u16, &str)] = &[
     (0, 0, "自适应(推荐)"),
+    (1024, 768, "1024x768"),
     (1280, 720, "1280x720"),
     (1600, 900, "1600x900"),
     (1920, 1080, "1920x1080"),
     (2560, 1440, "2560x1440"),
+    (1024, 1024, "1024x1024 (方)"),
+    (1080, 1080, "1080x1080 (方)"),
 ];
 
 /// 默认远程 Windows DPI 预设选项（`0` 为自动跟随本机显示器 DPI）。
@@ -60,26 +63,50 @@ pub const DEFAULT_RDP_DPI_PRESETS: &[(u16, &str)] = &[
     (200, "200%"),
 ];
 
-/// 返回三态互斥显示模式对应的中文行为说明（零 Emoji）。
+/// 返回三态互斥显示模式对应的中文行为说明（零 Emoji，保留兼容单测）。
+#[cfg(test)]
 #[must_use]
-pub const fn rdp_display_mode_description(mode: RdpDisplayMode) -> &'static str {
+pub const fn rdp_display_mode_description(mode: owncore_protocol::RdpDisplayMode) -> &'static str {
     match mode {
-        RdpDisplayMode::DynamicResolution => "随窗口实时同步远端分辨率，1:1 清晰无黑边",
-        RdpDisplayMode::FitAspect => "锁定远端分辨率并保持严格宽高比缩放，绝不拉伸变形",
-        RdpDisplayMode::FixedZoom => "按 100% 原始像素显示，超出窗口提供滚动条",
+        owncore_protocol::RdpDisplayMode::DynamicResolution => {
+            "随窗口实时同步远端分辨率，1:1 清晰无黑边"
+        }
+        owncore_protocol::RdpDisplayMode::FitAspect => {
+            "锁定远端分辨率并保持严格宽高比缩放，绝不拉伸变形"
+        }
+        owncore_protocol::RdpDisplayMode::FixedZoom => "按 100% 原始像素显示，超出窗口提供滚动条",
     }
 }
 
-/// 应用全局默认 RDP 分辨率并联动切换防冲突显示模式（`0x0` -> 动态分辨率；固定尺寸 -> 等比适应）。
+/// 返回默认远端分辨率策略对应的中文行为说明（零 Emoji）。
+#[must_use]
+pub const fn rdp_resolution_lock_description(locked: bool) -> &'static str {
+    if locked {
+        "锁定远端分辨率，拖小窗口或方格平铺绝不降级，自动平滑缩放"
+    } else {
+        "窗口尺寸 >= 800x600 时动态同步远端分辨率，小窗自动回退缩放"
+    }
+}
+
+/// 返回默认本地窗口缩放填充模式对应的中文行为说明（零 Emoji）。
+#[must_use]
+pub const fn rdp_scale_mode_description(mode: RdpScaleMode) -> &'static str {
+    match mode {
+        RdpScaleMode::FitAspect => "保持严格宽高比居中缩放，绝不拉伸变形",
+        RdpScaleMode::StretchFill => "铺满窗口内容区去除黑边，适合小方格微窗高密度监控",
+        RdpScaleMode::FixedZoom => "按 100% 原始像素显示，超出窗口提供滚动条",
+    }
+}
+
+/// 应用全局默认 RDP 分辨率（与本地缩放模式解耦；选择固定分辨率时默认锁定远端分辨率防被覆盖）。
 pub fn apply_default_rdp_resolution(opts: &mut RdpOptions, width: u16, height: u16) {
     if width == 0 || height == 0 {
         opts.width = 0;
         opts.height = 0;
-        opts.set_display_mode(RdpDisplayMode::DynamicResolution);
     } else {
         opts.width = width;
         opts.height = height;
-        opts.set_display_mode(RdpDisplayMode::FitAspect);
+        opts.set_resolution_locked(true);
     }
 }
 
@@ -2959,6 +2986,7 @@ pub struct SystemSettingsModalCallbacks {
     pub on_set_close_behavior: UiCallback<CloseBehavior>,
     pub on_set_idle_lock_secs: UiCallback<u32>,
     pub on_set_privacy_default: UiCallback<bool>,
+    pub on_set_auto_probe_on_unlock: UiCallback<bool>,
     pub on_update_rdp_defaults: UiCallback<RdpOptions>,
     pub on_close: UiAction,
 }
@@ -2972,7 +3000,9 @@ pub fn render_system_settings_modal(
     let settings = state.vault.settings().cloned().unwrap_or_default();
     let rdp = settings.default_rdp_options.clone();
     let priv_def = settings.privacy_mode_default;
-    let effective_mode = rdp.effective_display_mode();
+    let auto_probe = settings.auto_probe_latency_on_unlock;
+    let effective_locked = rdp.effective_resolution_locked();
+    let effective_scale = rdp.effective_scale_mode();
     let current_res = if rdp.width == 0 || rdp.height == 0 {
         (0u16, 0u16)
     } else {
@@ -2990,6 +3020,7 @@ pub fn render_system_settings_modal(
     let on_close_beh = Rc::new(cb.on_set_close_behavior);
     let on_idle = Rc::new(cb.on_set_idle_lock_secs);
     let on_priv = cb.on_set_privacy_default;
+    let on_auto_probe = cb.on_set_auto_probe_on_unlock;
     let on_rdp = Rc::new(cb.on_update_rdp_defaults);
     let on_close = Rc::new(cb.on_close);
 
@@ -3081,14 +3112,16 @@ pub fn render_system_settings_modal(
         ));
     }
 
-    let r_mode = rdp.clone();
+    let r_lock = rdp.clone();
+    let r_scale = rdp.clone();
     let r_bpp = rdp.clone();
     let r_full = rdp.clone();
     let r_nla = rdp.clone();
     let r_clip = rdp.clone();
     let r_reconn = rdp.clone();
 
-    let cb_mode = Rc::clone(&on_rdp);
+    let cb_lock = Rc::clone(&on_rdp);
+    let cb_scale = Rc::clone(&on_rdp);
     let cb_bpp = Rc::clone(&on_rdp);
     let cb_full = Rc::clone(&on_rdp);
     let cb_nla = Rc::clone(&on_rdp);
@@ -3096,10 +3129,14 @@ pub fn render_system_settings_modal(
     let cb_reconn = Rc::clone(&on_rdp);
 
     let res_hint: SharedString = if current_res == (0, 0) {
-        "按原生窗口尺寸自动协商，并联动开启「动态分辨率」".into()
+        if effective_locked {
+            "首次建连按当前窗口/显示器物理尺寸协商一次清晰基线，随后锁定绝不降级".into()
+        } else {
+            "首次按窗口自动协商，后续随窗口缩放动态调整远端分辨率".into()
+        }
     } else {
         format!(
-            "默认固定 {}x{}，已自动切至「等比适应」防覆盖（可在下方手动改回）",
+            "默认以 {}x{} 建立远端桌面，并保持当前本地缩放填充策略",
             current_res.0, current_res.1
         )
         .into()
@@ -3198,6 +3235,19 @@ pub fn render_system_settings_modal(
                             }
                         })
                         .into_any_element(),
+                    true,
+                ))
+                .child(setting_row(
+                    theme,
+                    "解锁后自动测试服务器延迟",
+                    Some("解锁本地库或云端首次同步后静默并发探测主机延迟（12 并发限流）".into()),
+                    toggle_switch("ss-auto-probe", theme, auto_probe, !unlocked)
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            if unlocked {
+                                on_auto_probe(!auto_probe, w, cx);
+                            }
+                        })
+                        .into_any_element(),
                     false,
                 )),
         )
@@ -3243,34 +3293,65 @@ pub fn render_system_settings_modal(
                 )
                 .child(setting_row(
                     theme,
-                    "窗口缩放与比例",
-                    Some(rdp_display_mode_description(effective_mode).into()),
+                    "默认远端分辨率策略",
+                    Some(rdp_resolution_lock_description(effective_locked).into()),
                     segmented_control(
-                        "ss-rdp-mode",
+                        "ss-rdp-lock",
                         theme,
-                        effective_mode,
+                        effective_locked,
                         vec![
                             SegmentOption {
-                                value: RdpDisplayMode::DynamicResolution,
-                                label: "动态分辨率".into(),
+                                value: true,
+                                label: "锁定分辨率".into(),
+                                icon: Some(IconName::Lock),
+                            },
+                            SegmentOption {
+                                value: false,
+                                label: "动态跟随窗口".into(),
+                                icon: Some(IconName::Unlock),
+                            },
+                        ],
+                        move |locked, w, cx| {
+                            if unlocked {
+                                let mut next = r_lock.clone();
+                                next.set_resolution_locked(locked);
+                                cb_lock(next, w, cx);
+                            }
+                        },
+                    )
+                    .into_any_element(),
+                    true,
+                ))
+                .child(setting_row(
+                    theme,
+                    "默认窗口缩放填充",
+                    Some(rdp_scale_mode_description(effective_scale).into()),
+                    segmented_control(
+                        "ss-rdp-scale",
+                        theme,
+                        effective_scale,
+                        vec![
+                            SegmentOption {
+                                value: RdpScaleMode::FitAspect,
+                                label: "等比居中".into(),
                                 icon: None,
                             },
                             SegmentOption {
-                                value: RdpDisplayMode::FitAspect,
-                                label: "等比适应".into(),
+                                value: RdpScaleMode::StretchFill,
+                                label: "铺满填充".into(),
                                 icon: None,
                             },
                             SegmentOption {
-                                value: RdpDisplayMode::FixedZoom,
+                                value: RdpScaleMode::FixedZoom,
                                 label: "1:1 原尺寸".into(),
                                 icon: None,
                             },
                         ],
-                        move |mode, w, cx| {
+                        move |scale, w, cx| {
                             if unlocked {
-                                let mut next = r_mode.clone();
-                                next.set_display_mode(mode);
-                                cb_mode(next, w, cx);
+                                let mut next = r_scale.clone();
+                                next.set_scale_mode(scale);
+                                cb_scale(next, w, cx);
                             }
                         },
                     )

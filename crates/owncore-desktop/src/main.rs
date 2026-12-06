@@ -20,9 +20,6 @@ use gpui::{
     App, Application, Bounds, SharedString, TitlebarOptions, WindowBackgroundAppearance,
     WindowBounds, WindowOptions, prelude::*, px, size,
 };
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::app::{OwnCoreApp, main_window_title, register_global_keybindings};
 use crate::logging::{LogLevel, RingLogLayer, StructuredLogStore};
@@ -39,13 +36,9 @@ fn main() {
         None => return,
     };
 
-    // 3. 初始化结构化内存环形日志层（不写盘，严格保护公共机访客零落地）
+    // 3. 初始化结构化内存环形日志订阅器（零依赖 RUST_LOG 过滤、不写盘，严格保护公共机访客零落地）
     let log_store = StructuredLogStore::default();
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(RingLogLayer::new(log_store.clone()))
-        .try_init();
+    let _ = tracing::subscriber::set_global_default(RingLogLayer::new(log_store.clone()));
 
     log_store.push(
         LogLevel::Info,

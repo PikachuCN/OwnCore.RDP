@@ -13,7 +13,10 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use image::{ImageFormat, ImageReader, Limits};
+use image::codecs::jpeg::JpegDecoder;
+use image::codecs::png::PngDecoder;
+use image::codecs::webp::WebPDecoder;
+use image::{DynamicImage, ImageDecoder, ImageFormat, Limits, RgbaImage};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -144,11 +147,7 @@ pub fn validate_image_bytes(data: &[u8], declared_ext: Option<&str>) -> SkinResu
     }
 
     // 读取真实图像头尺寸（挂载解码器上限），拦截伪造魔数前缀与超大尺寸解压炸弹
-    let mut reader = ImageReader::with_format(Cursor::new(data), kind.image_format());
-    reader.limits(image_decode_limits());
-    let (w, h) = reader.into_dimensions().map_err(|err| {
-        SkinError::UnsupportedImage(format!("{} 图像头解析失败或尺寸超限: {err}", kind.label()))
-    })?;
+    let (w, h) = decode_supported_image_dimensions(kind, data)?;
     if w == 0 || h == 0 {
         return Err(SkinError::UnsupportedImage(
             "图片尺寸无效（宽或高为 0）".to_string(),
@@ -167,6 +166,58 @@ pub fn validate_image_bytes(data: &[u8], declared_ext: Option<&str>) -> SkinResu
     }
 
     Ok(kind)
+}
+
+/// 按已识别的受支持图片格式直接实例化对应解码器并施加安全上限，读取图像尺寸（避免拉入 `image` 全格式分发跳转表）。
+pub fn decode_supported_image_dimensions(kind: ImageKind, data: &[u8]) -> SkinResult<(u32, u32)> {
+    let limits = image_decode_limits();
+    let map_err = |err: image::ImageError| {
+        SkinError::UnsupportedImage(format!(
+            "{} 图像头解析失败或尺寸超限: {err}",
+            kind.label()
+        ))
+    };
+    match kind {
+        ImageKind::Png => {
+            let mut decoder =
+                PngDecoder::with_limits(Cursor::new(data), limits.clone()).map_err(map_err)?;
+            decoder.set_limits(limits).map_err(map_err)?;
+            Ok(decoder.dimensions())
+        }
+        ImageKind::Jpeg => {
+            let mut decoder = JpegDecoder::new(Cursor::new(data)).map_err(map_err)?;
+            decoder.set_limits(limits).map_err(map_err)?;
+            Ok(decoder.dimensions())
+        }
+        ImageKind::Webp => {
+            let mut decoder = WebPDecoder::new(Cursor::new(data)).map_err(map_err)?;
+            decoder.set_limits(limits).map_err(map_err)?;
+            Ok(decoder.dimensions())
+        }
+    }
+}
+
+/// 按已识别的受支持图片格式直接实例化对应解码器并施加安全上限，解码为 `RgbaImage`（避免 `ImageReader` 全格式分发）。
+pub fn decode_supported_image_rgba(kind: ImageKind, data: &[u8]) -> SkinResult<RgbaImage> {
+    let limits = image_decode_limits();
+    let dyn_img = match kind {
+        ImageKind::Png => {
+            let mut decoder = PngDecoder::with_limits(Cursor::new(data), limits.clone())?;
+            decoder.set_limits(limits)?;
+            DynamicImage::from_decoder(decoder)?
+        }
+        ImageKind::Jpeg => {
+            let mut decoder = JpegDecoder::new(Cursor::new(data))?;
+            decoder.set_limits(limits)?;
+            DynamicImage::from_decoder(decoder)?
+        }
+        ImageKind::Webp => {
+            let mut decoder = WebPDecoder::new(Cursor::new(data))?;
+            decoder.set_limits(limits)?;
+            DynamicImage::from_decoder(decoder)?
+        }
+    };
+    Ok(dyn_img.to_rgba8())
 }
 
 /// RAII 临时 Staging 目录守卫：出错或提前返回时自动清理，安装成功后 `disarm`。
