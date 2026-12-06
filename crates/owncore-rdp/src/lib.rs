@@ -32,8 +32,11 @@ pub use broadcast::{
 #[cfg(windows)]
 pub use broadcast::{dispatch_unicode_via_clipboard, set_system_clipboard_unicode};
 pub use host_window::{
-    DisplayMonitorInfo, MstscaxBackend, NativeSessionManager, NativeSessionSnapshot, ScreenRect,
-    compute_arrange_rects, enumerate_monitors,
+    CONNECTION_BAR_LOGICAL_HEIGHT, CONNECTION_BAR_MAX_LOGICAL_WIDTH,
+    CONNECTION_BAR_MIN_LOGICAL_WIDTH, DisplayMonitorInfo, MstscaxBackend, NativeSessionManager,
+    NativeSessionSnapshot, ScreenRect, compute_arrange_rects, compute_aspect_fit_rect,
+    compute_connection_bar_dimensions, compute_initial_window_geometry, enumerate_monitors,
+    next_dpi_cycle_step, next_mode_cycle_step,
 };
 pub use input::{
     ALL_MODIFIER_SCANCODES, EmergencyStopDetector, is_vk_emergency_stop, key_combo_scancodes,
@@ -41,17 +44,18 @@ pub use input::{
     scancode_to_vk, unpack_key_lparam, unpack_point_lparam,
 };
 pub use mstscax_com::{
-    ALLOWED_DESKTOP_SCALE_FACTORS, ALLOWED_ZOOM_LEVELS, FIXED_DEVICE_SCALE_FACTOR,
-    MstscaxClientVersion, MstscaxEvent, MstscaxProbeReport, ZoomSettingsAccess, apply_zoom_mode,
-    current_zoom_mode, disconnect_reason_message, is_valid_zoom_level, map_audio_mode,
-    map_keyboard_hook_mode, map_network_profile, normalize_desktop_scale_factor, probe_mstscax_com,
-    validate_session_config,
+    ALLOWED_DESKTOP_SCALE_FACTORS, ALLOWED_ZOOM_LEVELS, E_UNEXPECTED, FIXED_DEVICE_SCALE_FACTOR,
+    MstscaxClientVersion, MstscaxConfigureOptions, MstscaxEvent, MstscaxProbeReport,
+    ZoomSettingsAccess, apply_zoom_mode, current_zoom_mode, disconnect_reason_message,
+    dpi_to_desktop_scale_factor, is_valid_zoom_level, map_audio_mode, map_keyboard_hook_mode,
+    map_network_profile, normalize_desktop_scale_factor, normalize_rdp_dimensions,
+    probe_mstscax_com, validate_session_config,
 };
 #[cfg(windows)]
 pub use mstscax_com::{MsRdpClientHost, WinMsg, WinPoint, WinRect};
 pub use owncore_protocol::{
-    BroadcastCoordinateMode, BroadcastState, MouseButton, RdpInputEvent, RdpKeyCombo,
-    RdpSessionConfig, RdpSessionState, WindowArrangeMode,
+    AUTO_DPI_SCALE_FACTOR, BroadcastCoordinateMode, BroadcastState, MouseButton, RdpDisplayMode,
+    RdpInputEvent, RdpKeyCombo, RdpSessionConfig, RdpSessionState, WindowArrangeMode,
 };
 pub use tunnel::{
     DEFAULT_TUNNEL_ACCEPT_TIMEOUT, LoopbackTunnel, ResolvedEndpoint, TunnelAcceptor,
@@ -75,6 +79,8 @@ pub enum RdpError {
     AuthFailed(String),
     #[error("RDP 协议交互异常: {0}")]
     Protocol(String),
+    #[error("远程桌面显示通道尚未就绪，稍后重试（HRESULT 0x{hresult:08X}）")]
+    DisplayUpdatePending { hresult: u32 },
     #[error("RDP 会话已断开: {0}")]
     Disconnected(String),
     #[error("RDP 会话尚未建立连接")]
@@ -98,9 +104,11 @@ impl RdpError {
             Self::Proxy(err) => err.error_code(),
             Self::SecurityPolicyViolation(_) => ErrorCode::RdpConnectFailed,
             Self::AuthFailed(_) => ErrorCode::RdpAuthFailed,
-            Self::Com(_) | Self::Window(_) | Self::Protocol(_) | Self::Io(_) => {
-                ErrorCode::RdpProtocolError
-            }
+            Self::Com(_)
+            | Self::Window(_)
+            | Self::Protocol(_)
+            | Self::DisplayUpdatePending { .. }
+            | Self::Io(_) => ErrorCode::RdpProtocolError,
             Self::Disconnected(_) | Self::NotConnected => ErrorCode::RdpDisconnected,
         }
     }

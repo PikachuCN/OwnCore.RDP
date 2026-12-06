@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use owncore_crypto::SecretString;
-use owncore_protocol::{RdpInputEvent, RdpSessionConfig, RdpSessionState};
+use owncore_protocol::{RdpDisplayMode, RdpInputEvent, RdpSessionConfig, RdpSessionState};
 use tokio::sync::broadcast;
 
 use crate::RdpError;
@@ -59,6 +59,15 @@ pub enum RdpEvent {
     ZoomChanged {
         smart_sizing: bool,
         zoom_percent: u16,
+    },
+    /// 三态互斥显示模式、缩放或远程 DPI 设置发生变化。
+    DisplaySettingsChanged {
+        display_mode: RdpDisplayMode,
+        smart_sizing: bool,
+        zoom_percent: u16,
+        requested_dpi_scale: u16,
+        effective_dpi_scale: u16,
+        dynamic_supported: bool,
     },
     /// 用户在断线提示界面点击“重新连接”，请求上层携新凭据重新建立连接。
     ReconnectRequested,
@@ -117,6 +126,21 @@ pub trait RdpBackend: Send + Sync {
 
     /// 设置画布显示倍率（`0` 表示 SmartSizing 适应窗口；支持 `50 / 75 / 100 / 125 / 150 / 200`）。
     fn set_zoom(&self, _zoom_percent: u16) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    /// 切换三态互斥显示模式（`DynamicResolution` / `FitAspect` / `FixedZoom`）。
+    fn set_display_mode(&self, _mode: RdpDisplayMode) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    /// 设置远程桌面 DPI 缩放百分比（`0` = 自动跟随当前显示器 DPI，或 `100..=300` 合法档位）。
+    fn set_desktop_scale(&self, _scale_factor: u16) -> Result<(), RdpError> {
+        Ok(())
+    }
+
+    /// 一键将远端桌面分辨率同步适配为当前原生窗口客户区尺寸。
+    fn fit_to_window(&self) -> Result<(), RdpError> {
         Ok(())
     }
 

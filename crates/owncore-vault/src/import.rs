@@ -5,8 +5,8 @@ use std::fmt;
 
 use owncore_protocol::{
     AudioRedirectionMode, ColorDepth, CredentialSource, DEFAULT_RDP_PORT, HostEntry, HostKind,
-    KeyboardHookMode, NetworkSpeedProfile, ProxyBinding, RdpOptions, RdpOptionsOverride,
-    SecurityTier, SensitiveString, parse_host_port, parse_resolution,
+    KeyboardHookMode, NetworkSpeedProfile, ProxyBinding, RdpDisplayMode, RdpOptions,
+    RdpOptionsOverride, SecurityTier, SensitiveString, parse_host_port, parse_resolution,
 };
 use regex::{NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -784,6 +784,13 @@ pub fn import_from_rdp_file(
             _ => {}
         }
     }
+
+    rdp_override.display_mode = match (rdp_override.dynamic_resolution, rdp_override.smart_sizing) {
+        (Some(true), _) => Some(RdpDisplayMode::DynamicResolution),
+        (Some(false), Some(false)) | (None, Some(false)) => Some(RdpDisplayMode::FixedZoom),
+        (Some(false), Some(true)) | (Some(false), None) => Some(RdpDisplayMode::FitAspect),
+        _ => None,
+    };
 
     let raw_addr = full_address.ok_or_else(|| {
         VaultError::InvalidFormat(".rdp 文件缺少 full address:s: 字段".to_string())

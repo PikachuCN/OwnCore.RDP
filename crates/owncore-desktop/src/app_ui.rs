@@ -2300,23 +2300,38 @@ impl OwnCoreApp {
                         });
                     })
                 },
-                on_toggle_smart_sizing: {
+                on_set_display_mode: {
                     let e = me.clone();
-                    Box::new(move |sid, _w, cx| {
+                    Box::new(move |sid, mode, _w, cx| {
                         e.update(cx, |this, cx| {
-                            match this.state.session_manager.toggle_smart_sizing(sid) {
-                                Ok(next) => {
+                            match this.state.session_manager.set_display_mode(sid, mode) {
+                                Ok(()) => {
                                     if let Some(s) =
                                         this.state.sessions.iter_mut().find(|s| s.session_id == sid)
                                     {
-                                        s.smart_sizing = next;
-                                        s.zoom_percent = if next { 0 } else { 100 };
+                                        s.display_mode = mode;
+                                        match mode {
+                                            RdpDisplayMode::DynamicResolution => {
+                                                s.smart_sizing = false;
+                                                s.zoom_percent = 100;
+                                            }
+                                            RdpDisplayMode::FitAspect => {
+                                                s.smart_sizing = true;
+                                                s.zoom_percent = 0;
+                                            }
+                                            RdpDisplayMode::FixedZoom => {
+                                                s.smart_sizing = false;
+                                                if s.zoom_percent == 0 {
+                                                    s.zoom_percent = 100;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 Err(err) => {
                                     this.state.push_toast(
                                         SemanticTone::Amber,
-                                        "切换智能缩放失败",
+                                        "切换显示模式失败",
                                         Some(err.to_string()),
                                     );
                                 }
@@ -2334,14 +2349,70 @@ impl OwnCoreApp {
                                     if let Some(s) =
                                         this.state.sessions.iter_mut().find(|s| s.session_id == sid)
                                     {
-                                        s.smart_sizing = pct == 0;
-                                        s.zoom_percent = pct;
+                                        if pct == 0 {
+                                            s.display_mode = RdpDisplayMode::FitAspect;
+                                            s.smart_sizing = true;
+                                            s.zoom_percent = 0;
+                                        } else {
+                                            s.display_mode = RdpDisplayMode::FixedZoom;
+                                            s.smart_sizing = false;
+                                            s.zoom_percent = pct;
+                                        }
                                     }
                                 }
                                 Err(err) => {
                                     this.state.push_toast(
                                         SemanticTone::Amber,
                                         "调整缩放倍率失败",
+                                        Some(err.to_string()),
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_set_desktop_scale: {
+                    let e = me.clone();
+                    Box::new(move |sid, scale, _w, cx| {
+                        e.update(cx, |this, cx| {
+                            let clamped = RdpOptions::clamp_dpi_scale(scale);
+                            match this.state.session_manager.set_desktop_scale(sid, clamped) {
+                                Ok(()) => {
+                                    if let Some(s) =
+                                        this.state.sessions.iter_mut().find(|s| s.session_id == sid)
+                                    {
+                                        s.requested_dpi_scale = clamped;
+                                        if clamped != AUTO_DPI_SCALE_FACTOR {
+                                            s.effective_dpi_scale =
+                                                normalize_desktop_scale_factor(clamped) as u16;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    this.state.push_toast(
+                                        SemanticTone::Amber,
+                                        "调整远程 DPI 缩放失败",
+                                        Some(err.to_string()),
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_fit_to_window: {
+                    let e = me.clone();
+                    Box::new(move |sid, _w, cx| {
+                        e.update(cx, |this, cx| {
+                            match this.state.session_manager.fit_to_window(sid) {
+                                Ok(()) => {
+                                    let _ = this.state.sync_native_session_snapshots();
+                                }
+                                Err(err) => {
+                                    this.state.push_toast(
+                                        SemanticTone::Amber,
+                                        "适配当前窗口分辨率失败",
                                         Some(err.to_string()),
                                     );
                                 }
@@ -2988,6 +3059,10 @@ impl Render for OwnCoreApp {
             let e_grp = me.clone();
             let e_prx = me.clone();
             let e_fav = me.clone();
+            let e_res = me.clone();
+            let e_mode = me.clone();
+            let e_dpi = me.clone();
+            let e_full = me.clone();
             let e_save = me.clone();
             let e_cls = me.clone();
             render_host_editor_modal(
@@ -3057,6 +3132,32 @@ impl Render for OwnCoreApp {
                         }
                         cx.notify();
                     });
+                },
+                HostRdpOverrideCallbacks {
+                    on_set_resolution: Box::new(move |res, _w, cx| {
+                        e_res.update(cx, |this, cx| {
+                            this.state.set_host_modal_rdp_resolution(res);
+                            cx.notify();
+                        });
+                    }),
+                    on_set_display_mode: Box::new(move |m, _w, cx| {
+                        e_mode.update(cx, |this, cx| {
+                            this.state.host_modal_rdp_mode = m;
+                            cx.notify();
+                        });
+                    }),
+                    on_set_dpi: Box::new(move |dpi, _w, cx| {
+                        e_dpi.update(cx, |this, cx| {
+                            this.state.host_modal_rdp_dpi = dpi;
+                            cx.notify();
+                        });
+                    }),
+                    on_set_fullscreen: Box::new(move |full, _w, cx| {
+                        e_full.update(cx, |this, cx| {
+                            this.state.host_modal_rdp_fullscreen = full;
+                            cx.notify();
+                        });
+                    }),
                 },
                 move |_w, cx| {
                     e_save.update(cx, |this, cx| this.save_host_modal(cx));

@@ -14,7 +14,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, Ordering};
 
 use async_trait::async_trait;
-use owncore_protocol::{RdpInputEvent, RdpSessionConfig, RdpSessionState, WindowArrangeMode};
+use owncore_protocol::{
+    AUTO_DPI_SCALE_FACTOR, RdpDisplayMode, RdpInputEvent, RdpOptions, RdpSessionConfig,
+    RdpSessionState, WindowArrangeMode, WindowPosition,
+};
 use owncore_proxy::ProxyDialer;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::broadcast;
@@ -23,7 +26,9 @@ use uuid::Uuid;
 use crate::RdpError;
 use crate::backend::{RdpBackend, RdpConnectRequest, RdpEvent};
 use crate::broadcast::{BroadcastController, BroadcastTarget};
-use crate::mstscax_com::is_valid_zoom_level;
+use crate::mstscax_com::{
+    is_valid_zoom_level, normalize_desktop_scale_factor, normalize_rdp_dimensions,
+};
 
 /// 屏幕或工作区矩形（物理像素，左上含、右下不含）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,10 +116,203 @@ pub struct NativeSessionSnapshot {
     pub state: RdpSessionState,
     pub hwnd: Option<isize>,
     pub fullscreen: bool,
+    pub display_mode: RdpDisplayMode,
     pub smart_sizing: bool,
     pub zoom_percent: u16,
+    pub requested_dpi_scale: u16,
+    pub effective_dpi_scale: u16,
+    pub dynamic_supported: bool,
     pub topmost: bool,
     pub desktop_dimensions: (u16, u16),
+}
+
+/// 悬浮 `ConnectionBar` 最大逻辑宽度（px）。
+pub const CONNECTION_BAR_MAX_LOGICAL_WIDTH: i32 = 600;
+/// 悬浮 `ConnectionBar` 最小逻辑宽度（px）：
+/// 覆盖 6 枚按钮（48 + 52 + 72 + 46 + 48 + 44 = 310）+ 5 处间距（20）+ 左右边距（8）= 338 逻辑像素并留有安全余量。
+pub const CONNECTION_BAR_MIN_LOGICAL_WIDTH: i32 = 352;
+/// 悬浮 `ConnectionBar` 逻辑高度（px）。
+pub const CONNECTION_BAR_LOGICAL_HEIGHT: i32 = 34;
+
+/// 计算悬浮 `ConnectionBar` 在给定宿主客户区物理宽度与窗口 DPI 下的物理 `(width, height)`。
+///
+/// 窄窗口下强制维持至少 `CONNECTION_BAR_MIN_LOGICAL_WIDTH`（`352` 逻辑像素）的宽度下限，
+/// 避免最左按钮在窄窗呼出悬浮条时越界裁剪。
+#[must_use]
+pub fn compute_connection_bar_dimensions(client_w: i32, dpi: i32) -> (i32, i32) {
+    let eff_dpi = if dpi <= 0 { 96 } else { dpi };
+    let px = |logical: i32| -> i32 { (logical * eff_dpi + 48) / 96 };
+    let bar_w = px(CONNECTION_BAR_MAX_LOGICAL_WIDTH)
+        .min((client_w - px(16)).max(px(CONNECTION_BAR_MIN_LOGICAL_WIDTH)));
+    let bar_h = px(CONNECTION_BAR_LOGICAL_HEIGHT);
+    (bar_w, bar_h)
+}
+
+/// 悬浮工具栏「模式」按钮循环序列（动态 -> 等比 -> 100% -> 125% -> 150% -> 75% -> 50% -> 200%）。
+pub const MODE_CYCLE_STEPS: [(RdpDisplayMode, u16); 8] = [
+    (RdpDisplayMode::DynamicResolution, 100),
+    (RdpDisplayMode::FitAspect, 0),
+    (RdpDisplayMode::FixedZoom, 100),
+    (RdpDisplayMode::FixedZoom, 125),
+    (RdpDisplayMode::FixedZoom, 150),
+    (RdpDisplayMode::FixedZoom, 75),
+    (RdpDisplayMode::FixedZoom, 50),
+    (RdpDisplayMode::FixedZoom, 200),
+];
+
+/// 悬浮工具栏与系统菜单「DPI」循环序列（自动 -> 100% -> 125% -> 150% -> 175% -> 200%）。
+pub const DPI_CYCLE_STEPS: [u16; 6] = [AUTO_DPI_SCALE_FACTOR, 100, 125, 150, 175, 200];
+
+/// 计算悬浮工具栏「模式」按钮下一次点击后的目标 `(RdpDisplayMode, zoom_percent)`。
+#[must_use]
+pub fn next_mode_cycle_step(mode: RdpDisplayMode, zoom_percent: u16) -> (RdpDisplayMode, u16) {
+    let idx = match mode {
+        RdpDisplayMode::DynamicResolution => 0,
+        RdpDisplayMode::FitAspect => 1,
+        RdpDisplayMode::FixedZoom => MODE_CYCLE_STEPS
+            .iter()
+            .position(|&(m, z)| m == RdpDisplayMode::FixedZoom && z == zoom_percent)
+            .unwrap_or(2),
+    };
+    MODE_CYCLE_STEPS[(idx + 1) % MODE_CYCLE_STEPS.len()]
+}
+
+/// 计算「DPI」按钮下一次点击后的目标 `requested_dpi_scale`（`0` 为自动跟随本机）。
+#[must_use]
+pub fn next_dpi_cycle_step(requested_dpi_scale: u16) -> u16 {
+    if let Some(idx) = DPI_CYCLE_STEPS
+        .iter()
+        .position(|&s| s == requested_dpi_scale)
+    {
+        DPI_CYCLE_STEPS[(idx + 1) % DPI_CYCLE_STEPS.len()]
+    } else {
+        DPI_CYCLE_STEPS[0]
+    }
+}
+
+/// 使用 `i64` 交叉乘法计算精确等比居中显示矩形（Letterbox / Pillarbox）。
+///
+/// 当等比缩放后与 `client` 宽高误差均 `<= 1px` 时直接返回满 `client`，避免奇数像素引起 1px 黑边。
+#[must_use]
+pub fn compute_aspect_fit_rect(client: ScreenRect, desktop: (u16, u16)) -> ScreenRect {
+    let cw = i64::from(client.width());
+    let ch = i64::from(client.height());
+    let dw = i64::from(desktop.0);
+    let dh = i64::from(desktop.1);
+    if cw <= 0 || ch <= 0 || dw <= 0 || dh <= 0 {
+        return client;
+    }
+
+    let (fit_w, fit_h) = if cw * dh > ch * dw {
+        // 窗口比桌面更宽：高度铺满，左右 Pillarbox
+        let w = ((ch * dw + dh / 2) / dh).clamp(1, cw);
+        (w, ch)
+    } else {
+        // 窗口比桌面更高或同比例：宽度铺满，上下 Letterbox
+        let h = ((cw * dh + dw / 2) / dw).clamp(1, ch);
+        (cw, h)
+    };
+
+    if (cw - fit_w) <= 1 && (ch - fit_h) <= 1 {
+        return client;
+    }
+
+    let left = client.left + ((cw - fit_w) / 2) as i32;
+    let top = client.top + ((ch - fit_h) / 2) as i32;
+    ScreenRect::new(left, top, left + fit_w as i32, top + fit_h as i32)
+}
+
+/// 计算原生 RDP 窗口初始外框（或全屏时的还原窗口矩形）与初始远端桌面分辨率 `(width, height)`。
+///
+/// - `req_w == 0 || req_h == 0`（自动）：
+///   - 全屏时初始桌面为 `monitor_bounds` 偶数对齐物理分辨率，`restore_rect` 为 `work` 约 84% 居中；
+///   - 窗口模式时外框为 `work` 约 84% 居中（确保客户区优先满足 `>= 800x600`），初始桌面为估算客户区偶数对齐尺寸；
+/// - 固定分辨率（`req_w > 0 && req_h > 0`）：
+///   - 若 `desktop + non_client <= work` 则按 1:1 精确开窗；
+///   - 若超出 `work` 则通过 [`compute_aspect_fit_rect`] 按严格宽高比等比缩小窗口，绝不单独裁切宽或高。
+#[must_use]
+pub fn compute_initial_window_geometry(
+    work: ScreenRect,
+    monitor_bounds: ScreenRect,
+    non_client: (i32, i32),
+    req_w: u16,
+    req_h: u16,
+    fullscreen: bool,
+    explicit_pos: Option<WindowPosition>,
+) -> (ScreenRect, (u16, u16)) {
+    let work = if work.is_empty() {
+        ScreenRect::new(0, 0, 1920, 1080)
+    } else {
+        work
+    };
+    let mon = if monitor_bounds.is_empty() {
+        work
+    } else {
+        monitor_bounds
+    };
+    let nc_w = non_client.0.max(0);
+    let nc_h = non_client.1.max(0);
+    let work_w = work.width().max(1);
+    let work_h = work.height().max(1);
+
+    if req_w == 0 || req_h == 0 {
+        let min_win_w = (800 + nc_w).min(work_w).max(1);
+        let min_win_h = (600 + nc_h).min(work_h).max(1);
+        let win_w =
+            ((i64::from(work_w) * 84) / 100).clamp(i64::from(min_win_w), i64::from(work_w)) as i32;
+        let win_h =
+            ((i64::from(work_h) * 84) / 100).clamp(i64::from(min_win_h), i64::from(work_h)) as i32;
+
+        let (left, top) = if !fullscreen && let Some(pos) = explicit_pos {
+            (pos.x, pos.y)
+        } else {
+            (
+                work.left + (work_w - win_w) / 2,
+                work.top + (work_h - win_h) / 2,
+            )
+        };
+        let rect = ScreenRect::new(left, top, left + win_w, top + win_h);
+        let desktop = if fullscreen {
+            let mw = mon.width().clamp(800, 8192) as u16;
+            let mh = mon.height().clamp(600, 8192) as u16;
+            normalize_rdp_dimensions(mw, mh)
+        } else {
+            let cw = (win_w - nc_w).clamp(800, 8192) as u16;
+            let ch = (win_h - nc_h).clamp(600, 8192) as u16;
+            normalize_rdp_dimensions(cw, ch)
+        };
+        return (rect, desktop);
+    }
+
+    let (desk_w, desk_h) = normalize_rdp_dimensions(req_w, req_h);
+    let max_client_w = (work_w - nc_w).max(1);
+    let max_client_h = (work_h - nc_h).max(1);
+
+    let (win_w, win_h) = if i32::from(desk_w) <= max_client_w && i32::from(desk_h) <= max_client_h {
+        (i32::from(desk_w) + nc_w, i32::from(desk_h) + nc_h)
+    } else {
+        let fit_client = compute_aspect_fit_rect(
+            ScreenRect::new(0, 0, max_client_w, max_client_h),
+            (desk_w, desk_h),
+        );
+        (
+            (fit_client.width() + nc_w).clamp(1, work_w),
+            (fit_client.height() + nc_h).clamp(1, work_h),
+        )
+    };
+
+    let (left, top) = if !fullscreen && let Some(pos) = explicit_pos {
+        (pos.x, pos.y)
+    } else {
+        (
+            work.left + (work_w - win_w) / 2,
+            work.top + (work_h - win_h) / 2,
+        )
+    };
+    (
+        ScreenRect::new(left, top, left + win_w, top + win_h),
+        (desk_w, desk_h),
+    )
 }
 
 /// 排列窗口时单个窗口的最小可用宽高（防止窗口过多时标题栏塌陷）。
@@ -367,6 +565,16 @@ fn compute_cascade(work_area: ScreenRect, count: usize) -> Vec<ScreenRect> {
 // 共享会话状态（跨线程安全读写）
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DisplaySettingsState {
+    pub display_mode: RdpDisplayMode,
+    pub smart_sizing: bool,
+    pub zoom_percent: u16,
+    pub requested_dpi_scale: u16,
+    pub effective_dpi_scale: u16,
+    pub dynamic_supported: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct MstscaxSessionShared {
     pub session_id: Uuid,
@@ -376,11 +584,15 @@ pub(crate) struct MstscaxSessionShared {
     pub port: u16,
     pub state: RwLock<RdpSessionState>,
     pub desktop_dims: RwLock<(u16, u16)>,
+    pub display_mode: RwLock<RdpDisplayMode>,
     pub hwnd: AtomicIsize,
     pub ih_hwnd: AtomicIsize,
     pub fullscreen: AtomicBool,
     pub smart_sizing: AtomicBool,
     pub zoom_percent: AtomicU16,
+    pub requested_dpi_scale: AtomicU16,
+    pub effective_dpi_scale: AtomicU16,
+    pub dynamic_supported: AtomicBool,
     pub topmost: AtomicBool,
     pub event_tx: broadcast::Sender<RdpEvent>,
 }
@@ -398,7 +610,14 @@ impl MstscaxSessionShared {
         } else {
             config.options.height
         };
-        let smart = config.options.smart_sizing;
+        let mode = config.options.effective_display_mode();
+        let smart = mode == RdpDisplayMode::FitAspect;
+        let requested_dpi = RdpOptions::clamp_dpi_scale(config.options.desktop_scale_factor);
+        let effective_dpi = if requested_dpi == AUTO_DPI_SCALE_FACTOR {
+            100
+        } else {
+            normalize_desktop_scale_factor(requested_dpi) as u16
+        };
         Arc::new(Self {
             session_id: config.session_id,
             host_id: config.host_id,
@@ -407,11 +626,15 @@ impl MstscaxSessionShared {
             port: config.port,
             state: RwLock::new(RdpSessionState::Disconnected),
             desktop_dims: RwLock::new((init_w, init_h)),
+            display_mode: RwLock::new(mode),
             hwnd: AtomicIsize::new(0),
             ih_hwnd: AtomicIsize::new(0),
             fullscreen: AtomicBool::new(config.options.fullscreen),
             smart_sizing: AtomicBool::new(smart),
             zoom_percent: AtomicU16::new(if smart { 0 } else { 100 }),
+            requested_dpi_scale: AtomicU16::new(requested_dpi),
+            effective_dpi_scale: AtomicU16::new(effective_dpi),
+            dynamic_supported: AtomicBool::new(true),
             topmost: AtomicBool::new(config.options.window_topmost),
             event_tx,
         })
@@ -420,6 +643,53 @@ impl MstscaxSessionShared {
     pub(crate) fn set_state(&self, next: RdpSessionState) {
         *self.state.write() = next.clone();
         let _ = self.event_tx.send(RdpEvent::StateChanged(next));
+    }
+
+    pub(crate) fn sync_display_settings(&self, next: DisplaySettingsState, force_emit: bool) {
+        let prev_mode = *self.display_mode.read();
+        let prev_smart = self.smart_sizing.load(Ordering::Acquire);
+        let prev_zoom = self.zoom_percent.load(Ordering::Acquire);
+        let prev_req_dpi = self.requested_dpi_scale.load(Ordering::Acquire);
+        let prev_eff_dpi = self.effective_dpi_scale.load(Ordering::Acquire);
+        let prev_dyn = self.dynamic_supported.load(Ordering::Acquire);
+
+        let changed = prev_mode != next.display_mode
+            || prev_smart != next.smart_sizing
+            || prev_zoom != next.zoom_percent
+            || prev_req_dpi != next.requested_dpi_scale
+            || prev_eff_dpi != next.effective_dpi_scale
+            || prev_dyn != next.dynamic_supported;
+
+        if !changed && !force_emit {
+            return;
+        }
+
+        *self.display_mode.write() = next.display_mode;
+        self.smart_sizing
+            .store(next.smart_sizing, Ordering::Release);
+        self.zoom_percent
+            .store(next.zoom_percent, Ordering::Release);
+        self.requested_dpi_scale
+            .store(next.requested_dpi_scale, Ordering::Release);
+        self.effective_dpi_scale
+            .store(next.effective_dpi_scale, Ordering::Release);
+        self.dynamic_supported
+            .store(next.dynamic_supported, Ordering::Release);
+
+        if prev_smart != next.smart_sizing || prev_zoom != next.zoom_percent || force_emit {
+            let _ = self.event_tx.send(RdpEvent::ZoomChanged {
+                smart_sizing: next.smart_sizing,
+                zoom_percent: next.zoom_percent,
+            });
+        }
+        let _ = self.event_tx.send(RdpEvent::DisplaySettingsChanged {
+            display_mode: next.display_mode,
+            smart_sizing: next.smart_sizing,
+            zoom_percent: next.zoom_percent,
+            requested_dpi_scale: next.requested_dpi_scale,
+            effective_dpi_scale: next.effective_dpi_scale,
+            dynamic_supported: next.dynamic_supported,
+        });
     }
 
     fn snapshot(&self) -> NativeSessionSnapshot {
@@ -433,8 +703,12 @@ impl MstscaxSessionShared {
             state: self.state.read().clone(),
             hwnd: (raw_hwnd != 0).then_some(raw_hwnd),
             fullscreen: self.fullscreen.load(Ordering::Acquire),
+            display_mode: *self.display_mode.read(),
             smart_sizing: self.smart_sizing.load(Ordering::Acquire),
             zoom_percent: self.zoom_percent.load(Ordering::Acquire),
+            requested_dpi_scale: self.requested_dpi_scale.load(Ordering::Acquire),
+            effective_dpi_scale: self.effective_dpi_scale.load(Ordering::Acquire),
+            dynamic_supported: self.dynamic_supported.load(Ordering::Acquire),
             topmost: self.topmost.load(Ordering::Acquire),
             desktop_dimensions: *self.desktop_dims.read(),
         }
@@ -459,13 +733,20 @@ mod win32_host {
     use std::time::{Duration, Instant};
 
     use owncore_crypto::SecretString;
-    use owncore_protocol::{MouseButton, RdpInputEvent, RdpSessionConfig, RdpSessionState};
+    use owncore_protocol::{
+        AUTO_DPI_SCALE_FACTOR, MouseButton, RdpDisplayMode, RdpInputEvent, RdpOptions,
+        RdpSessionConfig, RdpSessionState,
+    };
     use parking_lot::Mutex;
     use tokio::sync::oneshot;
     use tracing::warn;
     use uuid::Uuid;
 
-    use super::{DisplayMonitorInfo, MstscaxSessionShared, ScreenRect};
+    use super::{
+        DisplayMonitorInfo, DisplaySettingsState, MstscaxSessionShared, ScreenRect,
+        compute_aspect_fit_rect, compute_initial_window_geometry, next_dpi_cycle_step,
+        next_mode_cycle_step,
+    };
     use crate::RdpError;
     use crate::broadcast::{
         BroadcastController, dispatch_input_to_hwnd, find_mstscax_input_hwnd,
@@ -473,8 +754,9 @@ mod win32_host {
     };
     use crate::input::{is_vk_emergency_stop, unpack_key_lparam, unpack_point_lparam};
     use crate::mstscax_com::{
-        ALLOWED_ZOOM_LEVELS, MsRdpClientHost, MstscaxEvent, OleInitialize, OleUninitialize, WinMsg,
-        WinPoint, WinRect, disconnect_reason_message,
+        MsRdpClientHost, MstscaxConfigureOptions, MstscaxEvent, OleInitialize, OleUninitialize,
+        WinMsg, WinPoint, WinRect, disconnect_reason_message, dpi_to_desktop_scale_factor,
+        normalize_desktop_scale_factor, normalize_rdp_dimensions,
     };
     use crate::tunnel::LoopbackTunnel;
 
@@ -493,6 +775,7 @@ mod win32_host {
     const WM_SYSKEYUP: u32 = 0x0105;
     const WM_SYSCOMMAND: u32 = 0x0112;
     const WM_TIMER: u32 = 0x0113;
+    const WM_INITMENUPOPUP: u32 = 0x0117;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
@@ -508,6 +791,8 @@ mod win32_host {
     const WM_XBUTTONUP: u32 = 0x020C;
     const WM_XBUTTONDBLCLK: u32 = 0x020D;
     const WM_MOUSEHWHEEL: u32 = 0x020E;
+    const WM_ENTERSIZEMOVE: u32 = 0x0231;
+    const WM_EXITSIZEMOVE: u32 = 0x0232;
     const WM_DPICHANGED: u32 = 0x02E0;
     const WM_APP_CMD: u32 = 0x8001;
     const WM_APP_RDP_EVENT: u32 = 0x8002;
@@ -562,22 +847,34 @@ mod win32_host {
     const VK_MENU: i32 = 0x12;
     const VK_HOME: usize = 0x24;
 
+    const MF_BYCOMMAND: u32 = 0x0000;
     const MF_STRING: u32 = 0x0000;
+    const MF_UNCHECKED: u32 = 0x0000;
+    const MF_CHECKED: u32 = 0x0008;
     const MF_SEPARATOR: u32 = 0x0800;
+
+    // 所有自定义系统菜单 ID 均为 0x10 的整数倍，匹配 WM_SYSCOMMAND 的 `wParam & 0xFFF0` 掩码约定
     const SYSMENU_FULLSCREEN: usize = 0x1010;
-    const SYSMENU_SMARTSIZING: usize = 0x1020;
-    const SYSMENU_TOPMOST: usize = 0x1030;
-    const SYSMENU_TOGGLE_BAR: usize = 0x1040;
+    const SYSMENU_MODE_DYNAMIC: usize = 0x1020;
+    const SYSMENU_MODE_FIT_ASPECT: usize = 0x1030;
+    const SYSMENU_MODE_PIXEL_100: usize = 0x1040;
+    const SYSMENU_FIT_TO_WINDOW: usize = 0x1050;
+    const SYSMENU_CYCLE_DPI: usize = 0x1060;
+    const SYSMENU_TOGGLE_BAR: usize = 0x1070;
+    const SYSMENU_TOPMOST: usize = 0x1080;
 
     const TIMER_TRACK_BAR: usize = 1;
     const TIMER_DYNAMIC_RESIZE: usize = 2;
 
+    const DYNAMIC_RETRY_DELAYS_MS: [u32; 3] = [500, 1000, 1800];
+
     const BAR_BTN_NONE: i32 = 0;
     const BAR_BTN_PIN: i32 = 1;
-    const BAR_BTN_ZOOM: i32 = 2;
-    const BAR_BTN_FULLSCREEN: i32 = 3;
-    const BAR_BTN_MINIMIZE: i32 = 4;
-    const BAR_BTN_DISCONNECT: i32 = 5;
+    const BAR_BTN_MODE: i32 = 2;
+    const BAR_BTN_DPI: i32 = 3;
+    const BAR_BTN_FULLSCREEN: i32 = 4;
+    const BAR_BTN_MINIMIZE: i32 = 5;
+    const BAR_BTN_DISCONNECT: i32 = 6;
 
     const DT_CENTER: u32 = 0x0001;
     const DT_VCENTER: u32 = 0x0004;
@@ -787,6 +1084,14 @@ mod win32_host {
             u_id_new_item: usize,
             lp_new_item: *const u16,
         ) -> i32;
+        fn CheckMenuItem(h_menu: isize, u_id_check_item: u32, u_check: u32) -> u32;
+        fn ModifyMenuW(
+            h_menu: isize,
+            u_position: u32,
+            u_flags: u32,
+            u_id_new_item: usize,
+            lp_new_item: *const u16,
+        ) -> i32;
         fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
         fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfoExW) -> i32;
         fn EnumDisplayMonitors(
@@ -983,6 +1288,17 @@ mod win32_host {
             session_id: Uuid,
             zoom_percent: u16,
         },
+        SetDisplayMode {
+            session_id: Uuid,
+            mode: RdpDisplayMode,
+        },
+        SetDesktopScale {
+            session_id: Uuid,
+            scale_factor: u16,
+        },
+        FitToWindow {
+            session_id: Uuid,
+        },
         SetTopmost {
             session_id: Uuid,
             topmost: bool,
@@ -1028,7 +1344,16 @@ mod win32_host {
         fullscreen: bool,
         restore_rect: WinRect,
         topmost: bool,
-        dynamic_resolution: bool,
+        display_mode: RdpDisplayMode,
+        zoom_percent: u16,
+        requested_dpi_scale: u16,
+        effective_dpi_scale: u16,
+        dynamic_supported: bool,
+        dynamic_retry_count: u8,
+        in_size_move: bool,
+        pending_fit_to_window: bool,
+        pending_dpi_sync: bool,
+        sysmenu_installed: bool,
         max_reconnect_attempts: u8,
         bar_visible: bool,
         bar_pinned: bool,
@@ -1052,6 +1377,44 @@ mod win32_host {
             // SAFETY: `self.hwnd` 为有效窗口。
             let d = unsafe { GetDpiForWindow(self.hwnd) } as i32;
             if d == 0 { 96 } else { d }
+        }
+
+        fn desired_dpi_scale(&self) -> u16 {
+            if self.requested_dpi_scale == AUTO_DPI_SCALE_FACTOR {
+                dpi_to_desktop_scale_factor(self.dpi() as u32)
+            } else {
+                normalize_desktop_scale_factor(self.requested_dpi_scale) as u16
+            }
+        }
+
+        fn mode_button_label(&self) -> &'static str {
+            match self.display_mode {
+                RdpDisplayMode::DynamicResolution => "动态",
+                RdpDisplayMode::FitAspect => "等比",
+                RdpDisplayMode::FixedZoom => match self.zoom_percent {
+                    50 => "50%",
+                    75 => "75%",
+                    100 => "100%",
+                    125 => "125%",
+                    150 => "150%",
+                    200 => "200%",
+                    _ => "100%",
+                },
+            }
+        }
+
+        fn dpi_button_label(&self) -> &'static str {
+            match self.requested_dpi_scale {
+                AUTO_DPI_SCALE_FACTOR => "DPI 自动",
+                100 => "DPI 100%",
+                125 => "DPI 125%",
+                150 => "DPI 150%",
+                175 => "DPI 175%",
+                200 => "DPI 200%",
+                250 => "DPI 250%",
+                300 => "DPI 300%",
+                _ => "DPI 自动",
+            }
         }
 
         fn px(&self, logical: i32) -> i32 {
@@ -1131,22 +1494,21 @@ mod win32_host {
         }
 
         fn bar_dimensions(&self, client_w: i32) -> (i32, i32) {
-            let bar_w = self.px(520).min((client_w - self.px(16)).max(self.px(260)));
-            let bar_h = self.px(34);
-            (bar_w, bar_h)
+            super::compute_connection_bar_dimensions(client_w, self.dpi())
         }
 
-        fn bar_button_rects(&self, bar_w: i32, bar_h: i32) -> [(i32, WinRect, &'static str); 5] {
+        fn bar_button_rects(&self, bar_w: i32, bar_h: i32) -> [(i32, WinRect, &'static str); 6] {
             let pad = self.px(4);
             let gap = self.px(4);
             let h_top = pad;
             let h_bot = (bar_h - pad).max(h_top + 12);
 
-            let w_disc = self.px(48);
+            let w_disc = self.px(44);
             let w_min = self.px(48);
-            let w_full = self.px(58);
-            let w_zoom = self.px(54);
-            let w_pin = self.px(44);
+            let w_full = self.px(46);
+            let w_dpi = self.px(72);
+            let w_mode = self.px(52);
+            let w_pin = self.px(48);
 
             let r_disc = WinRect {
                 left: bar_w - pad - w_disc,
@@ -1166,16 +1528,22 @@ mod win32_host {
                 right: r_min.left - gap,
                 bottom: h_bot,
             };
-            let r_zoom = WinRect {
-                left: r_full.left - gap - w_zoom,
+            let r_dpi = WinRect {
+                left: r_full.left - gap - w_dpi,
                 top: h_top,
                 right: r_full.left - gap,
                 bottom: h_bot,
             };
-            let r_pin = WinRect {
-                left: r_zoom.left - gap - w_pin,
+            let r_mode = WinRect {
+                left: r_dpi.left - gap - w_mode,
                 top: h_top,
-                right: r_zoom.left - gap,
+                right: r_dpi.left - gap,
+                bottom: h_bot,
+            };
+            let r_pin = WinRect {
+                left: r_mode.left - gap - w_pin,
+                top: h_top,
+                right: r_mode.left - gap,
                 bottom: h_bot,
             };
 
@@ -1184,21 +1552,14 @@ mod win32_host {
             } else {
                 "固定"
             };
-            let zoom_label = match self.shared.zoom_percent.load(Ordering::Acquire) {
-                0 => "适应",
-                50 => "50%",
-                75 => "75%",
-                100 => "100%",
-                125 => "125%",
-                150 => "150%",
-                200 => "200%",
-                _ => "适应",
-            };
+            let mode_label = self.mode_button_label();
+            let dpi_label = self.dpi_button_label();
             let full_label = if self.fullscreen { "还原" } else { "全屏" };
 
             [
                 (BAR_BTN_PIN, r_pin, pin_label),
-                (BAR_BTN_ZOOM, r_zoom, zoom_label),
+                (BAR_BTN_MODE, r_mode, mode_label),
+                (BAR_BTN_DPI, r_dpi, dpi_label),
                 (BAR_BTN_FULLSCREEN, r_full, full_label),
                 (BAR_BTN_MINIMIZE, r_min, "最小化"),
                 (BAR_BTN_DISCONNECT, r_disc, "断开"),
@@ -1439,6 +1800,24 @@ mod win32_host {
                     set_zoom_rc(&rc, zoom_percent);
                 }
             }
+            UiCommand::SetDisplayMode { session_id, mode } => {
+                if let Some(rc) = lookup_session_by_id(session_id) {
+                    set_display_mode_rc(&rc, mode);
+                }
+            }
+            UiCommand::SetDesktopScale {
+                session_id,
+                scale_factor,
+            } => {
+                if let Some(rc) = lookup_session_by_id(session_id) {
+                    set_desktop_scale_rc(&rc, scale_factor);
+                }
+            }
+            UiCommand::FitToWindow { session_id } => {
+                if let Some(rc) = lookup_session_by_id(session_id) {
+                    fit_to_window_rc(&rc);
+                }
+            }
             UiCommand::SetTopmost {
                 session_id,
                 topmost,
@@ -1451,10 +1830,11 @@ mod win32_host {
                 session_id,
                 visible,
             } => {
-                if let Some(rc) = lookup_session_by_id(session_id)
-                    && let Ok(mut st) = rc.try_borrow_mut()
-                {
-                    st.set_bar_visible(visible);
+                if let Some(rc) = lookup_session_by_id(session_id) {
+                    if let Ok(mut st) = rc.try_borrow_mut() {
+                        st.set_bar_visible(visible);
+                    }
+                    sync_system_menu_state(&rc);
                 }
             }
             UiCommand::ResizeDisplay {
@@ -1463,20 +1843,48 @@ mod win32_host {
                 height,
                 scale_factor,
             } => {
-                if let Some(rc) = lookup_session_by_id(session_id)
-                    && let Ok(mut st) = rc.try_borrow_mut()
-                    && let Some(ref mut host) = st.host
-                    && let Ok((nw, nh)) = host.update_session_display_settings(
-                        u32::from(width),
-                        u32::from(height),
-                        scale_factor,
-                    )
-                {
-                    *st.shared.desktop_dims.write() = (nw, nh);
-                    let _ = st.shared.event_tx.send(crate::RdpEvent::Resized {
-                        width: nw,
-                        height: nh,
-                    });
+                if let Some(rc) = lookup_session_by_id(session_id) {
+                    let updated = if let Ok(mut st) = rc.try_borrow_mut() {
+                        let resolved_scale = scale_factor.map(|s| {
+                            if s == AUTO_DPI_SCALE_FACTOR {
+                                dpi_to_desktop_scale_factor(st.dpi() as u32)
+                            } else {
+                                normalize_desktop_scale_factor(s) as u16
+                            }
+                        });
+                        if let Some(ref mut host) = st.host
+                            && let Ok((nw, nh)) = host.update_session_display_settings(
+                                u32::from(width),
+                                u32::from(height),
+                                resolved_scale,
+                            )
+                        {
+                            let new_dpi = host.desktop_scale();
+                            st.effective_dpi_scale = new_dpi;
+                            if let Some(raw_scale) = scale_factor {
+                                st.requested_dpi_scale = RdpOptions::clamp_dpi_scale(raw_scale);
+                            }
+                            *st.shared.desktop_dims.write() = (nw, nh);
+                            let _ = st.shared.event_tx.send(crate::RdpEvent::Resized {
+                                width: nw,
+                                height: nh,
+                            });
+                            let bar = st.bar_hwnd;
+                            Some(bar)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(bar_hwnd) = updated {
+                        recompute_layout_and_scaling(&rc, false, false);
+                        if bar_hwnd != 0 {
+                            unsafe {
+                                let _ = InvalidateRect(bar_hwnd, null(), 0);
+                            }
+                        }
+                    }
                 }
             }
             UiCommand::SetDarkTitlebarAll { dark } => {
@@ -1586,33 +1994,32 @@ mod win32_host {
         );
         let title_w = to_wide_null(&title);
 
-        // 确定初始窗口尺寸与位置（居中于主显示器工作区或采用显式 initial_window_pos）
+        // 确定初始窗口尺寸、全屏还原矩形与初始远端桌面分辨率（零硬编码 1280x720，严格保持宽高比）
         let monitors = enumerate_monitors();
-        let work = monitors
+        let primary = monitors
             .iter()
             .find(|m| m.is_primary)
-            .or_else(|| monitors.first())
-            .map_or(ScreenRect::new(0, 0, 1920, 1080), |m| m.work_area);
-        let (nc_w, nc_h) = standard_non_client_size();
-        let init_w = if config.options.width == 0 {
-            1280
+            .or_else(|| monitors.first());
+        let mon_bounds = primary.map_or(ScreenRect::new(0, 0, 1920, 1080), |m| m.bounds);
+        let work = primary.map_or(ScreenRect::new(0, 0, 1920, 1040), |m| m.work_area);
+        let nc = standard_non_client_size();
+        let start_fullscreen = config.options.fullscreen;
+        let auto_resolution = config.options.width == 0 || config.options.height == 0;
+
+        let (initial_win_rect, initial_desktop_dims) = compute_initial_window_geometry(
+            work,
+            mon_bounds,
+            nc,
+            config.options.width,
+            config.options.height,
+            start_fullscreen,
+            config.options.initial_window_pos,
+        );
+
+        let (create_style, create_rect) = if start_fullscreen {
+            (WS_POPUP | WS_CLIPCHILDREN, mon_bounds)
         } else {
-            i32::from(config.options.width)
-        };
-        let init_h = if config.options.height == 0 {
-            720
-        } else {
-            i32::from(config.options.height)
-        };
-        let win_w = (init_w + nc_w).clamp(480, work.width().max(480));
-        let win_h = (init_h + nc_h).clamp(320, work.height().max(320));
-        let (win_x, win_y) = if let Some(pos) = config.options.initial_window_pos {
-            (pos.x, pos.y)
-        } else {
-            (
-                work.left + (work.width() - win_w) / 2,
-                work.top + (work.height() - win_h) / 2,
-            )
+            (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, initial_win_rect)
         };
 
         // SAFETY: 创建顶层原生 RDP 宿主窗口。
@@ -1621,11 +2028,11 @@ mod win32_host {
                 0,
                 class_name.as_ptr(),
                 title_w.as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                win_x,
-                win_y,
-                win_w,
-                win_h,
+                create_style,
+                create_rect.left,
+                create_rect.top,
+                create_rect.width().max(320),
+                create_rect.height().max(240),
                 0,
                 0,
                 hinst,
@@ -1651,7 +2058,7 @@ mod win32_host {
             }
         }
         apply_dark_titlebar(hwnd, dark_titlebar);
-        install_system_menu_items(hwnd);
+        let sysmenu_installed = install_system_menu_items(hwnd);
 
         // 创建悬浮可水平拖拽 ConnectionBar 子窗口（初始隐藏）
         let bar_title = to_wide_null("OwnCore ConnectionBar");
@@ -1664,7 +2071,7 @@ mod win32_host {
                 WS_CHILD | WS_CLIPSIBLINGS,
                 0,
                 0,
-                480,
+                600,
                 34,
                 hwnd,
                 0,
@@ -1674,10 +2081,42 @@ mod win32_host {
         };
 
         let mut client_rect = WinRect::default();
-        // SAFETY: 读取初始客户区尺寸。
-        unsafe {
+        // SAFETY: 读取初始实际物理客户区尺寸与窗口 DPI。
+        let win_dpi = unsafe {
             let _ = GetClientRect(hwnd, &mut client_rect);
+            GetDpiForWindow(hwnd)
+        };
+        let cw = (client_rect.right - client_rect.left).max(1);
+        let ch = (client_rect.bottom - client_rect.top).max(1);
+
+        let mut initial_display_mode = config.options.effective_display_mode();
+        if start_fullscreen && initial_display_mode == RdpDisplayMode::FixedZoom {
+            initial_display_mode = RdpDisplayMode::FitAspect;
         }
+
+        // 计算传给 mstscax 的真实初始分辨率：
+        // - 全屏启动且自动分辨率：首帧直接采用显示器物理分辨率（偶数对齐）；
+        // - 窗口模式且自动分辨率：直接读取开窗后真实 GetClientRect 物理尺寸（偶数对齐）；
+        // - 固定分辨率：使用规范化后的目标分辨率。
+        let override_dims = if auto_resolution {
+            if start_fullscreen {
+                initial_desktop_dims
+            } else {
+                normalize_rdp_dimensions(
+                    cw.clamp(1, i32::from(u16::MAX)) as u16,
+                    ch.clamp(1, i32::from(u16::MAX)) as u16,
+                )
+            }
+        } else {
+            initial_desktop_dims
+        };
+
+        let requested_dpi_scale = RdpOptions::clamp_dpi_scale(config.options.desktop_scale_factor);
+        let initial_effective_dpi = if requested_dpi_scale == AUTO_DPI_SCALE_FACTOR {
+            dpi_to_desktop_scale_factor(win_dpi)
+        } else {
+            normalize_desktop_scale_factor(requested_dpi_scale) as u16
+        };
 
         // 构造并配置纯 Rust mstscax ActiveX 宿主
         let mut host = match MsRdpClientHost::new(hwnd, client_rect) {
@@ -1693,20 +2132,57 @@ mod win32_host {
             }
         };
 
-        let (eff_w, eff_h) =
-            match host.configure(&config, connect_host, connect_port, password, None) {
-                Ok(dims) => dims,
-                Err(err) => {
-                    host.close();
-                    if let Some(t) = tunnel.take() {
-                        t.close();
-                    }
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                    return Err(err);
+        let dynamic_supported = host.version().supports_dynamic_display();
+        let initial_smart_sizing = match initial_display_mode {
+            RdpDisplayMode::DynamicResolution => !dynamic_supported || cw < 800 || ch < 600,
+            RdpDisplayMode::FitAspect => true,
+            RdpDisplayMode::FixedZoom => false,
+        };
+
+        let (eff_w, eff_h) = match host.configure(
+            &config,
+            connect_host,
+            connect_port,
+            password,
+            MstscaxConfigureOptions {
+                override_dimensions: Some(override_dims),
+                override_desktop_scale: Some(initial_effective_dpi),
+                initial_smart_sizing,
+            },
+        ) {
+            Ok(dims) => dims,
+            Err(err) => {
+                host.close();
+                if let Some(t) = tunnel.take() {
+                    t.close();
                 }
-            };
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(err);
+            }
+        };
+
+        let applied_dpi = host.desktop_scale();
+
+        // 若初始即处于等比居中模式（FitAspect 或小窗/不支持动态分辨率回退），开窗首帧即严格按宽高比设置 SetObjectRects
+        if initial_smart_sizing {
+            let fit = compute_aspect_fit_rect(
+                ScreenRect::new(
+                    client_rect.left,
+                    client_rect.top,
+                    client_rect.right,
+                    client_rect.bottom,
+                ),
+                (eff_w, eff_h),
+            );
+            host.resize_bounds(WinRect {
+                left: fit.left,
+                top: fit.top,
+                right: fit.right,
+                bottom: fit.bottom,
+            });
+        }
 
         host.set_event_handler(move |ev| {
             enqueue_rdp_event(session_id, ev);
@@ -1725,7 +2201,19 @@ mod win32_host {
         }
 
         shared.hwnd.store(hwnd, Ordering::Release);
+        shared.fullscreen.store(start_fullscreen, Ordering::Release);
         *shared.desktop_dims.write() = (eff_w, eff_h);
+        shared.sync_display_settings(
+            DisplaySettingsState {
+                display_mode: initial_display_mode,
+                smart_sizing: initial_smart_sizing,
+                zoom_percent: if initial_smart_sizing { 0 } else { 100 },
+                requested_dpi_scale,
+                effective_dpi_scale: applied_dpi,
+                dynamic_supported,
+            },
+            true,
+        );
         shared.set_state(RdpSessionState::Connecting);
 
         let mut win_state = SessionWindowState {
@@ -1739,15 +2227,24 @@ mod win32_host {
             target_host: config.host.clone(),
             target_port: config.port,
             dark_titlebar,
-            fullscreen: false,
+            fullscreen: start_fullscreen,
             restore_rect: WinRect {
-                left: win_x,
-                top: win_y,
-                right: win_x + win_w,
-                bottom: win_y + win_h,
+                left: initial_win_rect.left,
+                top: initial_win_rect.top,
+                right: initial_win_rect.right,
+                bottom: initial_win_rect.bottom,
             },
             topmost: config.options.window_topmost,
-            dynamic_resolution: config.options.dynamic_resolution,
+            display_mode: initial_display_mode,
+            zoom_percent: 100,
+            requested_dpi_scale,
+            effective_dpi_scale: applied_dpi,
+            dynamic_supported,
+            dynamic_retry_count: 0,
+            in_size_move: false,
+            pending_fit_to_window: false,
+            pending_dpi_sync: false,
+            sysmenu_installed,
             max_reconnect_attempts: config.options.max_reconnect_attempts,
             bar_visible: false,
             bar_pinned: false,
@@ -1785,12 +2282,26 @@ mod win32_host {
             let _ = SetTimer(hwnd, TIMER_TRACK_BAR, 100, 0);
         }
 
-        if config.options.window_topmost {
+        if start_fullscreen {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    mon_bounds.left,
+                    mon_bounds.top,
+                    mon_bounds.width(),
+                    mon_bounds.height(),
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.bar_x = -1;
+                st.set_bar_visible(true);
+            }
+        } else if config.options.window_topmost {
             set_topmost_rc(&rc, true);
         }
-        if config.options.fullscreen {
-            toggle_fullscreen_rc(&rc, true);
-        }
+        sync_system_menu_state(&rc);
 
         // 尝试缓存一次 IHWindowClass 句柄（连接完成后会再次刷新）
         if let Some(ih) = find_mstscax_input_hwnd(hwnd) {
@@ -1800,23 +2311,125 @@ mod win32_host {
         Ok(hwnd)
     }
 
-    fn install_system_menu_items(hwnd: isize) {
-        // SAFETY: 为顶层窗口系统菜单插入常用快捷控制项。
+    fn install_system_menu_items(hwnd: isize) -> bool {
+        // SAFETY: 为顶层窗口系统菜单插入显示模式、DPI 与常用快捷控制项（零 Emoji）。
+        unsafe {
+            let menu = GetSystemMenu(hwnd, 0);
+            if menu == 0 {
+                return false;
+            }
+            let sep = to_wide_null("");
+            let lbl_full = to_wide_null("切换全屏 (&F)");
+            let lbl_top = to_wide_null("窗口置顶 (&T)");
+            let lbl_bar = to_wide_null("悬浮工具栏 (Ctrl+Alt+Home)");
+            let lbl_dpi = to_wide_null("切换远程 DPI 缩放");
+            let lbl_fit_now = to_wide_null("立即适配当前窗口分辨率 (&R)");
+            let lbl_mode_pixel = to_wide_null("显示模式：100% 原始像素");
+            let lbl_mode_fit = to_wide_null("显示模式：等比适应窗口");
+            let lbl_mode_dyn = to_wide_null("显示模式：动态分辨率");
+
+            let _ = InsertMenuW(menu, 0, MF_SEPARATOR, 0, sep.as_ptr());
+            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_FULLSCREEN, lbl_full.as_ptr());
+            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_TOPMOST, lbl_top.as_ptr());
+            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_TOGGLE_BAR, lbl_bar.as_ptr());
+            let _ = InsertMenuW(menu, 0, MF_SEPARATOR, 0, sep.as_ptr());
+            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_CYCLE_DPI, lbl_dpi.as_ptr());
+            let _ = InsertMenuW(
+                menu,
+                0,
+                MF_STRING,
+                SYSMENU_FIT_TO_WINDOW,
+                lbl_fit_now.as_ptr(),
+            );
+            let _ = InsertMenuW(
+                menu,
+                0,
+                MF_STRING,
+                SYSMENU_MODE_PIXEL_100,
+                lbl_mode_pixel.as_ptr(),
+            );
+            let _ = InsertMenuW(
+                menu,
+                0,
+                MF_STRING,
+                SYSMENU_MODE_FIT_ASPECT,
+                lbl_mode_fit.as_ptr(),
+            );
+            let _ = InsertMenuW(
+                menu,
+                0,
+                MF_STRING,
+                SYSMENU_MODE_DYNAMIC,
+                lbl_mode_dyn.as_ptr(),
+            );
+            true
+        }
+    }
+
+    fn sync_system_menu_state(rc: &Rc<RefCell<SessionWindowState>>) {
+        let Ok(mut st) = rc.try_borrow_mut() else {
+            return;
+        };
+        if st.hwnd == 0 {
+            return;
+        }
+        if !st.sysmenu_installed && !st.fullscreen {
+            st.sysmenu_installed = install_system_menu_items(st.hwnd);
+        }
+        if !st.sysmenu_installed {
+            return;
+        }
+        let hwnd = st.hwnd;
+        let mode = st.display_mode;
+        let zoom = st.zoom_percent;
+        let req_dpi = st.requested_dpi_scale;
+        let eff_dpi = st.effective_dpi_scale;
+        let bar_visible = st.bar_visible;
+        let topmost = st.topmost;
+        let fullscreen = st.fullscreen;
+        drop(st);
+
+        // SAFETY: 同步系统菜单勾选状态（MF_CHECKED）与当前 DPI 展示文案。
         unsafe {
             let menu = GetSystemMenu(hwnd, 0);
             if menu == 0 {
                 return;
             }
-            let sep = to_wide_null("");
-            let lbl_full = to_wide_null("切换全屏 (&F)");
-            let lbl_bar = to_wide_null("悬浮工具栏 (Ctrl+Alt+Home)");
-            let lbl_smart = to_wide_null("智能缩放 (&Z)");
-            let lbl_top = to_wide_null("窗口置顶 (&T)");
-            let _ = InsertMenuW(menu, 0, MF_SEPARATOR, 0, sep.as_ptr());
-            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_TOGGLE_BAR, lbl_bar.as_ptr());
-            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_TOPMOST, lbl_top.as_ptr());
-            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_SMARTSIZING, lbl_smart.as_ptr());
-            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_FULLSCREEN, lbl_full.as_ptr());
+            let flag = |checked: bool| -> u32 {
+                MF_BYCOMMAND | if checked { MF_CHECKED } else { MF_UNCHECKED }
+            };
+            let _ = CheckMenuItem(
+                menu,
+                SYSMENU_MODE_DYNAMIC as u32,
+                flag(mode == RdpDisplayMode::DynamicResolution),
+            );
+            let _ = CheckMenuItem(
+                menu,
+                SYSMENU_MODE_FIT_ASPECT as u32,
+                flag(mode == RdpDisplayMode::FitAspect),
+            );
+            let _ = CheckMenuItem(
+                menu,
+                SYSMENU_MODE_PIXEL_100 as u32,
+                flag(mode == RdpDisplayMode::FixedZoom && zoom == 100),
+            );
+            let _ = CheckMenuItem(menu, SYSMENU_TOGGLE_BAR as u32, flag(bar_visible));
+            let _ = CheckMenuItem(menu, SYSMENU_TOPMOST as u32, flag(topmost));
+            let _ = CheckMenuItem(menu, SYSMENU_FULLSCREEN as u32, flag(fullscreen));
+
+            let dpi_text = if req_dpi == AUTO_DPI_SCALE_FACTOR {
+                format!("切换远程 DPI 缩放（自动 {eff_dpi}%）")
+            } else {
+                format!("切换远程 DPI 缩放（{req_dpi}%）")
+            };
+            let wide_dpi = to_wide_null(&dpi_text);
+            let _ = ModifyMenuW(
+                menu,
+                SYSMENU_CYCLE_DPI as u32,
+                MF_BYCOMMAND | MF_STRING,
+                SYSMENU_CYCLE_DPI,
+                wide_dpi.as_ptr(),
+            );
         }
     }
 
@@ -1873,23 +2486,26 @@ mod win32_host {
     }
 
     fn toggle_fullscreen_rc(rc: &Rc<RefCell<SessionWindowState>>, enable: bool) {
-        let (hwnd, currently_full, restore_rect, topmost, connected) = {
+        let (hwnd, currently_full, restore_rect, topmost, mode) = {
             let st = rc.borrow();
             (
                 st.hwnd,
                 st.fullscreen,
                 st.restore_rect,
                 st.topmost,
-                st.host.as_ref().is_some_and(MsRdpClientHost::is_connected),
+                st.display_mode,
             )
         };
         if hwnd == 0 || currently_full == enable {
             return;
         }
 
-        // 全屏固定切换为 SmartSizing 适应窗口（mstscax ZoomLevel 在全屏下无效）
-        if enable && connected {
-            set_zoom_rc(rc, 0);
+        // 进入全屏时：DynamicResolution 保持动态分辨率、FitAspect 保持等比居中，仅 FixedZoom 切换为 FitAspect
+        if enable
+            && mode == RdpDisplayMode::FixedZoom
+            && let Ok(mut st) = rc.try_borrow_mut()
+        {
+            st.display_mode = RdpDisplayMode::FitAspect;
         }
 
         if enable {
@@ -1963,30 +2579,50 @@ mod win32_host {
             }
         }
 
-        sync_activex_rect_and_schedule_resize(rc);
+        recompute_layout_and_scaling(rc, true, true);
+    }
+
+    fn set_display_mode_rc(rc: &Rc<RefCell<SessionWindowState>>, mode: RdpDisplayMode) {
+        if mode == RdpDisplayMode::FixedZoom && rc.borrow().fullscreen {
+            toggle_fullscreen_rc(rc, false);
+        }
+        let hwnd = {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return;
+            };
+            st.display_mode = mode;
+            st.dynamic_retry_count = 0;
+            st.pending_fit_to_window = false;
+            match mode {
+                RdpDisplayMode::DynamicResolution => {
+                    st.dynamic_supported = st
+                        .host
+                        .as_ref()
+                        .is_none_or(|h| h.version().supports_dynamic_display());
+                }
+                RdpDisplayMode::FitAspect => {}
+                RdpDisplayMode::FixedZoom => {
+                    if !super::is_valid_zoom_level(st.zoom_percent) || st.zoom_percent == 0 {
+                        st.zoom_percent = 100;
+                    }
+                }
+            }
+            st.hwnd
+        };
+        if mode != RdpDisplayMode::DynamicResolution && hwnd != 0 {
+            // SAFETY: 切入非动态分辨率模式立即取消挂起的动态调整定时器。
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_DYNAMIC_RESIZE);
+            }
+        }
+        recompute_layout_and_scaling(rc, mode == RdpDisplayMode::DynamicResolution, true);
     }
 
     fn set_smart_sizing_rc(rc: &Rc<RefCell<SessionWindowState>>, enabled: bool) {
-        if let Ok(mut st) = rc.try_borrow_mut() {
-            if let Some(ref mut host) = st.host
-                && let Err(err) = host.set_smart_sizing(enabled)
-            {
-                warn!(session_id = %st.session_id, error = %err, "切换 SmartSizing 失败");
-                return;
-            }
-            let zoom = if enabled { 0 } else { 100 };
-            st.shared.smart_sizing.store(enabled, Ordering::Release);
-            st.shared.zoom_percent.store(zoom, Ordering::Release);
-            let _ = st.shared.event_tx.send(crate::RdpEvent::ZoomChanged {
-                smart_sizing: enabled,
-                zoom_percent: zoom,
-            });
-            if st.bar_hwnd != 0 {
-                // SAFETY: 刷新工具栏倍率按钮标签。
-                unsafe {
-                    let _ = InvalidateRect(st.bar_hwnd, null(), 0);
-                }
-            }
+        if enabled {
+            set_display_mode_rc(rc, RdpDisplayMode::FitAspect);
+        } else {
+            set_zoom_rc(rc, 100);
         }
     }
 
@@ -1994,30 +2630,165 @@ mod win32_host {
         if !super::is_valid_zoom_level(zoom_percent) {
             return;
         }
+        if zoom_percent == 0 {
+            set_display_mode_rc(rc, RdpDisplayMode::FitAspect);
+            return;
+        }
         // 选择固定倍率时先退出全屏
-        if zoom_percent != 0 && rc.borrow().fullscreen {
+        if rc.borrow().fullscreen {
             toggle_fullscreen_rc(rc, false);
         }
-        if let Ok(mut st) = rc.try_borrow_mut() {
-            if let Some(ref mut host) = st.host
-                && let Err(err) = host.set_zoom(zoom_percent)
-            {
-                warn!(session_id = %st.session_id, error = %err, "设置画布缩放倍率失败");
+        let hwnd = {
+            let Ok(mut st) = rc.try_borrow_mut() else {
                 return;
+            };
+            st.display_mode = RdpDisplayMode::FixedZoom;
+            st.zoom_percent = zoom_percent;
+            st.dynamic_retry_count = 0;
+            st.pending_fit_to_window = false;
+            st.hwnd
+        };
+        if hwnd != 0 {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_DYNAMIC_RESIZE);
             }
-            let smart = zoom_percent == 0;
-            st.shared.smart_sizing.store(smart, Ordering::Release);
-            st.shared
-                .zoom_percent
-                .store(zoom_percent, Ordering::Release);
-            let _ = st.shared.event_tx.send(crate::RdpEvent::ZoomChanged {
-                smart_sizing: smart,
-                zoom_percent,
-            });
-            if st.bar_hwnd != 0 {
-                unsafe {
-                    let _ = InvalidateRect(st.bar_hwnd, null(), 0);
+        }
+        recompute_layout_and_scaling(rc, false, false);
+    }
+
+    fn set_desktop_scale_rc(rc: &Rc<RefCell<SessionWindowState>>, raw_scale: u16) {
+        let clamped = RdpOptions::clamp_dpi_scale(raw_scale);
+        let (hwnd, bar_hwnd, need_timer, mode) = {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return;
+            };
+            st.requested_dpi_scale = clamped;
+            let desired = st.desired_dpi_scale();
+            let connected = st.host.as_ref().is_some_and(MsRdpClientHost::is_connected);
+            let supports = st
+                .host
+                .as_ref()
+                .is_some_and(|h| h.version().supports_dynamic_display());
+            if supports {
+                st.dynamic_supported = true;
+            }
+            let need = connected && st.dynamic_supported && desired != st.effective_dpi_scale;
+            if need {
+                st.dynamic_retry_count = 0;
+                if st.display_mode != RdpDisplayMode::DynamicResolution {
+                    st.pending_dpi_sync = true;
                 }
+            } else if !connected {
+                st.effective_dpi_scale = desired;
+            }
+            let eff_smart = st.shared.smart_sizing.load(Ordering::Acquire);
+            let eff_zoom = st.shared.zoom_percent.load(Ordering::Acquire);
+            st.shared.sync_display_settings(
+                DisplaySettingsState {
+                    display_mode: st.display_mode,
+                    smart_sizing: eff_smart,
+                    zoom_percent: eff_zoom,
+                    requested_dpi_scale: st.requested_dpi_scale,
+                    effective_dpi_scale: st.effective_dpi_scale,
+                    dynamic_supported: st.dynamic_supported,
+                },
+                true,
+            );
+            (st.hwnd, st.bar_hwnd, need, st.display_mode)
+        };
+
+        if need_timer && hwnd != 0 {
+            if mode == RdpDisplayMode::DynamicResolution {
+                recompute_layout_and_scaling(rc, true, true);
+            } else {
+                // FitAspect / FixedZoom 下仅更新远程 DPI，严格保持远端桌面分辨率不变
+                unsafe {
+                    let _ = SetTimer(hwnd, TIMER_DYNAMIC_RESIZE, 50, 0);
+                }
+            }
+        }
+        if bar_hwnd != 0 {
+            unsafe {
+                let _ = InvalidateRect(bar_hwnd, null(), 0);
+            }
+        }
+        sync_system_menu_state(rc);
+    }
+
+    fn fit_to_window_rc(rc: &Rc<RefCell<SessionWindowState>>) {
+        let (hwnd, connected, supports) = {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return;
+            };
+            let conn = st.host.as_ref().is_some_and(MsRdpClientHost::is_connected);
+            let sup = st
+                .host
+                .as_ref()
+                .is_some_and(|h| h.version().supports_dynamic_display());
+            if conn && sup {
+                st.dynamic_supported = true;
+                st.dynamic_retry_count = 0;
+                st.pending_fit_to_window = true;
+            }
+            (st.hwnd, conn, sup)
+        };
+        if !connected || !supports || hwnd == 0 {
+            recompute_layout_and_scaling(rc, false, false);
+            return;
+        }
+        execute_dynamic_display_update(rc);
+    }
+
+    fn handle_dpi_changed_rc(rc: &Rc<RefCell<SessionWindowState>>, msg_dpi: u32) {
+        let (hwnd, bar_hwnd, mode, auto_dpi, in_drag, need_dpi_only) = {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return;
+            };
+            let actual_dpi = if msg_dpi != 0 {
+                msg_dpi
+            } else {
+                st.dpi() as u32
+            };
+            let auto = st.requested_dpi_scale == AUTO_DPI_SCALE_FACTOR;
+            let desired = if auto {
+                dpi_to_desktop_scale_factor(actual_dpi)
+            } else {
+                normalize_desktop_scale_factor(st.requested_dpi_scale) as u16
+            };
+            let connected = st.host.as_ref().is_some_and(MsRdpClientHost::is_connected);
+            let dpi_only = auto
+                && st.display_mode != RdpDisplayMode::DynamicResolution
+                && connected
+                && st.dynamic_supported
+                && desired != st.effective_dpi_scale;
+            if dpi_only {
+                st.pending_dpi_sync = true;
+                st.dynamic_retry_count = 0;
+            }
+            (
+                st.hwnd,
+                st.bar_hwnd,
+                st.display_mode,
+                auto,
+                st.in_size_move,
+                dpi_only,
+            )
+        };
+
+        recompute_layout_and_scaling(
+            rc,
+            mode == RdpDisplayMode::DynamicResolution,
+            auto_dpi || mode == RdpDisplayMode::DynamicResolution,
+        );
+
+        if need_dpi_only && !in_drag && hwnd != 0 {
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_DYNAMIC_RESIZE, 50, 0);
+            }
+        }
+        if bar_hwnd != 0 {
+            unsafe {
+                let _ = InvalidateRect(bar_hwnd, null(), 0);
             }
         }
     }
@@ -2048,38 +2819,355 @@ mod win32_host {
                 );
             }
         }
+        sync_system_menu_state(rc);
     }
 
-    fn sync_activex_rect_and_schedule_resize(rc: &Rc<RefCell<SessionWindowState>>) {
-        let (hwnd, dynamic, connected) = {
-            let st = rc.borrow();
-            (
-                st.hwnd,
-                st.dynamic_resolution,
-                st.host.as_ref().is_some_and(MsRdpClientHost::is_connected),
-            )
-        };
+    /// 三态互斥显示与缩放核心协调器：
+    /// - `DynamicResolution`（且支持动态分辨率且窗口 `>= 800x600`）：关闭 `SmartSizing`（1:1 锐利）、
+    ///   `SetObjectRects` 铺满客户区，按需调度防抖 `TIMER_DYNAMIC_RESIZE`；
+    /// - `FitAspect`（或 `DynamicResolution` 下小窗 `< 800x600` / 不支持动态分辨率）：开启 `SmartSizing`、
+    ///   通过 `compute_aspect_fit_rect` 等比居中裁切 `SetObjectRects` 并刷新深色背景，绝不调度动态分辨率定时器；
+    /// - `FixedZoom`：退出全屏、关闭 `SmartSizing`、写入 `ZoomLevel = zoom_percent`、`SetObjectRects` 铺满客户区，
+    ///   绝不调度动态分辨率定时器。
+    fn recompute_layout_and_scaling(
+        rc: &Rc<RefCell<SessionWindowState>>,
+        schedule_dynamic: bool,
+        fast_delay: bool,
+    ) {
+        // FixedZoom 模式下保证不处于无边框全屏状态
+        {
+            let Ok(st) = rc.try_borrow() else {
+                return;
+            };
+            if st.display_mode == RdpDisplayMode::FixedZoom && st.fullscreen {
+                drop(st);
+                toggle_fullscreen_rc(rc, false);
+                return;
+            }
+        }
+
+        let hwnd = rc.borrow().hwnd;
         if hwnd == 0 {
             return;
         }
         let mut client = WinRect::default();
-        // SAFETY: 读取宿主客户区大小同步 ActiveX 控件。
+        // SAFETY: 读取宿主窗口实际物理客户区矩形。
         unsafe {
             let _ = GetClientRect(hwnd, &mut client);
         }
-        if let Ok(mut st) = rc.try_borrow_mut() {
-            if let Some(ref mut host) = st.host {
-                host.resize_bounds(client);
-            }
+        let cw = (client.right - client.left).max(0);
+        let ch = (client.bottom - client.top).max(0);
+        if cw == 0 || ch == 0 {
+            return;
+        }
+
+        enum TimerAction {
+            Keep,
+            Kill,
+            Start(u32),
+        }
+
+        let (timer_action, need_invalidate_bg, bar_hwnd) = {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return;
+            };
+            let session_id = st.session_id;
+            let connected = st.host.as_ref().is_some_and(MsRdpClientHost::is_connected);
+            let (dw, dh) = *st.shared.desktop_dims.read();
+            let desired_dpi = st.desired_dpi_scale();
+            let client_sr = ScreenRect::new(client.left, client.top, client.right, client.bottom);
+
+            let (eff_smart, eff_zoom, timer_act, invalidate_bg) = match st.display_mode {
+                RdpDisplayMode::DynamicResolution
+                    if st.dynamic_supported && cw >= 800 && ch >= 600 =>
+                {
+                    if let Some(ref mut host) = st.host {
+                        let need_disable_smart = host.is_smart_sizing()
+                            || (connected
+                                && (host.zoom_percent() != 100 || host.needs_zoom_sync()));
+                        if need_disable_smart && let Err(err) = host.set_smart_sizing(false) {
+                            warn!(
+                                session_id = %session_id,
+                                error = %err,
+                                "动态分辨率模式关闭 SmartSizing 失败"
+                            );
+                        }
+                        host.resize_bounds(client);
+                    }
+                    let (target_w, target_h) = normalize_rdp_dimensions(
+                        cw.clamp(800, 8192) as u16,
+                        ch.clamp(600, 8192) as u16,
+                    );
+                    let need_update =
+                        (target_w, target_h) != (dw, dh) || st.effective_dpi_scale != desired_dpi;
+                    let act = if schedule_dynamic && connected && !st.in_size_move && need_update {
+                        TimerAction::Start(if fast_delay { 50 } else { 250 })
+                    } else if st.in_size_move {
+                        TimerAction::Kill
+                    } else {
+                        TimerAction::Keep
+                    };
+                    (false, 100u16, act, false)
+                }
+                RdpDisplayMode::FitAspect | RdpDisplayMode::DynamicResolution => {
+                    if let Some(ref mut host) = st.host {
+                        if (!host.is_smart_sizing() || (connected && host.needs_zoom_sync()))
+                            && let Err(err) = host.set_smart_sizing(true)
+                        {
+                            warn!(
+                                session_id = %session_id,
+                                error = %err,
+                                "等比适应模式开启 SmartSizing 失败"
+                            );
+                        }
+                        let fit = compute_aspect_fit_rect(client_sr, (dw, dh));
+                        host.resize_bounds(WinRect {
+                            left: fit.left,
+                            top: fit.top,
+                            right: fit.right,
+                            bottom: fit.bottom,
+                        });
+                    }
+                    let act = if !st.pending_dpi_sync && !st.pending_fit_to_window {
+                        TimerAction::Kill
+                    } else {
+                        TimerAction::Keep
+                    };
+                    (true, 0u16, act, true)
+                }
+                RdpDisplayMode::FixedZoom => {
+                    let zoom =
+                        if super::is_valid_zoom_level(st.zoom_percent) && st.zoom_percent != 0 {
+                            st.zoom_percent
+                        } else {
+                            100
+                        };
+                    st.zoom_percent = zoom;
+                    if let Some(ref mut host) = st.host {
+                        if (host.is_smart_sizing()
+                            || host.zoom_percent() != zoom
+                            || (connected && host.needs_zoom_sync()))
+                            && let Err(err) = host.set_zoom(zoom)
+                        {
+                            warn!(
+                                session_id = %session_id,
+                                zoom_percent = zoom,
+                                error = %err,
+                                "固定倍率模式设置 ZoomLevel 失败"
+                            );
+                        }
+                        host.resize_bounds(client);
+                    }
+                    let act = if !st.pending_dpi_sync && !st.pending_fit_to_window {
+                        TimerAction::Kill
+                    } else {
+                        TimerAction::Keep
+                    };
+                    (false, zoom, act, false)
+                }
+            };
+
+            st.shared.sync_display_settings(
+                DisplaySettingsState {
+                    display_mode: st.display_mode,
+                    smart_sizing: eff_smart,
+                    zoom_percent: eff_zoom,
+                    requested_dpi_scale: st.requested_dpi_scale,
+                    effective_dpi_scale: st.effective_dpi_scale,
+                    dynamic_supported: st.dynamic_supported,
+                },
+                false,
+            );
             if st.bar_visible {
                 st.layout_bar();
             }
+            (timer_act, invalidate_bg, st.bar_hwnd)
+        };
+
+        match timer_action {
+            TimerAction::Start(delay_ms) => unsafe {
+                let _ = SetTimer(hwnd, TIMER_DYNAMIC_RESIZE, delay_ms, 0);
+            },
+            TimerAction::Kill => unsafe {
+                let _ = KillTimer(hwnd, TIMER_DYNAMIC_RESIZE);
+            },
+            TimerAction::Keep => {}
         }
-        if dynamic && connected {
-            // 300ms 防抖动态分辨率定时器
-            // SAFETY: 重置同 ID 定时器实现防抖。
+
+        if need_invalidate_bg {
             unsafe {
-                let _ = SetTimer(hwnd, TIMER_DYNAMIC_RESIZE, 300, 0);
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        if bar_hwnd != 0 {
+            unsafe {
+                let _ = InvalidateRect(bar_hwnd, null(), 0);
+            }
+        }
+        sync_system_menu_state(rc);
+    }
+
+    /// 执行动态分辨率 / 远程 DPI 同步（遇 `E_UNEXPECTED` 退避重试 3 次：500ms -> 1000ms -> 1800ms；
+    /// 重试耗尽或远端不支持时置 `dynamic_supported = false` 并立即回退至 `FitAspect` 等比居中）。
+    fn execute_dynamic_display_update(rc: &Rc<RefCell<SessionWindowState>>) {
+        let hwnd = rc.borrow().hwnd;
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_DYNAMIC_RESIZE);
+        }
+
+        let mut client = WinRect::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client);
+        }
+        let cw = (client.right - client.left).max(0) as u32;
+        let ch = (client.bottom - client.top).max(0) as u32;
+
+        enum Outcome {
+            Applied { bar_hwnd: isize },
+            RetryAfter(u32),
+            FallbackUnsupported { bar_hwnd: isize },
+        }
+
+        let outcome = {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return;
+            };
+            if st.in_size_move {
+                return;
+            }
+            let connected = st.host.as_ref().is_some_and(MsRdpClientHost::is_connected);
+            if !connected {
+                st.pending_fit_to_window = false;
+                st.pending_dpi_sync = false;
+                return;
+            }
+
+            let is_dynamic_mode =
+                st.display_mode == RdpDisplayMode::DynamicResolution && st.dynamic_supported;
+            if !is_dynamic_mode && !st.pending_fit_to_window && !st.pending_dpi_sync {
+                return;
+            }
+
+            let (cur_dw, cur_dh) = *st.shared.desktop_dims.read();
+            let target_dpi = st.desired_dpi_scale();
+
+            let (target_w, target_h) = if st.pending_fit_to_window {
+                if cw == 0 || ch == 0 {
+                    st.pending_fit_to_window = false;
+                    return;
+                }
+                let (nw, nh) = normalize_rdp_dimensions(
+                    cw.clamp(800, 8192) as u16,
+                    ch.clamp(600, 8192) as u16,
+                );
+                (u32::from(nw), u32::from(nh))
+            } else if is_dynamic_mode {
+                if cw < 800 || ch < 600 {
+                    return;
+                }
+                (cw, ch)
+            } else {
+                // FitAspect / FixedZoom 下仅同步远程 DPI，严格保持远端分辨率不变
+                (u32::from(cur_dw), u32::from(cur_dh))
+            };
+
+            let res = match st.host.as_mut() {
+                Some(host) => {
+                    host.update_session_display_settings(target_w, target_h, Some(target_dpi))
+                }
+                None => return,
+            };
+
+            match res {
+                Ok((nw, nh)) => {
+                    st.dynamic_retry_count = 0;
+                    st.pending_fit_to_window = false;
+                    st.pending_dpi_sync = false;
+                    if let Some(ref host) = st.host {
+                        st.effective_dpi_scale = host.desktop_scale();
+                    }
+                    let size_changed = (nw, nh) != (cur_dw, cur_dh);
+                    *st.shared.desktop_dims.write() = (nw, nh);
+                    if size_changed {
+                        let _ = st.shared.event_tx.send(crate::RdpEvent::Resized {
+                            width: nw,
+                            height: nh,
+                        });
+                    }
+                    let eff_smart = st.shared.smart_sizing.load(Ordering::Acquire);
+                    let eff_zoom = st.shared.zoom_percent.load(Ordering::Acquire);
+                    st.shared.sync_display_settings(
+                        DisplaySettingsState {
+                            display_mode: st.display_mode,
+                            smart_sizing: eff_smart,
+                            zoom_percent: eff_zoom,
+                            requested_dpi_scale: st.requested_dpi_scale,
+                            effective_dpi_scale: st.effective_dpi_scale,
+                            dynamic_supported: st.dynamic_supported,
+                        },
+                        false,
+                    );
+                    Outcome::Applied {
+                        bar_hwnd: st.bar_hwnd,
+                    }
+                }
+                Err(RdpError::DisplayUpdatePending { .. }) => {
+                    let idx = usize::from(st.dynamic_retry_count);
+                    if idx < DYNAMIC_RETRY_DELAYS_MS.len() {
+                        let delay = DYNAMIC_RETRY_DELAYS_MS[idx];
+                        st.dynamic_retry_count += 1;
+                        Outcome::RetryAfter(delay)
+                    } else {
+                        warn!(
+                            session_id = %st.session_id,
+                            "UpdateSessionDisplaySettings 连续返回 E_UNEXPECTED 达重试上限，回退至等比适应模式"
+                        );
+                        st.dynamic_retry_count = 0;
+                        st.pending_fit_to_window = false;
+                        st.pending_dpi_sync = false;
+                        st.dynamic_supported = false;
+                        if st.display_mode == RdpDisplayMode::DynamicResolution {
+                            st.display_mode = RdpDisplayMode::FitAspect;
+                        }
+                        Outcome::FallbackUnsupported {
+                            bar_hwnd: st.bar_hwnd,
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        session_id = %st.session_id,
+                        error = %err,
+                        "UpdateSessionDisplaySettings 不支持或调用失败，回退至等比适应模式"
+                    );
+                    st.dynamic_retry_count = 0;
+                    st.pending_fit_to_window = false;
+                    st.pending_dpi_sync = false;
+                    st.dynamic_supported = false;
+                    if st.display_mode == RdpDisplayMode::DynamicResolution {
+                        st.display_mode = RdpDisplayMode::FitAspect;
+                    }
+                    Outcome::FallbackUnsupported {
+                        bar_hwnd: st.bar_hwnd,
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            Outcome::RetryAfter(delay_ms) => unsafe {
+                let _ = SetTimer(hwnd, TIMER_DYNAMIC_RESIZE, delay_ms, 0);
+            },
+            Outcome::Applied { bar_hwnd } | Outcome::FallbackUnsupported { bar_hwnd } => {
+                recompute_layout_and_scaling(rc, false, false);
+                if bar_hwnd != 0 {
+                    unsafe {
+                        let _ = InvalidateRect(bar_hwnd, null(), 0);
+                    }
+                }
             }
         }
     }
@@ -2106,14 +3194,16 @@ mod win32_host {
                 }
             }
             MstscaxEvent::LoginComplete => {
-                let (hwnd, want_zoom, dynamic) = {
+                {
                     let mut st = rc.borrow_mut();
                     st.disconnected_overlay = false;
                     st.status_text = "已连接".to_owned();
+                    st.dynamic_retry_count = 0;
                     if let Some(ref mut host) = st.host {
                         host.set_connected(true);
                         // 登录完成瞬间再次清空控件内残留密码
                         host.clear_password();
+                        st.effective_dpi_scale = host.desktop_scale();
                     }
                     let (w, h) = *st.shared.desktop_dims.read();
                     st.shared.set_state(RdpSessionState::Connected {
@@ -2123,33 +3213,32 @@ mod win32_host {
                     if let Some(ih) = find_mstscax_input_hwnd(st.hwnd) {
                         st.shared.ih_hwnd.store(ih, Ordering::Release);
                     }
-                    let z = if st.fullscreen {
-                        0
-                    } else {
-                        st.shared.zoom_percent.load(Ordering::Acquire)
-                    };
-                    (st.hwnd, z, st.dynamic_resolution)
-                };
-                set_zoom_rc(&rc, want_zoom);
-                if dynamic && hwnd != 0 {
-                    // 登录后 300ms 防抖同步窗口实际像素分辨率
-                    unsafe {
-                        let _ = SetTimer(hwnd, TIMER_DYNAMIC_RESIZE, 300, 0);
-                    }
                 }
+                recompute_layout_and_scaling(&rc, true, false);
             }
             MstscaxEvent::RemoteDesktopSizeChange { width, height } => {
-                if width > 0
-                    && height > 0
-                    && let Ok(st) = rc.try_borrow()
-                {
-                    *st.shared.desktop_dims.write() = (width, height);
-                    st.shared
-                        .set_state(RdpSessionState::Connected { width, height });
-                    let _ = st
-                        .shared
-                        .event_tx
-                        .send(crate::RdpEvent::Resized { width, height });
+                if width > 0 && height > 0 {
+                    let bar_hwnd = if let Ok(mut st) = rc.try_borrow_mut() {
+                        if let Some(ref mut host) = st.host {
+                            host.sync_remote_desktop_size(u32::from(width), u32::from(height));
+                        }
+                        *st.shared.desktop_dims.write() = (width, height);
+                        st.shared
+                            .set_state(RdpSessionState::Connected { width, height });
+                        let _ = st
+                            .shared
+                            .event_tx
+                            .send(crate::RdpEvent::Resized { width, height });
+                        st.bar_hwnd
+                    } else {
+                        0
+                    };
+                    recompute_layout_and_scaling(&rc, false, false);
+                    if bar_hwnd != 0 {
+                        unsafe {
+                            let _ = InvalidateRect(bar_hwnd, null(), 0);
+                        }
+                    }
                 }
             }
             MstscaxEvent::RequestGoFullScreen | MstscaxEvent::EnterFullScreenMode => {
@@ -2180,13 +3269,19 @@ mod win32_host {
             MstscaxEvent::AutoReconnected => {
                 if let Ok(mut st) = rc.try_borrow_mut() {
                     st.disconnected_overlay = false;
+                    st.dynamic_retry_count = 0;
                     st.status_text = "已自动重新连接".to_owned();
+                    if let Some(ref mut host) = st.host {
+                        host.set_connected(true);
+                        host.invalidate_zoom_sync();
+                    }
                     let (w, h) = *st.shared.desktop_dims.read();
                     st.shared.set_state(RdpSessionState::Connected {
                         width: w,
                         height: h,
                     });
                 }
+                recompute_layout_and_scaling(&rc, true, false);
             }
             MstscaxEvent::Disconnected { reason_code } => {
                 stop_broadcast_if_master(session_id, "群控主控会话已断开，已自动停止群控");
@@ -2367,7 +3462,13 @@ mod win32_host {
                     )
                 };
 
-            gdi_fill_rect(hdc, client, bg);
+            // 活跃 RDP 画面底衬统一使用纯深色（#09090B），确保等比 Letterbox/Pillarbox 留白视觉纯粹
+            let canvas_bg = if !st.disconnected_overlay && st.host.is_some() {
+                0x000B_0909
+            } else {
+                bg
+            };
+            gdi_fill_rect(hdc, client, canvas_bg);
 
             if st.disconnected_overlay || st.host.is_none() {
                 let card_w = st.px(440).min((w - st.px(32)).max(st.px(240)));
@@ -2533,6 +3634,8 @@ mod win32_host {
             let btns = st.bar_button_rects(w, h);
             let title_right = btns[0].1.left - st.px(6);
             if title_right > st.px(24) {
+                let (dw, dh) = *st.shared.desktop_dims.read();
+                let left_text = format!("{}  {}x{}", st.display_name, dw, dh);
                 let title_rect = WinRect {
                     left: st.px(12),
                     top: 0,
@@ -2541,7 +3644,7 @@ mod win32_host {
                 };
                 gdi_draw_text(
                     target_dc,
-                    &st.display_name,
+                    &left_text,
                     title_rect,
                     st.font_bold,
                     text_primary,
@@ -2646,9 +3749,33 @@ mod win32_host {
                         }
                         None
                     }
+                    WM_ENTERSIZEMOVE => {
+                        if let Ok(mut st) = rc.try_borrow_mut() {
+                            st.in_size_move = true;
+                        }
+                        unsafe {
+                            let _ = KillTimer(hwnd, TIMER_DYNAMIC_RESIZE);
+                        }
+                        Some(0)
+                    }
+                    WM_EXITSIZEMOVE => {
+                        let need_pending_timer = if let Ok(mut st) = rc.try_borrow_mut() {
+                            st.in_size_move = false;
+                            st.pending_dpi_sync || st.pending_fit_to_window
+                        } else {
+                            false
+                        };
+                        recompute_layout_and_scaling(&rc, true, true);
+                        if need_pending_timer {
+                            unsafe {
+                                let _ = SetTimer(hwnd, TIMER_DYNAMIC_RESIZE, 50, 0);
+                            }
+                        }
+                        Some(0)
+                    }
                     WM_SIZE => {
                         if w_param != SIZE_MINIMIZED {
-                            sync_activex_rect_and_schedule_resize(&rc);
+                            recompute_layout_and_scaling(&rc, true, false);
                             unsafe {
                                 let _ = InvalidateRect(hwnd, null(), 0);
                             }
@@ -2668,10 +3795,12 @@ mod win32_host {
                         Some(0)
                     }
                     WM_DPICHANGED => {
+                        let msg_dpi = (w_param & 0xFFFF) as u32;
+                        let is_fullscreen = rc.borrow().fullscreen;
                         if let Ok(mut st) = rc.try_borrow_mut() {
                             st.rebuild_fonts();
                         }
-                        if l_param != 0 {
+                        if !is_fullscreen && l_param != 0 {
                             // SAFETY: `l_param` 指向建议新窗口矩形。
                             let suggested = unsafe { *(l_param as *const WinRect) };
                             unsafe {
@@ -2686,39 +3815,20 @@ mod win32_host {
                                 );
                             }
                         }
-                        sync_activex_rect_and_schedule_resize(&rc);
+                        handle_dpi_changed_rc(&rc, msg_dpi);
                         Some(0)
                     }
                     WM_TIMER => {
                         if w_param == TIMER_DYNAMIC_RESIZE {
-                            unsafe {
-                                let _ = KillTimer(hwnd, TIMER_DYNAMIC_RESIZE);
-                            }
-                            let mut client = WinRect::default();
-                            unsafe {
-                                let _ = GetClientRect(hwnd, &mut client);
-                            }
-                            let w = (client.right - client.left).max(0) as u32;
-                            let h = (client.bottom - client.top).max(0) as u32;
-                            if w >= 800
-                                && h >= 600
-                                && let Ok(mut st) = rc.try_borrow_mut()
-                                && st.dynamic_resolution
-                                && let Some(ref mut host) = st.host
-                                && host.is_connected()
-                                && let Ok((nw, nh)) =
-                                    host.update_session_display_settings(w, h, None)
-                            {
-                                *st.shared.desktop_dims.write() = (nw, nh);
-                                let _ = st.shared.event_tx.send(crate::RdpEvent::Resized {
-                                    width: nw,
-                                    height: nh,
-                                });
-                            }
+                            execute_dynamic_display_update(&rc);
                         } else if w_param == TIMER_TRACK_BAR {
                             track_connection_bar(&rc);
                         }
                         Some(0)
+                    }
+                    WM_INITMENUPOPUP => {
+                        sync_system_menu_state(&rc);
+                        None
                     }
                     WM_SYSCOMMAND => {
                         let cmd = w_param & 0xFFF0;
@@ -2728,9 +3838,26 @@ mod win32_host {
                                 toggle_fullscreen_rc(&rc, next);
                                 Some(0)
                             }
-                            SYSMENU_SMARTSIZING => {
-                                let next = !rc.borrow().shared.smart_sizing.load(Ordering::Acquire);
-                                set_smart_sizing_rc(&rc, next);
+                            SYSMENU_MODE_DYNAMIC => {
+                                set_display_mode_rc(&rc, RdpDisplayMode::DynamicResolution);
+                                Some(0)
+                            }
+                            SYSMENU_MODE_FIT_ASPECT => {
+                                set_display_mode_rc(&rc, RdpDisplayMode::FitAspect);
+                                Some(0)
+                            }
+                            SYSMENU_MODE_PIXEL_100 => {
+                                set_zoom_rc(&rc, 100);
+                                Some(0)
+                            }
+                            SYSMENU_FIT_TO_WINDOW => {
+                                fit_to_window_rc(&rc);
+                                Some(0)
+                            }
+                            SYSMENU_CYCLE_DPI => {
+                                let cur = rc.borrow().requested_dpi_scale;
+                                let next = next_dpi_cycle_step(cur);
+                                set_desktop_scale_rc(&rc, next);
                                 Some(0)
                             }
                             SYSMENU_TOPMOST => {
@@ -2743,6 +3870,7 @@ mod win32_host {
                                     let next = !st.bar_visible;
                                     st.set_bar_visible(next);
                                 }
+                                sync_system_menu_state(&rc);
                                 Some(0)
                             }
                             _ => None,
@@ -2898,15 +4026,29 @@ mod win32_host {
                                     }
                                 }
                             }
-                            BAR_BTN_ZOOM => {
-                                let cur = rc.borrow().shared.zoom_percent.load(Ordering::Acquire);
-                                let pos = ALLOWED_ZOOM_LEVELS
-                                    .iter()
-                                    .position(|&z| z == cur)
-                                    .unwrap_or(0);
-                                let next =
-                                    ALLOWED_ZOOM_LEVELS[(pos + 1) % ALLOWED_ZOOM_LEVELS.len()];
-                                set_zoom_rc(&rc, next);
+                            BAR_BTN_MODE => {
+                                let (cur_mode, cur_zoom) = {
+                                    let st = rc.borrow();
+                                    (st.display_mode, st.zoom_percent)
+                                };
+                                let (next_mode, next_zoom) =
+                                    next_mode_cycle_step(cur_mode, cur_zoom);
+                                match next_mode {
+                                    RdpDisplayMode::DynamicResolution => {
+                                        set_display_mode_rc(&rc, RdpDisplayMode::DynamicResolution);
+                                    }
+                                    RdpDisplayMode::FitAspect => {
+                                        set_display_mode_rc(&rc, RdpDisplayMode::FitAspect);
+                                    }
+                                    RdpDisplayMode::FixedZoom => {
+                                        set_zoom_rc(&rc, next_zoom);
+                                    }
+                                }
+                            }
+                            BAR_BTN_DPI => {
+                                let cur = rc.borrow().requested_dpi_scale;
+                                let next = next_dpi_cycle_step(cur);
+                                set_desktop_scale_rc(&rc, next);
                             }
                             BAR_BTN_FULLSCREEN => {
                                 let next = !rc.borrow().fullscreen;
@@ -3417,11 +4559,18 @@ mod win32_host {
                 && key_down(VK_CONTROL)
                 && key_down(VK_MENU)
                 && let Some(rc) = find_owner_session_for_msg_hwnd(msg.hwnd)
-                && let Ok(mut st) = rc.try_borrow_mut()
             {
-                let next = !st.bar_visible;
-                st.set_bar_visible(next);
-                continue;
+                let toggled = if let Ok(mut st) = rc.try_borrow_mut() {
+                    let next = !st.bar_visible;
+                    st.set_bar_visible(next);
+                    true
+                } else {
+                    false
+                };
+                if toggled {
+                    sync_system_menu_state(&rc);
+                    continue;
+                }
             }
 
             // 2. Ctrl+Alt+Pause 熔断 + 群控主控窗口原生输入实时广播
@@ -3754,6 +4903,62 @@ impl RdpBackend for MstscaxBackend {
         }
     }
 
+    fn set_display_mode(&self, mode: RdpDisplayMode) -> Result<(), RdpError> {
+        #[cfg(windows)]
+        {
+            let shared = self.current_shared();
+            if shared.hwnd.load(Ordering::Acquire) == 0 {
+                return Err(RdpError::NotConnected);
+            }
+            self.ui.post(win32_host::UiCommand::SetDisplayMode {
+                session_id: shared.session_id,
+                mode,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = mode;
+            Err(RdpError::UnsupportedPlatform)
+        }
+    }
+
+    fn set_desktop_scale(&self, scale_factor: u16) -> Result<(), RdpError> {
+        let clamped = RdpOptions::clamp_dpi_scale(scale_factor);
+        #[cfg(windows)]
+        {
+            let shared = self.current_shared();
+            if shared.hwnd.load(Ordering::Acquire) == 0 {
+                return Err(RdpError::NotConnected);
+            }
+            self.ui.post(win32_host::UiCommand::SetDesktopScale {
+                session_id: shared.session_id,
+                scale_factor: clamped,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = clamped;
+            Err(RdpError::UnsupportedPlatform)
+        }
+    }
+
+    fn fit_to_window(&self) -> Result<(), RdpError> {
+        #[cfg(windows)]
+        {
+            let shared = self.current_shared();
+            if shared.hwnd.load(Ordering::Acquire) == 0 {
+                return Err(RdpError::NotConnected);
+            }
+            self.ui.post(win32_host::UiCommand::FitToWindow {
+                session_id: shared.session_id,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Err(RdpError::UnsupportedPlatform)
+        }
+    }
+
     fn state(&self) -> RdpSessionState {
         self.current_shared().state.read().clone()
     }
@@ -4044,6 +5249,30 @@ impl NativeSessionManager {
         backend.set_zoom(zoom_percent)
     }
 
+    /// 切换指定会话的三态互斥显示模式（`DynamicResolution` / `FitAspect` / `FixedZoom`）。
+    pub fn set_display_mode(&self, session_id: Uuid, mode: RdpDisplayMode) -> Result<(), RdpError> {
+        let backend = self
+            .get_session(session_id)
+            .ok_or(RdpError::SessionNotFound(session_id))?;
+        backend.set_display_mode(mode)
+    }
+
+    /// 设置指定会话的远程桌面 DPI 缩放百分比（`0` = 自动跟随当前显示器 DPI，或 `100..=300` 合法档位）。
+    pub fn set_desktop_scale(&self, session_id: Uuid, scale_factor: u16) -> Result<(), RdpError> {
+        let backend = self
+            .get_session(session_id)
+            .ok_or(RdpError::SessionNotFound(session_id))?;
+        backend.set_desktop_scale(scale_factor)
+    }
+
+    /// 一键将指定会话的远端桌面分辨率立即同步适配为当前原生窗口物理客户区尺寸。
+    pub fn fit_to_window(&self, session_id: Uuid) -> Result<(), RdpError> {
+        let backend = self
+            .get_session(session_id)
+            .ok_or(RdpError::SessionNotFound(session_id))?;
+        backend.fit_to_window()
+    }
+
     /// 设置指定原生会话窗口是否置顶。
     pub fn set_topmost(&self, session_id: Uuid, topmost: bool) -> Result<(), RdpError> {
         if !self.sessions.read().contains_key(&session_id) {
@@ -4126,7 +5355,12 @@ impl NativeSessionManager {
                 .filter_map(|id| {
                     let entry = guard.get(&id)?;
                     if entry.backend.native_hwnd().is_some() {
-                        Some((id, entry.backend.desktop_dimensions()))
+                        let dims = entry
+                            .native
+                            .as_ref()
+                            .map(|n| n.snapshot().desktop_dimensions)
+                            .unwrap_or_else(|| entry.backend.desktop_dimensions());
+                        Some((id, dims))
                     } else {
                         None
                     }

@@ -11,8 +11,9 @@ use gpui::{
     Stateful, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use owncore_protocol::{
-    BuiltInColumnKind, ColumnDef, CredentialSource, GroupEntry, HostEntry, HostMark, ProxyBinding,
-    SecurityTier, VaultRuntimeMode, mask_host, mask_if_private, mask_username, parse_url_cell,
+    AUTO_DPI_SCALE_FACTOR, BuiltInColumnKind, ColumnDef, CredentialSource, GroupEntry, HostEntry,
+    HostMark, ProxyBinding, RdpDisplayMode, SecurityTier, VaultRuntimeMode, mask_host,
+    mask_if_private, mask_username, parse_url_cell,
 };
 use owncore_skin::{ResolvedTheme, SemanticTone};
 use owncore_vault::{DuplicatePolicy, ImportFieldTarget, MULTI_VALUE_PLACEHOLDER};
@@ -1262,6 +1263,14 @@ pub struct HostModalInputs<'a> {
     pub notes: &'a Entity<TextInput>,
 }
 
+/// 单主机编辑弹窗中的 RDP 显示与缩放局部覆盖回调集合。
+pub struct HostRdpOverrideCallbacks {
+    pub on_set_resolution: UiCallback<Option<(u16, u16)>>,
+    pub on_set_display_mode: UiCallback<Option<RdpDisplayMode>>,
+    pub on_set_dpi: UiCallback<Option<u16>>,
+    pub on_set_fullscreen: UiCallback<Option<bool>>,
+}
+
 /// 渲染主机新增 / 单机编辑 / 多选局部批量编辑弹窗（多选直接驱动 `BatchHostEditor` 与 `（多个值）`）。
 #[allow(clippy::too_many_arguments)]
 pub fn render_host_editor_modal(
@@ -1274,6 +1283,7 @@ pub fn render_host_editor_modal(
     on_set_group: impl Fn(Option<Uuid>, &mut Window, &mut App) + Clone + 'static,
     on_set_proxy: impl Fn(ProxyBinding, &mut Window, &mut App) + Clone + 'static,
     on_set_favorite: impl Fn(bool, &mut Window, &mut App) + 'static,
+    rdp_override_cb: HostRdpOverrideCallbacks,
     on_save: impl Fn(&mut Window, &mut App) + 'static,
     on_close: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> Stateful<Div> {
@@ -1472,6 +1482,231 @@ pub fn render_host_editor_modal(
     }
 
     let fav = state.host_modal_favorite;
+
+    let rdp_override_section = if !is_batch {
+        let on_res = Rc::new(rdp_override_cb.on_set_resolution);
+        let on_mode = Rc::new(rdp_override_cb.on_set_display_mode);
+        let on_dpi = Rc::new(rdp_override_cb.on_set_dpi);
+        let on_full = Rc::new(rdp_override_cb.on_set_fullscreen);
+
+        let res_presets: &[(Option<(u16, u16)>, &str)] = &[
+            (None, "继承全局"),
+            (Some((0, 0)), "自适应"),
+            (Some((1280, 720)), "1280x720"),
+            (Some((1920, 1080)), "1920x1080"),
+            (Some((2560, 1440)), "2560x1440"),
+        ];
+        let mut res_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w(px(54.0))
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child("分辨率"),
+            );
+        for (idx, &(val, label)) in res_presets.iter().enumerate() {
+            let active = state.host_modal_rdp_resolution == val;
+            let cb = Rc::clone(&on_res);
+            res_row = res_row.child(
+                button(
+                    ("hm-rdp-res", idx),
+                    theme,
+                    label,
+                    None,
+                    if active {
+                        ButtonVariant::Accent
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    ButtonSize::Xs,
+                    false,
+                )
+                .tabular_nums()
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| cb(val, w, cx)),
+            );
+        }
+        if let Some((cw, ch)) = state.host_modal_rdp_resolution
+            && !res_presets.iter().any(|&(v, _)| v == Some((cw, ch)))
+        {
+            res_row = res_row.child(badge(
+                theme,
+                format!("当前 {cw}x{ch}"),
+                SemanticTone::Neutral,
+                false,
+            ));
+        }
+
+        let mode_presets: &[(Option<RdpDisplayMode>, &str)] = &[
+            (None, "继承全局"),
+            (Some(RdpDisplayMode::DynamicResolution), "动态分辨率"),
+            (Some(RdpDisplayMode::FitAspect), "等比适应"),
+            (Some(RdpDisplayMode::FixedZoom), "1:1 像素"),
+        ];
+        let mut mode_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w(px(54.0))
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child("缩放模式"),
+            );
+        for (idx, &(val, label)) in mode_presets.iter().enumerate() {
+            let active = state.host_modal_rdp_mode == val;
+            let cb = Rc::clone(&on_mode);
+            mode_row = mode_row.child(
+                button(
+                    ("hm-rdp-mode", idx),
+                    theme,
+                    label,
+                    None,
+                    if active {
+                        ButtonVariant::Accent
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    ButtonSize::Xs,
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| cb(val, w, cx)),
+            );
+        }
+
+        let dpi_presets: &[(Option<u16>, &str)] = &[
+            (None, "继承全局"),
+            (Some(AUTO_DPI_SCALE_FACTOR), "跟随本机"),
+            (Some(100), "100%"),
+            (Some(125), "125%"),
+            (Some(150), "150%"),
+            (Some(200), "200%"),
+        ];
+        let mut dpi_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w(px(54.0))
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child("远程 DPI"),
+            );
+        for (idx, &(val, label)) in dpi_presets.iter().enumerate() {
+            let active = state.host_modal_rdp_dpi == val;
+            let cb = Rc::clone(&on_dpi);
+            dpi_row = dpi_row.child(
+                button(
+                    ("hm-rdp-dpi", idx),
+                    theme,
+                    label,
+                    None,
+                    if active {
+                        ButtonVariant::Accent
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    ButtonSize::Xs,
+                    false,
+                )
+                .tabular_nums()
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| cb(val, w, cx)),
+            );
+        }
+        if let Some(cdpi) = state.host_modal_rdp_dpi
+            && !dpi_presets.iter().any(|&(v, _)| v == Some(cdpi))
+        {
+            dpi_row = dpi_row.child(badge(
+                theme,
+                format!("当前 {cdpi}%"),
+                SemanticTone::Neutral,
+                false,
+            ));
+        }
+
+        let full_presets: &[(Option<bool>, &str)] = &[
+            (None, "继承全局"),
+            (Some(false), "窗口"),
+            (Some(true), "全屏"),
+        ];
+        let mut full_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w(px(54.0))
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child("启动模式"),
+            );
+        for (idx, &(val, label)) in full_presets.iter().enumerate() {
+            let active = state.host_modal_rdp_fullscreen == val;
+            let cb = Rc::clone(&on_full);
+            full_row = full_row.child(
+                button(
+                    ("hm-rdp-full", idx),
+                    theme,
+                    label,
+                    None,
+                    if active {
+                        ButtonVariant::Accent
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    ButtonSize::Xs,
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| cb(val, w, cx)),
+            );
+        }
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .p(px(11.0))
+                .rounded(px(10.0))
+                .bg(theme.card_subtle_bg)
+                .border_1()
+                .border_color(theme.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(field_label(
+                    theme,
+                    "RDP 显示与缩放覆盖（可选，默认继承全局）",
+                    None,
+                ))
+                .child(res_row)
+                .child(mode_row)
+                .child(dpi_row)
+                .child(full_row),
+        )
+    } else {
+        None
+    };
+
     let body = div()
         .w_full()
         .flex_shrink_0()
@@ -1634,6 +1869,7 @@ pub fn render_host_editor_modal(
                 .child(field_label(theme, "彩色视觉标记", None))
                 .child(mark_row),
         )
+        .when_some(rdp_override_section, |el, sec| el.child(sec))
         .child(
             div()
                 .flex_shrink_0()

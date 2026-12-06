@@ -13,19 +13,24 @@ use std::time::Duration;
 use async_trait::async_trait;
 use owncore_crypto::SecretString;
 use owncore_protocol::{
-    AudioRedirectionMode, BroadcastCoordinateMode, ErrorCode, KeyboardHookMode, MouseButton,
-    NetworkSpeedProfile, ProxyAuth, ProxyKind, ProxyProfile, RdpInputEvent, RdpKeyCombo,
-    RdpOptions, RdpSessionConfig, RdpSessionState, WindowArrangeMode,
+    AUTO_DPI_SCALE_FACTOR, AudioRedirectionMode, BroadcastCoordinateMode, ErrorCode,
+    KeyboardHookMode, MouseButton, NetworkSpeedProfile, ProxyAuth, ProxyKind, ProxyProfile,
+    RdpDisplayMode, RdpInputEvent, RdpKeyCombo, RdpOptions, RdpSessionConfig, RdpSessionState,
+    WindowArrangeMode, WindowPosition,
 };
 use owncore_proxy::{BoxedAsyncStream, ProxyDialer, ProxyError, TransportDialer};
 use owncore_rdp::{
-    BroadcastController, BroadcastStatusEvent, BroadcastTarget, LoopbackTunnel,
-    NativeSessionManager, RdpBackend, RdpConnectRequest, RdpError, RdpEvent, ResolvedEndpoint,
-    ScreenRect, TunnelAcceptor, ZoomSettingsAccess, apply_zoom_mode, compute_arrange_rects,
-    current_zoom_mode, disconnect_reason_message, dispatch_input_to_hwnd, enumerate_monitors,
+    BroadcastController, BroadcastStatusEvent, BroadcastTarget, CONNECTION_BAR_LOGICAL_HEIGHT,
+    CONNECTION_BAR_MAX_LOGICAL_WIDTH, CONNECTION_BAR_MIN_LOGICAL_WIDTH, E_UNEXPECTED,
+    LoopbackTunnel, NativeSessionManager, RdpBackend, RdpConnectRequest, RdpError, RdpEvent,
+    ResolvedEndpoint, ScreenRect, TunnelAcceptor, ZoomSettingsAccess, apply_zoom_mode,
+    compute_arrange_rects, compute_aspect_fit_rect, compute_connection_bar_dimensions,
+    compute_initial_window_geometry, current_zoom_mode, disconnect_reason_message,
+    dispatch_input_to_hwnd, dpi_to_desktop_scale_factor, enumerate_monitors,
     find_mstscax_input_hwnd, get_hwnd_client_dimensions, is_valid_zoom_level, is_vk_emergency_stop,
     key_combo_scancodes, map_audio_mode, map_keyboard_hook_mode, map_network_profile,
-    normalize_desktop_scale_factor, pack_key_lparam, pack_point_lparam, probe_mstscax_com,
+    next_dpi_cycle_step, next_mode_cycle_step, normalize_desktop_scale_factor,
+    normalize_rdp_dimensions, pack_key_lparam, pack_point_lparam, probe_mstscax_com,
     resolve_endpoint, resolve_endpoint_with_timeout, scancode, scancode_to_vk, unpack_key_lparam,
     unpack_point_lparam, validate_session_config,
 };
@@ -748,6 +753,204 @@ fn config_mapping_helpers_and_validation() {
     );
     assert!(validate_session_config(&cfg, "", 3389).is_err());
     assert!(validate_session_config(&cfg, "10.0.0.1", 0).is_err());
+
+    // DPI 到 mstscax DesktopScaleFactor 的精确映射与吸附
+    assert_eq!(dpi_to_desktop_scale_factor(0), 100);
+    assert_eq!(dpi_to_desktop_scale_factor(96), 100);
+    assert_eq!(dpi_to_desktop_scale_factor(120), 125);
+    assert_eq!(dpi_to_desktop_scale_factor(144), 150);
+    assert_eq!(dpi_to_desktop_scale_factor(168), 175);
+    assert_eq!(dpi_to_desktop_scale_factor(192), 200);
+    assert_eq!(dpi_to_desktop_scale_factor(240), 250);
+    assert_eq!(dpi_to_desktop_scale_factor(288), 300);
+    assert_eq!(dpi_to_desktop_scale_factor(384), 300);
+    assert_eq!(dpi_to_desktop_scale_factor(72), 100);
+
+    // 分辨率范围钳制与偶数对齐
+    assert_eq!(normalize_rdp_dimensions(640, 480), (800, 600));
+    assert_eq!(normalize_rdp_dimensions(1921, 1081), (1920, 1080));
+    assert_eq!(normalize_rdp_dimensions(9000, 9000), (8192, 8192));
+
+    // E_UNEXPECTED 与 DisplayUpdatePending 错误码校验
+    assert_eq!(E_UNEXPECTED as u32, 0x8000_FFFF);
+    let pending_err = RdpError::DisplayUpdatePending {
+        hresult: E_UNEXPECTED as u32,
+    };
+    assert_eq!(pending_err.error_code(), ErrorCode::RdpProtocolError);
+}
+
+#[test]
+fn aspect_fit_rect_preserves_aspect_ratio_and_centers_without_distortion() {
+    // 1. 完全匹配 -> 满客户区
+    let full_1080 = ScreenRect::new(0, 0, 1920, 1080);
+    assert_eq!(compute_aspect_fit_rect(full_1080, (1920, 1080)), full_1080);
+
+    // 2. 误差 <= 1px（奇数像素）-> 直接铺满，避免 1px 黑边
+    let odd_1080 = ScreenRect::new(0, 0, 1921, 1081);
+    assert_eq!(compute_aspect_fit_rect(odd_1080, (1920, 1080)), odd_1080);
+
+    // 3. 16:10 窗口承载 16:9 远端 -> 上下 Letterbox 居中（各 60px）
+    let client_16_10 = ScreenRect::new(0, 0, 1920, 1200);
+    assert_eq!(
+        compute_aspect_fit_rect(client_16_10, (1920, 1080)),
+        ScreenRect::new(0, 60, 1920, 1140)
+    );
+
+    // 4. 扣除任务栏后的 1904x1001 承载 1920x1080 -> 左右 Pillarbox 居中（1780x1001）
+    let client_taskbar = ScreenRect::new(0, 0, 1904, 1001);
+    let fit_taskbar = compute_aspect_fit_rect(client_taskbar, (1920, 1080));
+    assert_eq!(fit_taskbar.height(), 1001);
+    assert_eq!(fit_taskbar.width(), 1780);
+    assert_eq!(fit_taskbar.left, 62);
+    assert_eq!(fit_taskbar.right, 1842);
+    assert!(client_taskbar.contains_rect(fit_taskbar));
+
+    // 5. 带非零原点的客户区矩形（800x600 承载 16:9 -> 800x450 居中）
+    let offset_client = ScreenRect::new(100, 50, 900, 650);
+    assert_eq!(
+        compute_aspect_fit_rect(offset_client, (1920, 1080)),
+        ScreenRect::new(100, 125, 900, 575)
+    );
+
+    // 6. 多窗平铺小窗（480x360 承载 16:9 -> 480x270 居中）
+    let small_tile = ScreenRect::new(0, 0, 480, 360);
+    assert_eq!(
+        compute_aspect_fit_rect(small_tile, (1920, 1080)),
+        ScreenRect::new(0, 45, 480, 315)
+    );
+
+    // 7. 带鱼屏（3440x1440 承载 16:9 -> 2560x1440 左右居中）
+    let ultrawide = ScreenRect::new(0, 0, 3440, 1440);
+    assert_eq!(
+        compute_aspect_fit_rect(ultrawide, (1920, 1080)),
+        ScreenRect::new(440, 0, 3000, 1440)
+    );
+
+    // 8. 异常 0 尺寸安全返回原矩形
+    assert_eq!(compute_aspect_fit_rect(full_1080, (0, 0)), full_1080);
+}
+
+#[test]
+fn initial_window_geometry_handles_auto_fullscreen_and_aspect_shrinking() {
+    let work_1080 = ScreenRect::new(0, 0, 1920, 1040);
+    let mon_1080 = ScreenRect::new(0, 0, 1920, 1080);
+    let nc = (16, 39);
+
+    // 1. 自动分辨率 + 窗口模式 -> 约 84% 居中，桌面为估算客户区偶数尺寸（绝不硬编码 1280x720）
+    let (win_auto, desk_auto) =
+        compute_initial_window_geometry(work_1080, mon_1080, nc, 0, 0, false, None);
+    assert!(work_1080.contains_rect(win_auto));
+    assert_eq!(win_auto.width(), 1612);
+    assert_eq!(win_auto.height(), 873);
+    assert_eq!(desk_auto, (1596, 834));
+    assert_eq!(desk_auto.0 % 2, 0);
+    assert_eq!(desk_auto.1 % 2, 0);
+
+    // 2. 自动分辨率 + 全屏启动 -> 初始桌面为显示器物理分辨率（偶数对齐），restore_rect 为 84% 居中
+    let work_2k = ScreenRect::new(0, 0, 2560, 1400);
+    let mon_2k = ScreenRect::new(0, 0, 2560, 1440);
+    let (restore_fs, desk_fs) =
+        compute_initial_window_geometry(work_2k, mon_2k, nc, 0, 0, true, None);
+    assert!(work_2k.contains_rect(restore_fs));
+    assert_eq!(restore_fs.width(), 2150);
+    assert_eq!(restore_fs.height(), 1176);
+    assert_eq!(desk_fs, (2560, 1440));
+
+    // 3. 固定分辨率且可 1:1 容纳于工作区（1280x720）-> 精确 1:1 客户区开窗
+    let (win_exact, desk_exact) =
+        compute_initial_window_geometry(work_1080, mon_1080, nc, 1280, 720, false, None);
+    assert_eq!(win_exact.width(), 1280 + nc.0);
+    assert_eq!(win_exact.height(), 720 + nc.1);
+    assert_eq!(desk_exact, (1280, 720));
+
+    // 4. 固定分辨率超出工作区（1920x1080 于 1920x1040）-> 严格等比缩小外框（1780x1001 客户区），绝不单独裁宽高！
+    let (win_fit, desk_fit) =
+        compute_initial_window_geometry(work_1080, mon_1080, nc, 1920, 1080, false, None);
+    assert!(work_1080.contains_rect(win_fit));
+    assert_eq!(win_fit.width() - nc.0, 1780);
+    assert_eq!(win_fit.height() - nc.1, 1001);
+    assert_eq!(desk_fit, (1920, 1080));
+
+    // 5. 显式初始位置在窗口模式下生效
+    let (win_pos, _) = compute_initial_window_geometry(
+        work_1080,
+        mon_1080,
+        nc,
+        1280,
+        720,
+        false,
+        Some(WindowPosition { x: 120, y: 80 }),
+    );
+    assert_eq!(win_pos.left, 120);
+    assert_eq!(win_pos.top, 80);
+}
+
+#[test]
+fn connection_bar_mode_and_dpi_cycles_match_specification() {
+    // 模式按钮 8 档完整循环：动态 -> 等比 -> 100% -> 125% -> 150% -> 75% -> 50% -> 200% -> 动态
+    let expected_modes = [
+        (RdpDisplayMode::DynamicResolution, 100),
+        (RdpDisplayMode::FitAspect, 0),
+        (RdpDisplayMode::FixedZoom, 100),
+        (RdpDisplayMode::FixedZoom, 125),
+        (RdpDisplayMode::FixedZoom, 150),
+        (RdpDisplayMode::FixedZoom, 75),
+        (RdpDisplayMode::FixedZoom, 50),
+        (RdpDisplayMode::FixedZoom, 200),
+    ];
+    let mut cur = expected_modes[0];
+    for i in 1..=expected_modes.len() {
+        cur = next_mode_cycle_step(cur.0, cur.1);
+        assert_eq!(cur, expected_modes[i % expected_modes.len()]);
+    }
+
+    // DPI 按钮 6 档完整循环：自动(0) -> 100 -> 125 -> 150 -> 175 -> 200 -> 自动(0)
+    let expected_dpis = [AUTO_DPI_SCALE_FACTOR, 100, 125, 150, 175, 200];
+    let mut dpi = expected_dpis[0];
+    for i in 1..=expected_dpis.len() {
+        dpi = next_dpi_cycle_step(dpi);
+        assert_eq!(dpi, expected_dpis[i % expected_dpis.len()]);
+    }
+    // 非快捷档（如 250 / 300）下次点击回到自动(0)
+    assert_eq!(next_dpi_cycle_step(250), AUTO_DPI_SCALE_FACTOR);
+    assert_eq!(next_dpi_cycle_step(300), AUTO_DPI_SCALE_FACTOR);
+}
+
+#[test]
+fn connection_bar_dimensions_enforces_narrow_floor_across_dpi() {
+    assert_eq!(CONNECTION_BAR_MIN_LOGICAL_WIDTH, 352);
+    assert_eq!(CONNECTION_BAR_MAX_LOGICAL_WIDTH, 600);
+    assert_eq!(CONNECTION_BAR_LOGICAL_HEIGHT, 34);
+
+    // 96 DPI：窄窗口（280/340/360）受 352px 下限保护，中窗口自适应，宽窗口受 600px 上限约束
+    assert_eq!(compute_connection_bar_dimensions(280, 96), (352, 34));
+    assert_eq!(compute_connection_bar_dimensions(340, 96), (352, 34));
+    assert_eq!(compute_connection_bar_dimensions(480, 96), (464, 34));
+    assert_eq!(compute_connection_bar_dimensions(1920, 96), (600, 34));
+    // DPI 为 0 时安全回退至 96 DPI
+    assert_eq!(compute_connection_bar_dimensions(300, 0), (352, 34));
+
+    // 全常见 DPI 档位下，窄窗悬浮条宽度必须严格大于 6 按钮 + 5 间距 + 左右边距，确保最左按钮不越界
+    for dpi in [96, 120, 144, 168, 192, 240, 288] {
+        let px = |logical: i32| (logical * dpi + 48) / 96;
+        let (bar_w, bar_h) = compute_connection_bar_dimensions(200, dpi);
+        assert_eq!(bar_w, px(CONNECTION_BAR_MIN_LOGICAL_WIDTH));
+        assert_eq!(bar_h, px(CONNECTION_BAR_LOGICAL_HEIGHT));
+
+        let pad = px(4);
+        let gap = px(4);
+        let buttons_total = px(44) + px(48) + px(46) + px(72) + px(52) + px(48);
+        let required_min_w = buttons_total + gap * 5 + pad * 2;
+        assert!(
+            bar_w >= required_min_w,
+            "DPI {dpi} 下窄窗悬浮条宽度 {bar_w} 小于 6 按钮所需最小宽度 {required_min_w}"
+        );
+        let leftmost_btn_x = bar_w - pad - buttons_total - gap * 5;
+        assert!(
+            leftmost_btn_x >= pad,
+            "DPI {dpi} 下最左按钮左边缘 {leftmost_btn_x} 小于内边距 {pad}"
+        );
+    }
 }
 
 // ============================================================================
@@ -885,6 +1088,11 @@ async fn native_session_manager_lifecycle_broadcast_and_error_codes() {
 
     assert_eq!(mgr.session_count(), 2);
     assert_eq!(mgr.session_ids(), vec![id1, id2]);
+    mgr.set_display_mode(id1, RdpDisplayMode::FitAspect)
+        .expect("set display mode on stub");
+    mgr.set_desktop_scale(id1, 150)
+        .expect("set desktop scale on stub");
+    mgr.fit_to_window(id1).expect("fit to window on stub");
     assert_eq!(
         mgr.arrange_windows(WindowArrangeMode::Grid, None, None)
             .expect("arrange with non-native stubs"),

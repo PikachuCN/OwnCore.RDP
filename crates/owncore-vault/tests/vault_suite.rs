@@ -24,10 +24,10 @@ use owncore_protocol::{
     ColorDepth, ColumnDef, CreatePairingRequest, CreatePairingResponse, CredentialSource,
     ErrorCode, GroupEntry, HostEntry, HostMark, PairTicketSummary, PairingHeartbeatRequest,
     PairingHeartbeatResponse, PairingSessionMode, PairingState, PairingStatus, PhoneVaultRef,
-    ProxyBinding, RdpOptionsOverride, ReportTicketRequest, ResolvedProxyTarget, SecurityTier,
-    SensitiveString, TicketSessionState, TicketStatus, TotpUnlockRequest, TotpUnlockResponse,
-    UserRole, UserSummary, VaultChangesResponse, VaultConflictItem, VaultItemCiphertext,
-    VaultPushRequest, VaultPushResponse, VaultRuntimeMode,
+    ProxyBinding, RdpDisplayMode, RdpOptionsOverride, ReportTicketRequest, ResolvedProxyTarget,
+    SecurityTier, SensitiveString, TicketSessionState, TicketStatus, TotpUnlockRequest,
+    TotpUnlockResponse, UserRole, UserSummary, VaultChangesResponse, VaultConflictItem,
+    VaultItemCiphertext, VaultPushRequest, VaultPushResponse, VaultRuntimeMode,
 };
 use owncore_vault::{
     BACKUP_AEAD_ALGORITHM, BackupManager, BatchFieldState, BatchRdpOverrideState,
@@ -566,6 +566,8 @@ fn batch_edit_preserves_untouched_multiple_fields_and_protects_host_address() {
         .expect("set proxy");
     let mut rdp_patch = BatchRdpOverrideState::default();
     rdp_patch.color_depth.set(Some(ColorDepth::Bpp24));
+    rdp_patch.display_mode.set(Some(RdpDisplayMode::FitAspect));
+    rdp_patch.desktop_scale_factor.set(Some(0));
     mgr.batch_apply_rdp_override(&[id1, id2], rdp_patch)
         .expect("rdp patch");
 
@@ -580,6 +582,22 @@ fn batch_edit_preserves_untouched_multiple_fields_and_protects_host_address() {
     assert_eq!(
         mgr.get_host(id1).unwrap().unwrap().rdp_override.color_depth,
         Some(ColorDepth::Bpp24)
+    );
+    assert_eq!(
+        mgr.get_host(id1)
+            .unwrap()
+            .unwrap()
+            .rdp_override
+            .display_mode,
+        Some(RdpDisplayMode::FitAspect)
+    );
+    assert_eq!(
+        mgr.get_host(id1)
+            .unwrap()
+            .unwrap()
+            .rdp_override
+            .desktop_scale_factor,
+        Some(0)
     );
     assert_eq!(
         mgr.get_host(id1).unwrap().unwrap().rdp_override.width,
@@ -769,6 +787,22 @@ fn clipboard_regex_csv_and_rdp_importers_with_dedup() {
         Some(AudioRedirectionMode::PlayOnThisComputer)
     );
     assert_eq!(rdp_draft.host.rdp_override.desktop_scale_factor, Some(150));
+    assert_eq!(
+        rdp_draft.host.rdp_override.display_mode,
+        Some(RdpDisplayMode::DynamicResolution)
+    );
+
+    // 验证 desktopscalefactor:i:0 保留自动 DPI 与 dynamic resolution:i:0 + smart sizing:i:1 推导为 FitAspect
+    let rdp_auto_dpi_fit = "full address:s:10.0.2.8\r\n\
+        desktopscalefactor:i:0\r\n\
+        dynamic resolution:i:0\r\n\
+        smart sizing:i:1\r\n";
+    let fit_draft = import_from_rdp_file(rdp_auto_dpi_fit, Some("等比适配机")).expect("fit rdp");
+    assert_eq!(fit_draft.host.rdp_override.desktop_scale_factor, Some(0));
+    assert_eq!(
+        fit_draft.host.rdp_override.display_mode,
+        Some(RdpDisplayMode::FitAspect)
+    );
 
     // UTF-16LE BOM `.rdp` + 十六进制 `server port:i:0x0d3e` (3390)
     let utf16_src = "full address:s:WIN-SRV01\r\nserver port:i:0x0d3e\r\nusername:s:Admin\r\n";

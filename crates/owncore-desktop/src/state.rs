@@ -14,9 +14,9 @@ use gpui::{RenderImage, SharedString};
 use owncore_crypto::{SecretString, VaultMasterKey};
 use owncore_protocol::{
     BroadcastState, CredentialSource, HostEntry, HostMark, PairingSessionMode, PairingState,
-    ProxyAuth, ProxyBinding, ProxyKind, ProxyProbeResult, ProxyProfile, RdpSessionState,
-    SecurityTier, SensitiveString, SshAuth, TotpUnlockResponse, VaultChangesResponse,
-    VaultRuntimeMode,
+    ProxyAuth, ProxyBinding, ProxyKind, ProxyProbeResult, ProxyProfile, RdpDisplayMode, RdpOptions,
+    RdpOptionsOverride, RdpSessionState, SecurityTier, SensitiveString, SshAuth,
+    TotpUnlockResponse, VaultChangesResponse, VaultRuntimeMode,
 };
 use owncore_proxy::{ProxyDialer, ProxySecretResolver, ResolvedSecret};
 use owncore_rdp::{
@@ -167,8 +167,14 @@ pub struct NativeSessionItem {
     pub state: RdpSessionState,
     pub hwnd: Option<isize>,
     pub fullscreen: bool,
+    pub display_mode: RdpDisplayMode,
     pub smart_sizing: bool,
     pub zoom_percent: u16,
+    pub requested_dpi_scale: u16,
+    pub effective_dpi_scale: u16,
+    pub dynamic_supported: bool,
+    /// 是否已推送过“远端不支持动态分辨率回退”提示（确保单会话最多提醒一次）。
+    pub dynamic_fallback_notified: bool,
     pub topmost: bool,
     pub desktop_dimensions: (u16, u16),
     /// 若此会话由手机端一次性审批信封创建，记录其票据 ID 以便回报连接/失败/结束状态。
@@ -194,8 +200,13 @@ impl NativeSessionItem {
             state: snap.state.clone(),
             hwnd: snap.hwnd,
             fullscreen: snap.fullscreen,
+            display_mode: snap.display_mode,
             smart_sizing: snap.smart_sizing,
             zoom_percent: snap.zoom_percent,
+            requested_dpi_scale: snap.requested_dpi_scale,
+            effective_dpi_scale: snap.effective_dpi_scale,
+            dynamic_supported: snap.dynamic_supported,
+            dynamic_fallback_notified: !snap.dynamic_supported,
             topmost: snap.topmost,
             desktop_dimensions: snap.desktop_dimensions,
             approval_ticket_id: None,
@@ -223,12 +234,28 @@ impl NativeSessionItem {
             self.fullscreen = snap.fullscreen;
             changed = true;
         }
+        if self.display_mode != snap.display_mode {
+            self.display_mode = snap.display_mode;
+            changed = true;
+        }
         if self.smart_sizing != snap.smart_sizing {
             self.smart_sizing = snap.smart_sizing;
             changed = true;
         }
         if self.zoom_percent != snap.zoom_percent {
             self.zoom_percent = snap.zoom_percent;
+            changed = true;
+        }
+        if self.requested_dpi_scale != snap.requested_dpi_scale {
+            self.requested_dpi_scale = snap.requested_dpi_scale;
+            changed = true;
+        }
+        if self.effective_dpi_scale != snap.effective_dpi_scale {
+            self.effective_dpi_scale = snap.effective_dpi_scale;
+            changed = true;
+        }
+        if self.dynamic_supported != snap.dynamic_supported {
+            self.dynamic_supported = snap.dynamic_supported;
             changed = true;
         }
         if self.topmost != snap.topmost {
@@ -240,6 +267,36 @@ impl NativeSessionItem {
             changed = true;
         }
         changed
+    }
+
+    /// 应用 `RdpEvent::DisplaySettingsChanged` 更新；当首次因远端不支持动态分辨率回退时返回 `true`。
+    pub fn apply_display_settings_change(
+        &mut self,
+        display_mode: RdpDisplayMode,
+        smart_sizing: bool,
+        zoom_percent: u16,
+        requested_dpi_scale: u16,
+        effective_dpi_scale: u16,
+        dynamic_supported: bool,
+    ) -> bool {
+        let prev_mode = self.display_mode;
+        let was_supported = self.dynamic_supported;
+        self.display_mode = display_mode;
+        self.smart_sizing = smart_sizing;
+        self.zoom_percent = zoom_percent;
+        self.requested_dpi_scale = requested_dpi_scale;
+        self.effective_dpi_scale = effective_dpi_scale;
+        self.dynamic_supported = dynamic_supported;
+
+        let entered_fallback = was_supported
+            && !dynamic_supported
+            && !self.dynamic_fallback_notified
+            && (display_mode == RdpDisplayMode::DynamicResolution
+                || prev_mode == RdpDisplayMode::DynamicResolution);
+        if entered_fallback {
+            self.dynamic_fallback_notified = true;
+        }
+        entered_fallback
     }
 }
 
@@ -388,6 +445,78 @@ impl ControlPlaneTransport for MemoryReplayTransport {
             next.ok_or_else(|| VaultError::Http("内存回放传输队列已耗尽".to_string()))
         })
     }
+}
+
+/// 单主机编辑弹窗展示的 RDP 显示与缩放局部覆盖字段快照（`None` 表示继承全局）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostRdpOverrideFields {
+    pub resolution: Option<(u16, u16)>,
+    pub display_mode: Option<RdpDisplayMode>,
+    pub dpi: Option<u16>,
+    pub fullscreen: Option<bool>,
+}
+
+/// 从 `HostEntry::rdp_override` 提取单主机编辑弹窗展示用的 4 项显示覆盖状态（`None` 表示继承全局）。
+#[must_use]
+pub fn load_host_rdp_override_fields(ov: &RdpOptionsOverride) -> HostRdpOverrideFields {
+    let resolution = match (ov.width, ov.height) {
+        (None, None) => None,
+        (Some(0), _) | (_, Some(0)) => Some((0, 0)),
+        (Some(w), Some(h)) => Some((w, h)),
+        (Some(_), None) | (None, Some(_)) => None,
+    };
+    let display_mode = ov
+        .display_mode
+        .or(match (ov.dynamic_resolution, ov.smart_sizing) {
+            (Some(true), _) => Some(RdpDisplayMode::DynamicResolution),
+            (Some(false), Some(false)) | (None, Some(false)) => Some(RdpDisplayMode::FixedZoom),
+            (Some(false), Some(true)) | (Some(false), None) => Some(RdpDisplayMode::FitAspect),
+            _ => None,
+        });
+    let dpi = ov.desktop_scale_factor.map(RdpOptions::clamp_dpi_scale);
+    HostRdpOverrideFields {
+        resolution,
+        display_mode,
+        dpi,
+        fullscreen: ov.fullscreen,
+    }
+}
+
+/// 将单主机编辑弹窗中的 4 项 RDP 显示覆盖状态写回 `RdpOptionsOverride`，严格保留其他未展示覆盖字段不变。
+pub fn apply_host_rdp_override_fields(
+    ov: &mut RdpOptionsOverride,
+    resolution: Option<(u16, u16)>,
+    display_mode: Option<RdpDisplayMode>,
+    dpi: Option<u16>,
+    fullscreen: Option<bool>,
+) {
+    match resolution {
+        None => {
+            ov.width = None;
+            ov.height = None;
+        }
+        Some((0, _)) | Some((_, 0)) => {
+            ov.width = Some(0);
+            ov.height = Some(0);
+        }
+        Some((w, h)) => {
+            ov.width = Some(w);
+            ov.height = Some(h);
+        }
+    }
+    ov.display_mode = display_mode;
+    match display_mode {
+        None => {
+            ov.dynamic_resolution = None;
+            ov.smart_sizing = None;
+        }
+        Some(mode) => {
+            ov.dynamic_resolution = Some(mode == RdpDisplayMode::DynamicResolution);
+            ov.smart_sizing = Some(mode != RdpDisplayMode::FixedZoom);
+        }
+    }
+    ov.desktop_scale_factor = dpi.map(RdpOptions::clamp_dpi_scale);
+    ov.fullscreen = fullscreen;
 }
 
 /// 判断主机是否必须经过手机端一次性 P-256 强审批（任一命中均硬阻断本地免审批直连）。
@@ -617,6 +746,10 @@ pub struct DesktopState {
     pub host_modal_mark: Option<HostMark>,
     pub host_modal_proxy: ProxyBinding,
     pub host_modal_favorite: bool,
+    pub host_modal_rdp_resolution: Option<(u16, u16)>,
+    pub host_modal_rdp_mode: Option<RdpDisplayMode>,
+    pub host_modal_rdp_dpi: Option<u16>,
+    pub host_modal_rdp_fullscreen: Option<bool>,
     pub import_modal: Option<ImportModalState>,
     pub group_modal: Option<GroupEditorState>,
 
@@ -755,6 +888,10 @@ impl DesktopState {
             host_modal_mark: None,
             host_modal_proxy: ProxyBinding::Inherit,
             host_modal_favorite: false,
+            host_modal_rdp_resolution: None,
+            host_modal_rdp_mode: None,
+            host_modal_rdp_dpi: None,
+            host_modal_rdp_fullscreen: None,
             import_modal: None,
             group_modal: None,
             proxy_dialer,
@@ -904,6 +1041,10 @@ impl DesktopState {
         self.selected_host_ids.clear();
         self.last_selected_host_id = None;
         self.host_modal = None;
+        self.host_modal_rdp_resolution = None;
+        self.host_modal_rdp_mode = None;
+        self.host_modal_rdp_dpi = None;
+        self.host_modal_rdp_fullscreen = None;
         self.import_modal = None;
         self.group_modal = None;
         self.proxy_modal = None;
@@ -1139,6 +1280,7 @@ impl DesktopState {
         let snapshots = self.session_manager.session_snapshots();
         let mut dirty = false;
         let mut closed_ids = Vec::new();
+        let mut fallback_toast_needed = false;
         let bcast = self.session_manager.broadcast();
 
         for snap in &snapshots {
@@ -1147,8 +1289,19 @@ impl DesktopState {
                 .iter_mut()
                 .find(|s| s.session_id == snap.session_id)
             {
+                let prev_mode = item.display_mode;
+                let was_supported = item.dynamic_supported;
                 if item.sync_from_snapshot(snap) {
                     dirty = true;
+                }
+                if was_supported
+                    && !item.dynamic_supported
+                    && !item.dynamic_fallback_notified
+                    && (item.display_mode == RdpDisplayMode::DynamicResolution
+                        || prev_mode == RdpDisplayMode::DynamicResolution)
+                {
+                    item.dynamic_fallback_notified = true;
+                    fallback_toast_needed = true;
                 }
                 if let Some(hwnd) = item.hwnd
                     && !item.broadcast_hwnd_bound
@@ -1187,7 +1340,38 @@ impl DesktopState {
             }
         }
 
+        if fallback_toast_needed {
+            self.push_toast(
+                owncore_skin::SemanticTone::Amber,
+                "远端暂不支持动态分辨率，已自动切换等比适应窗口",
+                None,
+            );
+            dirty = true;
+        }
+
         (dirty, closed_ids)
+    }
+
+    /// 设置单主机编辑弹窗中的分辨率覆盖，并按防打架策略联动更新缩放模式覆盖。
+    pub fn set_host_modal_rdp_resolution(&mut self, resolution: Option<(u16, u16)>) {
+        match resolution {
+            None => {
+                self.host_modal_rdp_resolution = None;
+            }
+            Some((0, _)) | Some((_, 0)) => {
+                self.host_modal_rdp_resolution = Some((0, 0));
+                self.host_modal_rdp_mode = Some(RdpDisplayMode::DynamicResolution);
+            }
+            Some((w, h)) => {
+                self.host_modal_rdp_resolution = Some((w, h));
+                if matches!(
+                    self.host_modal_rdp_mode,
+                    None | Some(RdpDisplayMode::DynamicResolution)
+                ) {
+                    self.host_modal_rdp_mode = Some(RdpDisplayMode::FitAspect);
+                }
+            }
+        }
     }
 
     /// 重置当前激活皮肤至默认液态玻璃皮肤（`aurora-glass`）。

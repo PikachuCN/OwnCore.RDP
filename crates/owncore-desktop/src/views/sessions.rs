@@ -7,7 +7,8 @@
 //!   主控/受控角色管理、单机静默、`Ratio` 异构比例 / `1:1 像素`、鼠标/键盘独立开关、
 //!   Unicode 文本广播输入框（按回车直接群发）、快捷组合键与 `Ctrl+Alt+Pause` 全局紧急熔断；
 //! - 液态玻璃原生会话卡片网格（实时同步 `NativeSessionSnapshot`）：状态、隐私脱敏地址、分辨率、
-//!   全屏/智能缩放/缩放 50–200%/置顶状态，每卡提供置前聚焦、全屏、智能缩放、倍率档位、置顶、群控角色与断开；
+//!   三态显示模式（动态分辨率 / 等比适应 / 固定画布倍率 50–200%）、远程 DPI、全屏/置顶状态，
+//!   每卡提供显示与远程 DPI 实时控制、适配窗口、置前聚焦、全屏、置顶、群控角色与断开；
 //! - 连接时临时密码询问弹窗（`AskOnConnect`，按回车立即连接，绝不落盘）。
 
 use std::rc::Rc;
@@ -16,8 +17,8 @@ use gpui::{
     App, Div, Entity, FontWeight, MouseButton, SharedString, Stateful, Window, div, prelude::*, px,
 };
 use owncore_protocol::{
-    BroadcastCoordinateMode, RdpKeyCombo, RdpSessionState, WindowArrangeMode, mask_host,
-    mask_if_private,
+    AUTO_DPI_SCALE_FACTOR, BroadcastCoordinateMode, RdpDisplayMode, RdpKeyCombo, RdpSessionState,
+    WindowArrangeMode, mask_host, mask_if_private,
 };
 use owncore_rdp::DisplayMonitorInfo;
 use owncore_skin::{ResolvedTheme, SemanticTone};
@@ -35,6 +36,9 @@ use crate::ui::{UiAction, UiCallback, UiCallback2};
 
 /// 支持的原生画布固定缩放档位（与 `owncore_rdp::ALLOWED_ZOOM_LEVELS` 对齐）。
 pub const ZOOM_PRESETS: &[u16] = &[50, 75, 100, 125, 150, 200];
+
+/// 支持的远程 Windows DPI 缩放档位（`0` 表示自动跟随当前显示器 DPI）。
+pub const DPI_PRESETS: &[u16] = &[AUTO_DPI_SCALE_FACTOR, 100, 125, 150, 175, 200];
 
 /// 格式化会话状态徽章中文文案与语义色调（零 Emoji）。
 #[must_use]
@@ -57,13 +61,57 @@ pub fn session_state_badge(state: &RdpSessionState) -> (String, SemanticTone) {
     }
 }
 
-/// 格式化当前智能缩放 / 固定缩放倍率展示文本。
+/// 格式化当前会话三态显示模式徽章文案与语义色调（零 Emoji）。
 #[must_use]
-pub fn format_zoom_label(smart_sizing: bool, zoom_percent: u16) -> String {
-    if smart_sizing || zoom_percent == 0 {
-        "智能缩放".to_string()
+pub fn format_display_mode_badge(
+    display_mode: RdpDisplayMode,
+    zoom_percent: u16,
+    dynamic_supported: bool,
+) -> (String, SemanticTone) {
+    match display_mode {
+        RdpDisplayMode::DynamicResolution => {
+            if dynamic_supported {
+                ("动态分辨率".to_string(), SemanticTone::Accent)
+            } else {
+                ("等比适应(远端回退)".to_string(), SemanticTone::Amber)
+            }
+        }
+        RdpDisplayMode::FitAspect => {
+            if dynamic_supported {
+                ("等比适应窗口".to_string(), SemanticTone::Accent)
+            } else {
+                ("等比适应(远端回退)".to_string(), SemanticTone::Amber)
+            }
+        }
+        RdpDisplayMode::FixedZoom => {
+            let pct = if zoom_percent == 0 { 100 } else { zoom_percent };
+            (format!("画布 {pct}%"), SemanticTone::Accent)
+        }
+    }
+}
+
+/// 格式化当前会话远程 DPI 状态徽章文案（零 Emoji）。
+#[must_use]
+pub fn format_dpi_badge(requested_dpi_scale: u16, effective_dpi_scale: u16) -> String {
+    let eff = if effective_dpi_scale == 0 {
+        100
     } else {
-        format!("{zoom_percent}%")
+        effective_dpi_scale
+    };
+    if requested_dpi_scale == AUTO_DPI_SCALE_FACTOR {
+        format!("DPI 自动 ({eff}%)")
+    } else {
+        format!("DPI {eff}%")
+    }
+}
+
+/// 格式化远程 DPI 档位按钮文案（零 Emoji）。
+#[must_use]
+pub fn format_dpi_preset_label(scale: u16) -> String {
+    if scale == AUTO_DPI_SCALE_FACTOR {
+        "跟随本机".to_string()
+    } else {
+        format!("{scale}%")
     }
 }
 
@@ -107,8 +155,10 @@ pub struct SessionsViewCallbacks {
     pub on_disconnect_all: UiAction,
     pub on_focus_session: UiCallback<Uuid>,
     pub on_toggle_fullscreen: UiCallback<Uuid>,
-    pub on_toggle_smart_sizing: UiCallback<Uuid>,
+    pub on_set_display_mode: UiCallback2<Uuid, RdpDisplayMode>,
     pub on_set_zoom: UiCallback2<Uuid, u16>,
+    pub on_set_desktop_scale: UiCallback2<Uuid, u16>,
+    pub on_fit_to_window: UiCallback<Uuid>,
     pub on_toggle_topmost: UiCallback<Uuid>,
     pub on_disconnect_session: UiCallback<Uuid>,
     pub on_toggle_broadcast_bar: UiAction,
@@ -139,8 +189,10 @@ pub fn render_sessions_view(
     let on_disc_all = cb.on_disconnect_all;
     let on_focus = Rc::new(cb.on_focus_session);
     let on_full = Rc::new(cb.on_toggle_fullscreen);
-    let on_smart = Rc::new(cb.on_toggle_smart_sizing);
+    let on_display_mode = Rc::new(cb.on_set_display_mode);
     let on_zoom = Rc::new(cb.on_set_zoom);
+    let on_dpi = Rc::new(cb.on_set_desktop_scale);
+    let on_fit = Rc::new(cb.on_fit_to_window);
     let on_topmost = Rc::new(cb.on_toggle_topmost);
     let on_disconnect = Rc::new(cb.on_disconnect_session);
     let on_toggle_bbar = cb.on_toggle_broadcast_bar;
@@ -839,8 +891,10 @@ pub fn render_sessions_view(
                 bcast,
                 &on_focus,
                 &on_full,
-                &on_smart,
+                &on_display_mode,
                 &on_zoom,
+                &on_dpi,
+                &on_fit,
                 &on_topmost,
                 &on_set_master,
                 &on_toggle_target,
@@ -880,8 +934,10 @@ fn render_native_session_card(
     bcast: &owncore_protocol::BroadcastState,
     on_focus: &Rc<UiCallback<Uuid>>,
     on_full: &Rc<UiCallback<Uuid>>,
-    on_smart: &Rc<UiCallback<Uuid>>,
+    on_display_mode: &Rc<UiCallback2<Uuid, RdpDisplayMode>>,
     on_zoom: &Rc<UiCallback2<Uuid, u16>>,
+    on_dpi: &Rc<UiCallback2<Uuid, u16>>,
+    on_fit: &Rc<UiCallback<Uuid>>,
     on_topmost: &Rc<UiCallback<Uuid>>,
     on_set_master: &Rc<UiCallback<Uuid>>,
     on_toggle_target: &Rc<UiCallback<Uuid>>,
@@ -915,29 +971,83 @@ fn render_native_session_card(
     let raw_endpoint = format!("{}:{}", sess.host, sess.port);
     let endpoint_display = mask_if_private(&raw_endpoint, privacy_mode, mask_host);
     let (dw, dh) = sess.desktop_dimensions;
-    let zoom_label = format_zoom_label(sess.smart_sizing, sess.zoom_percent);
+    let (mode_label, mode_tone) =
+        format_display_mode_badge(sess.display_mode, sess.zoom_percent, sess.dynamic_supported);
+    let dpi_label = format_dpi_badge(sess.requested_dpi_scale, sess.effective_dpi_scale);
 
     let cb_focus = Rc::clone(on_focus);
     let cb_full = Rc::clone(on_full);
-    let cb_smart = Rc::clone(on_smart);
+    let cb_mode_dyn = Rc::clone(on_display_mode);
+    let cb_mode_fit = Rc::clone(on_display_mode);
+    let cb_fit = Rc::clone(on_fit);
     let cb_top = Rc::clone(on_topmost);
     let cb_master = Rc::clone(on_set_master);
     let cb_target = Rc::clone(on_toggle_target);
     let cb_pause = Rc::clone(on_toggle_paused);
     let cb_disc = Rc::clone(on_disconnect);
 
-    let mut zoom_row = div().flex().flex_wrap().items_center().gap(px(4.0)).child(
-        div()
-            .text_size(px(11.0))
-            .text_color(theme.text_muted)
-            .mr(px(2.0))
-            .child("缩放"),
-    );
+    // 第 1 行（显示）：动态分辨率 | 等比适应 | 50–200% | 适配窗口
+    let mut display_row = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .w(px(50.0))
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child("显示"),
+        )
+        .child(
+            button(
+                ("sess-mode-dyn", idx),
+                theme,
+                "动态分辨率",
+                None,
+                if sess.display_mode == RdpDisplayMode::DynamicResolution {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Secondary
+                },
+                ButtonSize::Xs,
+                !has_hwnd,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                if has_hwnd {
+                    cb_mode_dyn(sid, RdpDisplayMode::DynamicResolution, w, cx);
+                }
+            }),
+        )
+        .child(
+            button(
+                ("sess-mode-fit", idx),
+                theme,
+                "等比适应",
+                None,
+                if sess.display_mode == RdpDisplayMode::FitAspect {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Secondary
+                },
+                ButtonSize::Xs,
+                !has_hwnd,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                if has_hwnd {
+                    cb_mode_fit(sid, RdpDisplayMode::FitAspect, w, cx);
+                }
+            }),
+        );
 
     for &pct in ZOOM_PRESETS {
-        let active_zoom = !sess.smart_sizing && sess.zoom_percent == pct;
+        let active_zoom =
+            sess.display_mode == RdpDisplayMode::FixedZoom && sess.zoom_percent == pct;
         let cb_z = Rc::clone(on_zoom);
-        zoom_row = zoom_row.child(
+        display_row = display_row.child(
             button(
                 ("sess-zoom", idx * 1000 + usize::from(pct)),
                 theme,
@@ -951,9 +1061,70 @@ fn render_native_session_card(
                 ButtonSize::Xs,
                 !has_hwnd,
             )
+            .tabular_nums()
             .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                 if has_hwnd {
                     cb_z(sid, pct, w, cx);
+                }
+            }),
+        );
+    }
+
+    display_row = display_row.child(
+        button(
+            ("sess-fit-window", idx),
+            theme,
+            "适配窗口",
+            None,
+            ButtonVariant::Secondary,
+            ButtonSize::Xs,
+            !has_hwnd,
+        )
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            if has_hwnd {
+                cb_fit(sid, w, cx);
+            }
+        }),
+    );
+
+    // 第 2 行（远程 DPI）：跟随本机 (0) | 100% 125% 150% 175% 200%
+    let mut dpi_row = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .w(px(50.0))
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child("远程 DPI"),
+        );
+
+    for &scale in DPI_PRESETS {
+        let active_dpi = sess.requested_dpi_scale == scale;
+        let cb_d = Rc::clone(on_dpi);
+        dpi_row = dpi_row.child(
+            button(
+                ("sess-dpi", idx * 1000 + usize::from(scale)),
+                theme,
+                format_dpi_preset_label(scale),
+                None,
+                if active_dpi {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Ghost
+                },
+                ButtonSize::Xs,
+                !has_hwnd,
+            )
+            .tabular_nums()
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                if has_hwnd {
+                    cb_d(sid, scale, w, cx);
                 }
             }),
         );
@@ -965,7 +1136,7 @@ fn render_native_session_card(
     };
 
     surface_card(theme, SurfacePadding::Md, card_tone)
-        .w(px(442.0))
+        .w(px(456.0))
         .max_w_full()
         .gap(px(10.0))
         // 卡片顶行：状态点 + 名称 + 状态徽章 + 群控角色徽章
@@ -1037,11 +1208,14 @@ fn render_native_session_card(
         // 当前原生窗口特性状态胶囊行
         .child(
             div()
+                .w_full()
+                .flex_shrink_0()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap(px(5.0))
-                .child(badge(theme, zoom_label, SemanticTone::Accent, false))
+                .child(badge(theme, mode_label, mode_tone, false))
+                .child(badge(theme, dpi_label, SemanticTone::Neutral, false))
                 .when(sess.fullscreen, |el| {
                     el.child(badge(theme, "无边框全屏", SemanticTone::Violet, false))
                 })
@@ -1057,6 +1231,7 @@ fn render_native_session_card(
             el.child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .px(px(9.0))
                     .py(px(6.0))
                     .rounded(px(7.0))
@@ -1068,12 +1243,22 @@ fn render_native_session_card(
                     .child(SharedString::from(msg)),
             )
         })
-        // 缩放 50–200% 快速档位条
-        .child(zoom_row)
+        // 清晰两行显示与远程 DPI 控制区
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(display_row)
+                .child(dpi_row),
+        )
         // 卡片主操作按钮栏
         .child(
             div()
                 .w_full()
+                .flex_shrink_0()
                 .pt(px(6.0))
                 .border_t_1()
                 .border_color(theme.border_subtle)
@@ -1134,29 +1319,6 @@ fn render_native_session_card(
                                 move |_, w, cx| {
                                     if has_hwnd {
                                         cb_full(sid, w, cx);
-                                    }
-                                },
-                            ),
-                        )
-                        .child(
-                            button(
-                                ("sess-card-smart", idx),
-                                theme,
-                                "智能缩放",
-                                None,
-                                if sess.smart_sizing {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Secondary
-                                },
-                                ButtonSize::Xs,
-                                !has_hwnd,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_, w, cx| {
-                                    if has_hwnd {
-                                        cb_smart(sid, w, cx);
                                     }
                                 },
                             ),
@@ -1341,16 +1503,53 @@ mod tests {
     use owncore_rdp::{ScreenRect, is_valid_zoom_level};
 
     #[test]
-    fn zoom_presets_all_match_mstscax_allowed_levels() {
+    fn zoom_and_dpi_presets_and_badges_format_cleanly() {
         for &pct in ZOOM_PRESETS {
             assert!(
                 is_valid_zoom_level(pct),
                 "zoom preset {pct}% must be accepted by owncore-rdp"
             );
         }
-        assert_eq!(format_zoom_label(true, 100), "智能缩放");
-        assert_eq!(format_zoom_label(false, 0), "智能缩放");
-        assert_eq!(format_zoom_label(false, 125), "125%");
+        assert_eq!(DPI_PRESETS, &[0, 100, 125, 150, 175, 200]);
+
+        // 三态显示模式徽章（含远端不支持动态分辨率回退态）
+        assert_eq!(
+            format_display_mode_badge(RdpDisplayMode::DynamicResolution, 100, true),
+            ("动态分辨率".to_string(), SemanticTone::Accent)
+        );
+        assert_eq!(
+            format_display_mode_badge(RdpDisplayMode::DynamicResolution, 0, false),
+            ("等比适应(远端回退)".to_string(), SemanticTone::Amber)
+        );
+        assert_eq!(
+            format_display_mode_badge(RdpDisplayMode::FitAspect, 0, true),
+            ("等比适应窗口".to_string(), SemanticTone::Accent)
+        );
+        assert_eq!(
+            format_display_mode_badge(RdpDisplayMode::FitAspect, 0, false),
+            ("等比适应(远端回退)".to_string(), SemanticTone::Amber)
+        );
+        assert_eq!(
+            format_display_mode_badge(RdpDisplayMode::FixedZoom, 125, true),
+            ("画布 125%".to_string(), SemanticTone::Accent)
+        );
+        assert_eq!(
+            format_display_mode_badge(RdpDisplayMode::FixedZoom, 0, true),
+            ("画布 100%".to_string(), SemanticTone::Accent)
+        );
+
+        // 远程 DPI 徽章与按钮文案
+        assert_eq!(
+            format_dpi_badge(AUTO_DPI_SCALE_FACTOR, 150),
+            "DPI 自动 (150%)"
+        );
+        assert_eq!(
+            format_dpi_badge(AUTO_DPI_SCALE_FACTOR, 0),
+            "DPI 自动 (100%)"
+        );
+        assert_eq!(format_dpi_badge(125, 125), "DPI 125%");
+        assert_eq!(format_dpi_preset_label(AUTO_DPI_SCALE_FACTOR), "跟随本机");
+        assert_eq!(format_dpi_preset_label(175), "175%");
     }
 
     #[test]

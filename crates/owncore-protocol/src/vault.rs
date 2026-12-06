@@ -16,6 +16,9 @@ pub const BACKUP_HEADER_MAGIC: &str = "OWNCORE-BACKUP-V1";
 /// 加密备份清单版本号。
 pub const BACKUP_FORMAT_VERSION: u32 = 1;
 
+/// 自动跟随本机显示器 DPI 缩放标识（`0`）。
+pub const AUTO_DPI_SCALE_FACTOR: u16 = 0;
+
 /// 远程桌面 DPI 缩放百分比最小值（100%）。
 pub const MIN_DPI_SCALE_FACTOR: u16 = 100;
 
@@ -31,15 +34,15 @@ fn default_rdp_port() -> u16 {
 }
 
 fn default_rdp_width() -> u16 {
-    1280
+    0
 }
 
 fn default_rdp_height() -> u16 {
-    720
+    0
 }
 
 fn default_dpi_scale() -> u16 {
-    100
+    AUTO_DPI_SCALE_FACTOR
 }
 
 fn default_max_reconnect_attempts() -> u8 {
@@ -246,13 +249,37 @@ pub struct WindowPosition {
     pub y: i32,
 }
 
+/// RDP 显示与缩放三态互斥模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpDisplayMode {
+    /// 动态分辨率：远端分辨率随窗口物理像素实时同步，1:1 锐利；小窗 `< 800x600` 或远端不支持时自动等比居中适应。
+    #[default]
+    DynamicResolution,
+    /// 等比适应窗口：锁定远端分辨率绝不改写，`SmartSizing = true` + 严格宽高比 Letterbox/Pillarbox 居中。
+    FitAspect,
+    /// 固定画布倍率：`50/75/100/125/150/200%`，锁定远端分辨率，关闭 `SmartSizing`，写入 `ZoomLevel`，`100%` 即 1:1 原始像素。
+    FixedZoom,
+}
+
+impl RdpDisplayMode {
+    /// 返回中文展示名称（零 Emoji）。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DynamicResolution => "动态分辨率",
+            Self::FitAspect => "等比适应窗口",
+            Self::FixedZoom => "固定画布倍率",
+        }
+    }
+}
+
 /// 全局或最终解析后的完整 RDP 连接选项。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdpOptions {
-    /// 桌面宽度（`0` 表示自动适配窗口尺寸）。
+    /// 桌面宽度（`0` 表示自动适配窗口或显示器物理尺寸）。
     #[serde(default = "default_rdp_width")]
     pub width: u16,
-    /// 桌面高度（`0` 表示自动适配窗口尺寸）。
+    /// 桌面高度（`0` 表示自动适配窗口或显示器物理尺寸）。
     #[serde(default = "default_rdp_height")]
     pub height: u16,
     /// 是否以全屏模式启动。
@@ -285,7 +312,7 @@ pub struct RdpOptions {
     /// 自动重连最大尝试次数。
     #[serde(default = "default_max_reconnect_attempts")]
     pub max_reconnect_attempts: u8,
-    /// 是否启用智能缩放（窗口缩放时平滑缩放画面）。
+    /// 是否启用智能缩放（向后兼容旧版配置；优先由 [`display_mode`](Self::display_mode) 统一控制）。
     #[serde(default = "default_true")]
     pub smart_sizing: bool,
     /// 独立窗口是否默认置顶。
@@ -297,12 +324,15 @@ pub struct RdpOptions {
     /// 系统组合键转发模式。
     #[serde(default)]
     pub keyboard_hook_mode: KeyboardHookMode,
-    /// 远程桌面 DPI 缩放百分比（有效范围 `100..=300`）。
+    /// 远程桌面 DPI 缩放百分比（`0` 表示自动跟随本机显示器 DPI，非零有效范围 `100..=300`）。
     #[serde(default = "default_dpi_scale")]
     pub desktop_scale_factor: u16,
-    /// 是否启用 `DISPLAYCONTROL` 动态分辨率调整。
+    /// 是否启用 `DISPLAYCONTROL` 动态分辨率调整（向后兼容旧版配置；优先由 [`display_mode`](Self::display_mode) 统一控制）。
     #[serde(default = "default_true")]
     pub dynamic_resolution: bool,
+    /// 三态互斥显示模式（`None` 时按历史 JSON 的 `dynamic_resolution` / `smart_sizing` 自动推导）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<RdpDisplayMode>,
     /// 拆出窗口初始坐标（`None` 表示自动居中或按排列策略摆放）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_window_pos: Option<WindowPosition>,
@@ -329,15 +359,18 @@ impl Default for RdpOptions {
             keyboard_hook_mode: KeyboardHookMode::OnlyWhenFullScreen,
             desktop_scale_factor: default_dpi_scale(),
             dynamic_resolution: true,
+            display_mode: Some(RdpDisplayMode::DynamicResolution),
             initial_window_pos: None,
         }
     }
 }
 
 impl RdpOptions {
-    /// 将 DPI 缩放系数钳制至合法区间 `100..=300`。
+    /// 将 DPI 缩放系数钳制至合法区间：`0` 保留为自动跟随本机显示器 DPI，非零值钳制至 `100..=300`。
     pub const fn clamp_dpi_scale(scale: u16) -> u16 {
-        if scale < MIN_DPI_SCALE_FACTOR {
+        if scale == AUTO_DPI_SCALE_FACTOR {
+            AUTO_DPI_SCALE_FACTOR
+        } else if scale < MIN_DPI_SCALE_FACTOR {
             MIN_DPI_SCALE_FACTOR
         } else if scale > MAX_DPI_SCALE_FACTOR {
             MAX_DPI_SCALE_FACTOR
@@ -346,9 +379,58 @@ impl RdpOptions {
         }
     }
 
+    /// 解析当前生效的三态互斥显示模式（旧 JSON 缺失 `display_mode` 时按布尔标志向后兼容推导）。
+    pub const fn effective_display_mode(&self) -> RdpDisplayMode {
+        if let Some(mode) = self.display_mode {
+            mode
+        } else if self.dynamic_resolution {
+            RdpDisplayMode::DynamicResolution
+        } else if self.smart_sizing {
+            RdpDisplayMode::FitAspect
+        } else {
+            RdpDisplayMode::FixedZoom
+        }
+    }
+
+    /// 切换三态互斥显示模式，并同步更新向后兼容的 `dynamic_resolution` 与 `smart_sizing` 标志。
+    pub fn set_display_mode(&mut self, mode: RdpDisplayMode) {
+        self.display_mode = Some(mode);
+        self.dynamic_resolution = mode == RdpDisplayMode::DynamicResolution;
+        self.smart_sizing = mode != RdpDisplayMode::FixedZoom;
+    }
+
     /// 将主机级局部覆盖应用到全局基线配置，产出最终生效的 [`RdpOptions`]。
     pub fn apply_override(&self, ov: &RdpOptionsOverride) -> Self {
-        Self {
+        let base_mode = self.effective_display_mode();
+        let resolved_mode = if let Some(mode) = ov.display_mode {
+            mode
+        } else if ov.dynamic_resolution.is_some() || ov.smart_sizing.is_some() {
+            match (ov.dynamic_resolution, ov.smart_sizing) {
+                (Some(true), _) => RdpDisplayMode::DynamicResolution,
+                (Some(false), Some(true)) => RdpDisplayMode::FitAspect,
+                (Some(false), Some(false)) => RdpDisplayMode::FixedZoom,
+                (Some(false), None) => {
+                    if self.smart_sizing && base_mode != RdpDisplayMode::FixedZoom {
+                        RdpDisplayMode::FitAspect
+                    } else {
+                        RdpDisplayMode::FixedZoom
+                    }
+                }
+                (None, Some(false)) => RdpDisplayMode::FixedZoom,
+                (None, Some(true)) => {
+                    if base_mode == RdpDisplayMode::DynamicResolution {
+                        RdpDisplayMode::DynamicResolution
+                    } else {
+                        RdpDisplayMode::FitAspect
+                    }
+                }
+                (None, None) => base_mode,
+            }
+        } else {
+            base_mode
+        };
+
+        let mut merged = Self {
             width: ov.width.unwrap_or(self.width),
             height: ov.height.unwrap_or(self.height),
             fullscreen: ov.fullscreen.unwrap_or(self.fullscreen),
@@ -366,7 +448,7 @@ impl RdpOptions {
             max_reconnect_attempts: ov
                 .max_reconnect_attempts
                 .unwrap_or(self.max_reconnect_attempts),
-            smart_sizing: ov.smart_sizing.unwrap_or(self.smart_sizing),
+            smart_sizing: self.smart_sizing,
             window_topmost: ov.window_topmost.unwrap_or(self.window_topmost),
             persistent_bitmap_caching: ov
                 .persistent_bitmap_caching
@@ -375,9 +457,12 @@ impl RdpOptions {
             desktop_scale_factor: Self::clamp_dpi_scale(
                 ov.desktop_scale_factor.unwrap_or(self.desktop_scale_factor),
             ),
-            dynamic_resolution: ov.dynamic_resolution.unwrap_or(self.dynamic_resolution),
+            dynamic_resolution: self.dynamic_resolution,
+            display_mode: self.display_mode,
             initial_window_pos: ov.initial_window_pos.or(self.initial_window_pos),
-        }
+        };
+        merged.set_display_mode(resolved_mode);
+        merged
     }
 }
 
@@ -420,6 +505,8 @@ pub struct RdpOptionsOverride {
     pub desktop_scale_factor: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_resolution: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<RdpDisplayMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_window_pos: Option<WindowPosition>,
 }
@@ -920,6 +1007,111 @@ mod tests {
             Some(WindowPosition { x: 100, y: 80 })
         );
         assert!(merged.enable_nla);
+    }
+
+    #[test]
+    fn rdp_options_defaults_display_mode_and_legacy_json_compatibility() {
+        let def = RdpOptions::default();
+        assert_eq!(def.width, 0);
+        assert_eq!(def.height, 0);
+        assert_eq!(def.desktop_scale_factor, AUTO_DPI_SCALE_FACTOR);
+        assert_eq!(def.display_mode, Some(RdpDisplayMode::DynamicResolution));
+        assert_eq!(
+            def.effective_display_mode(),
+            RdpDisplayMode::DynamicResolution
+        );
+        assert_eq!(RdpOptions::clamp_dpi_scale(0), 0);
+        assert_eq!(RdpOptions::clamp_dpi_scale(50), 100);
+        assert_eq!(RdpOptions::clamp_dpi_scale(150), 150);
+        assert_eq!(RdpOptions::clamp_dpi_scale(400), 300);
+
+        // 旧版 JSON 缺失 display_mode 时的向后兼容推导
+        let legacy_dyn: RdpOptions = serde_json::from_str(
+            r#"{"width":1920,"height":1080,"dynamic_resolution":true,"smart_sizing":true}"#,
+        )
+        .expect("legacy dynamic");
+        assert_eq!(legacy_dyn.display_mode, None);
+        assert_eq!(
+            legacy_dyn.effective_display_mode(),
+            RdpDisplayMode::DynamicResolution
+        );
+
+        let legacy_fit: RdpOptions = serde_json::from_str(
+            r#"{"width":1920,"height":1080,"dynamic_resolution":false,"smart_sizing":true}"#,
+        )
+        .expect("legacy fit");
+        assert_eq!(legacy_fit.display_mode, None);
+        assert_eq!(
+            legacy_fit.effective_display_mode(),
+            RdpDisplayMode::FitAspect
+        );
+
+        let legacy_fixed: RdpOptions = serde_json::from_str(
+            r#"{"width":1920,"height":1080,"dynamic_resolution":false,"smart_sizing":false}"#,
+        )
+        .expect("legacy fixed");
+        assert_eq!(legacy_fixed.display_mode, None);
+        assert_eq!(
+            legacy_fixed.effective_display_mode(),
+            RdpDisplayMode::FixedZoom
+        );
+
+        // set_display_mode 同步互斥布尔标志
+        let mut opts = RdpOptions::default();
+        opts.set_display_mode(RdpDisplayMode::FitAspect);
+        assert_eq!(opts.display_mode, Some(RdpDisplayMode::FitAspect));
+        assert!(!opts.dynamic_resolution);
+        assert!(opts.smart_sizing);
+
+        opts.set_display_mode(RdpDisplayMode::FixedZoom);
+        assert_eq!(opts.display_mode, Some(RdpDisplayMode::FixedZoom));
+        assert!(!opts.dynamic_resolution);
+        assert!(!opts.smart_sizing);
+
+        // apply_override 合并显式 display_mode 及旧版布尔局部覆盖
+        let merged_explicit = def.apply_override(&RdpOptionsOverride {
+            display_mode: Some(RdpDisplayMode::FitAspect),
+            desktop_scale_factor: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(
+            merged_explicit.effective_display_mode(),
+            RdpDisplayMode::FitAspect
+        );
+        assert!(!merged_explicit.dynamic_resolution);
+        assert!(merged_explicit.smart_sizing);
+        assert_eq!(merged_explicit.desktop_scale_factor, 0);
+
+        let merged_disable_dyn = def.apply_override(&RdpOptionsOverride {
+            dynamic_resolution: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(
+            merged_disable_dyn.effective_display_mode(),
+            RdpDisplayMode::FitAspect
+        );
+
+        let merged_disable_smart = def.apply_override(&RdpOptionsOverride {
+            smart_sizing: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(
+            merged_disable_smart.effective_display_mode(),
+            RdpDisplayMode::FixedZoom
+        );
+        assert!(!merged_disable_smart.dynamic_resolution);
+        assert!(!merged_disable_smart.smart_sizing);
+
+        let mut base_fixed = RdpOptions::default();
+        base_fixed.set_display_mode(RdpDisplayMode::FixedZoom);
+        let merged_enable_smart = base_fixed.apply_override(&RdpOptionsOverride {
+            smart_sizing: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            merged_enable_smart.effective_display_mode(),
+            RdpDisplayMode::FitAspect
+        );
     }
 
     #[test]

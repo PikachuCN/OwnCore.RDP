@@ -13,8 +13,8 @@ use std::fmt;
 
 use owncore_protocol::{
     AudioRedirectionMode, ColorDepth, HostEntry, HostMark, KeyboardHookMode, NetworkSpeedProfile,
-    ProxyBinding, RdpOptions, RdpOptionsOverride, SecurityTier, SensitiveString, WindowPosition,
-    validate_host,
+    ProxyBinding, RdpDisplayMode, RdpOptions, RdpOptionsOverride, SecurityTier, SensitiveString,
+    WindowPosition, validate_host,
 };
 use uuid::Uuid;
 
@@ -115,6 +115,7 @@ pub struct BatchRdpOverrideState {
     pub keyboard_hook_mode: BatchFieldState<Option<KeyboardHookMode>>,
     pub desktop_scale_factor: BatchFieldState<Option<u16>>,
     pub dynamic_resolution: BatchFieldState<Option<bool>>,
+    pub display_mode: BatchFieldState<Option<RdpDisplayMode>>,
     pub initial_window_pos: BatchFieldState<Option<WindowPosition>>,
 }
 
@@ -139,6 +140,7 @@ impl Default for BatchRdpOverrideState {
             keyboard_hook_mode: BatchFieldState::Uniform(None),
             desktop_scale_factor: BatchFieldState::Uniform(None),
             dynamic_resolution: BatchFieldState::Uniform(None),
+            display_mode: BatchFieldState::Uniform(None),
             initial_window_pos: BatchFieldState::Uniform(None),
         }
     }
@@ -204,6 +206,8 @@ impl BatchRdpOverrideState {
                 items.iter().map(|o| o.dynamic_resolution),
             )
             .unwrap(),
+            display_mode: BatchFieldState::from_values(items.iter().map(|o| o.display_mode))
+                .unwrap(),
             initial_window_pos: BatchFieldState::from_values(
                 items.iter().map(|o| o.initial_window_pos),
             )
@@ -232,6 +236,7 @@ impl BatchRdpOverrideState {
             self.keyboard_hook_mode.is_updated(),
             self.desktop_scale_factor.is_updated(),
             self.dynamic_resolution.is_updated(),
+            self.display_mode.is_updated(),
             self.initial_window_pos.is_updated(),
         ]
         .into_iter()
@@ -292,6 +297,9 @@ impl BatchRdpOverrideState {
         }
         if let Some(&v) = self.smart_sizing.pending_update() {
             target.smart_sizing = v;
+            if !self.display_mode.is_updated() {
+                target.display_mode = None;
+            }
             changed += 1;
         }
         if let Some(&v) = self.window_topmost.pending_update() {
@@ -312,6 +320,28 @@ impl BatchRdpOverrideState {
         }
         if let Some(&v) = self.dynamic_resolution.pending_update() {
             target.dynamic_resolution = v;
+            if !self.display_mode.is_updated() {
+                target.display_mode = None;
+            }
+            changed += 1;
+        }
+        if let Some(&v) = self.display_mode.pending_update() {
+            target.display_mode = v;
+            if let Some(mode) = v {
+                if !self.dynamic_resolution.is_updated() {
+                    target.dynamic_resolution = Some(mode == RdpDisplayMode::DynamicResolution);
+                }
+                if !self.smart_sizing.is_updated() {
+                    target.smart_sizing = Some(mode != RdpDisplayMode::FixedZoom);
+                }
+            } else {
+                if !self.dynamic_resolution.is_updated() {
+                    target.dynamic_resolution = None;
+                }
+                if !self.smart_sizing.is_updated() {
+                    target.smart_sizing = None;
+                }
+            }
             changed += 1;
         }
         if let Some(&v) = self.initial_window_pos.pending_update() {

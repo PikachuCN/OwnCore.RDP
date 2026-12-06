@@ -14,8 +14,9 @@ use gpui::{
     svg,
 };
 use owncore_protocol::{
-    ColorDepth, ControlPlaneProxyMode, GroupEntry, PairingSessionMode, PairingStatus, ProxyAuth,
-    ProxyKind, ProxyProfile, RdpOptions, SshAuth, VaultRuntimeMode, mask_host, mask_if_private,
+    AUTO_DPI_SCALE_FACTOR, ColorDepth, ControlPlaneProxyMode, GroupEntry, PairingSessionMode,
+    PairingStatus, ProxyAuth, ProxyKind, ProxyProfile, RdpDisplayMode, RdpOptions, SshAuth,
+    VaultRuntimeMode, mask_host, mask_if_private,
 };
 use owncore_skin::{
     GlassPreset, MAX_GLASS_TRANSPARENCY, MAX_SCRIM_OPACITY, MAX_WALLPAPER_BLUR_PX, ResolvedTheme,
@@ -39,6 +40,48 @@ use crate::ui::primitives::{
 use crate::ui::text_input::TextInput;
 use crate::ui::{UiAction, UiCallback, UiCallback2};
 use crate::views::pairing_home::format_pairing_code_grouped;
+
+/// 默认 RDP 分辨率预设选项（`(0, 0)` 为自适应窗口，其余为常见固定分辨率）。
+pub const DEFAULT_RDP_RESOLUTION_PRESETS: &[(u16, u16, &str)] = &[
+    (0, 0, "自适应(推荐)"),
+    (1280, 720, "1280x720"),
+    (1600, 900, "1600x900"),
+    (1920, 1080, "1920x1080"),
+    (2560, 1440, "2560x1440"),
+];
+
+/// 默认远程 Windows DPI 预设选项（`0` 为自动跟随本机显示器 DPI）。
+pub const DEFAULT_RDP_DPI_PRESETS: &[(u16, &str)] = &[
+    (AUTO_DPI_SCALE_FACTOR, "跟随本机"),
+    (100, "100%"),
+    (125, "125%"),
+    (150, "150%"),
+    (175, "175%"),
+    (200, "200%"),
+];
+
+/// 返回三态互斥显示模式对应的中文行为说明（零 Emoji）。
+#[must_use]
+pub const fn rdp_display_mode_description(mode: RdpDisplayMode) -> &'static str {
+    match mode {
+        RdpDisplayMode::DynamicResolution => "随窗口实时同步远端分辨率，1:1 清晰无黑边",
+        RdpDisplayMode::FitAspect => "锁定远端分辨率并保持严格宽高比缩放，绝不拉伸变形",
+        RdpDisplayMode::FixedZoom => "按 100% 原始像素显示，超出窗口提供滚动条",
+    }
+}
+
+/// 应用全局默认 RDP 分辨率并联动切换防冲突显示模式（`0x0` -> 动态分辨率；固定尺寸 -> 等比适应）。
+pub fn apply_default_rdp_resolution(opts: &mut RdpOptions, width: u16, height: u16) {
+    if width == 0 || height == 0 {
+        opts.width = 0;
+        opts.height = 0;
+        opts.set_display_mode(RdpDisplayMode::DynamicResolution);
+    } else {
+        opts.width = width;
+        opts.height = height;
+        opts.set_display_mode(RdpDisplayMode::FitAspect);
+    }
+}
 
 /// 代理协议类型中文展示名称。
 #[must_use]
@@ -2929,6 +2972,20 @@ pub fn render_system_settings_modal(
     let settings = state.vault.settings().cloned().unwrap_or_default();
     let rdp = settings.default_rdp_options.clone();
     let priv_def = settings.privacy_mode_default;
+    let effective_mode = rdp.effective_display_mode();
+    let current_res = if rdp.width == 0 || rdp.height == 0 {
+        (0u16, 0u16)
+    } else {
+        (rdp.width, rdp.height)
+    };
+    let current_dpi = RdpOptions::clamp_dpi_scale(rdp.desktop_scale_factor);
+    let has_custom_res = current_res != (0, 0)
+        && !DEFAULT_RDP_RESOLUTION_PRESETS
+            .iter()
+            .any(|&(w, h, _)| (w, h) == current_res);
+    let has_custom_dpi = !DEFAULT_RDP_DPI_PRESETS
+        .iter()
+        .any(|&(dpi, _)| dpi == current_dpi);
 
     let on_close_beh = Rc::new(cb.on_set_close_behavior);
     let on_idle = Rc::new(cb.on_set_idle_lock_secs);
@@ -2936,23 +2993,122 @@ pub fn render_system_settings_modal(
     let on_rdp = Rc::new(cb.on_update_rdp_defaults);
     let on_close = Rc::new(cb.on_close);
 
-    let r1 = rdp.clone();
-    let r2 = rdp.clone();
-    let r3 = rdp.clone();
-    let r4 = rdp.clone();
-    let r5 = rdp.clone();
-    let r6 = rdp.clone();
-    let r7 = rdp.clone();
-    let r8 = rdp.clone();
+    let mut res_chips = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for (idx, &(w_px, h_px, label)) in DEFAULT_RDP_RESOLUTION_PRESETS.iter().enumerate() {
+        let active = current_res == (w_px, h_px);
+        let r_base = rdp.clone();
+        let cb_res = Rc::clone(&on_rdp);
+        res_chips = res_chips.child(
+            button(
+                ("ss-rdp-res", idx),
+                theme,
+                label,
+                None,
+                if active {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Secondary
+                },
+                ButtonSize::Xs,
+                !unlocked,
+            )
+            .tabular_nums()
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                if unlocked {
+                    let mut next = r_base.clone();
+                    apply_default_rdp_resolution(&mut next, w_px, h_px);
+                    cb_res(next, w, cx);
+                }
+            }),
+        );
+    }
+    if has_custom_res {
+        res_chips = res_chips.child(badge(
+            theme,
+            format!("当前 {}x{}", current_res.0, current_res.1),
+            SemanticTone::Neutral,
+            false,
+        ));
+    }
 
-    let cb_res = Rc::clone(&on_rdp);
+    let mut dpi_chips = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for (idx, &(dpi_val, label)) in DEFAULT_RDP_DPI_PRESETS.iter().enumerate() {
+        let active = current_dpi == dpi_val;
+        let r_base = rdp.clone();
+        let cb_dpi = Rc::clone(&on_rdp);
+        dpi_chips = dpi_chips.child(
+            button(
+                ("ss-rdp-dpi", idx),
+                theme,
+                label,
+                None,
+                if active {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Secondary
+                },
+                ButtonSize::Xs,
+                !unlocked,
+            )
+            .tabular_nums()
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                if unlocked {
+                    let mut next = r_base.clone();
+                    next.desktop_scale_factor = dpi_val;
+                    cb_dpi(next, w, cx);
+                }
+            }),
+        );
+    }
+    if has_custom_dpi {
+        dpi_chips = dpi_chips.child(badge(
+            theme,
+            format!("当前 {current_dpi}%"),
+            SemanticTone::Neutral,
+            false,
+        ));
+    }
+
+    let r_mode = rdp.clone();
+    let r_bpp = rdp.clone();
+    let r_full = rdp.clone();
+    let r_nla = rdp.clone();
+    let r_clip = rdp.clone();
+    let r_reconn = rdp.clone();
+
+    let cb_mode = Rc::clone(&on_rdp);
     let cb_bpp = Rc::clone(&on_rdp);
-    let cb_dpi = Rc::clone(&on_rdp);
+    let cb_full = Rc::clone(&on_rdp);
     let cb_nla = Rc::clone(&on_rdp);
     let cb_clip = Rc::clone(&on_rdp);
     let cb_reconn = Rc::clone(&on_rdp);
-    let cb_smart = Rc::clone(&on_rdp);
-    let cb_dyn = Rc::clone(&on_rdp);
+
+    let res_hint: SharedString = if current_res == (0, 0) {
+        "按原生窗口尺寸自动协商，并联动开启「动态分辨率」".into()
+    } else {
+        format!(
+            "默认固定 {}x{}，已自动切至「等比适应」防覆盖（可在下方手动改回）",
+            current_res.0, current_res.1
+        )
+        .into()
+    };
+    let dpi_hint: SharedString = if current_dpi == AUTO_DPI_SCALE_FACTOR {
+        "自动读取当前显示器缩放比并在拖屏时实时同步".into()
+    } else {
+        format!("固定通知远端 Windows 使用 {current_dpi}% 缩放").into()
+    };
 
     let body = div()
         .w_full()
@@ -3047,62 +3203,123 @@ pub fn render_system_settings_modal(
         )
         .child(
             modal_section(theme)
+                .child(field_label(
+                    theme,
+                    "默认 RDP 显示与缩放",
+                    Some("新会话与未单独覆盖的主机均默认继承".into()),
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .child("默认分辨率"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child(res_hint),
+                                ),
+                        )
+                        .child(res_chips),
+                )
                 .child(setting_row(
                     theme,
-                    "默认桌面分辨率",
-                    None,
+                    "窗口缩放与比例",
+                    Some(rdp_display_mode_description(effective_mode).into()),
                     segmented_control(
-                        "ss-rdp-res",
+                        "ss-rdp-mode",
                         theme,
-                        rdp.width,
+                        effective_mode,
                         vec![
                             SegmentOption {
-                                value: 0u16,
-                                label: "自动".into(),
+                                value: RdpDisplayMode::DynamicResolution,
+                                label: "动态分辨率".into(),
                                 icon: None,
                             },
                             SegmentOption {
-                                value: 1280u16,
-                                label: "1280x720".into(),
+                                value: RdpDisplayMode::FitAspect,
+                                label: "等比适应".into(),
                                 icon: None,
                             },
                             SegmentOption {
-                                value: 1920u16,
-                                label: "1920x1080".into(),
-                                icon: None,
-                            },
-                            SegmentOption {
-                                value: 2560u16,
-                                label: "2560x1440".into(),
+                                value: RdpDisplayMode::FixedZoom,
+                                label: "1:1 原尺寸".into(),
                                 icon: None,
                             },
                         ],
-                        move |w_px, w, cx| {
+                        move |mode, w, cx| {
                             if unlocked {
-                                let mut next = r1.clone();
-                                next.width = w_px;
-                                next.height = match w_px {
-                                    0 => 0,
-                                    1280 => 720,
-                                    1920 => 1080,
-                                    2560 => 1440,
-                                    _ => 720,
-                                };
-                                cb_res(next, w, cx);
+                                let mut next = r_mode.clone();
+                                next.set_display_mode(mode);
+                                cb_mode(next, w, cx);
                             }
                         },
                     )
                     .into_any_element(),
                     true,
                 ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .child("远程 Windows DPI"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child(dpi_hint),
+                                ),
+                        )
+                        .child(dpi_chips),
+                )
                 .child(setting_row(
                     theme,
-                    "色彩深度与远程 DPI",
-                    None,
+                    "色彩深度与启动方式",
+                    Some("默认像素色深及连接后的初始窗口形态".into()),
                     div()
+                        .flex_shrink_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(10.0))
                         .child(segmented_control(
                             "ss-rdp-bpp",
                             theme,
@@ -3126,52 +3343,58 @@ pub fn render_system_settings_modal(
                             ],
                             move |bpp, w, cx| {
                                 if unlocked {
-                                    let mut next = r2.clone();
+                                    let mut next = r_bpp.clone();
                                     next.color_depth = bpp;
                                     cb_bpp(next, w, cx);
                                 }
                             },
                         ))
-                        .child(segmented_control(
-                            "ss-rdp-dpi",
-                            theme,
-                            rdp.desktop_scale_factor,
-                            vec![
-                                SegmentOption {
-                                    value: 100u16,
-                                    label: "100%".into(),
-                                    icon: None,
-                                },
-                                SegmentOption {
-                                    value: 125u16,
-                                    label: "125%".into(),
-                                    icon: None,
-                                },
-                                SegmentOption {
-                                    value: 150u16,
-                                    label: "150%".into(),
-                                    icon: None,
-                                },
-                            ],
-                            move |dpi, w, cx| {
-                                if unlocked {
-                                    let mut next = r3.clone();
-                                    next.desktop_scale_factor = dpi;
-                                    cb_dpi(next, w, cx);
-                                }
-                            },
-                        ))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child("启动自动全屏"),
+                                )
+                                .child(
+                                    toggle_switch(
+                                        "ss-rdp-fullscreen",
+                                        theme,
+                                        rdp.fullscreen,
+                                        !unlocked,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, w, cx| {
+                                            if unlocked {
+                                                let mut next = r_full.clone();
+                                                next.fullscreen = !next.fullscreen;
+                                                cb_full(next, w, cx);
+                                            }
+                                        },
+                                    ),
+                                ),
+                        )
                         .into_any_element(),
-                    true,
-                ))
+                    false,
+                )),
+        )
+        .child(
+            modal_section(theme)
+                .child(field_label(theme, "安全与会话策略", None))
                 .child(setting_row(
                     theme,
                     "强制 CredSSP / NLA 预认证",
-                    None,
+                    Some("在建立远程桌面会话前完成网络级别身份验证".into()),
                     toggle_switch("ss-rdp-nla", theme, rdp.enable_nla, !unlocked)
                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                             if unlocked {
-                                let mut next = r4.clone();
+                                let mut next = r_nla.clone();
                                 next.enable_nla = !next.enable_nla;
                                 cb_nla(next, w, cx);
                             }
@@ -3182,11 +3405,11 @@ pub fn render_system_settings_modal(
                 .child(setting_row(
                     theme,
                     "双向文本剪贴板同步 (CLIPRDR)",
-                    None,
+                    Some("在本机与远程桌面间同步纯文本剪贴板内容".into()),
                     toggle_switch("ss-rdp-clip", theme, rdp.redirect_clipboard, !unlocked)
                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                             if unlocked {
-                                let mut next = r5.clone();
+                                let mut next = r_clip.clone();
                                 next.redirect_clipboard = !next.redirect_clipboard;
                                 cb_clip(next, w, cx);
                             }
@@ -3196,102 +3419,16 @@ pub fn render_system_settings_modal(
                 ))
                 .child(setting_row(
                     theme,
-                    "自动重连 / 智能缩放 / 动态分辨率",
-                    None,
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child("重连"),
-                                )
-                                .child(
-                                    toggle_switch(
-                                        "ss-rdp-reconn",
-                                        theme,
-                                        rdp.auto_reconnect,
-                                        !unlocked,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        move |_, w, cx| {
-                                            if unlocked {
-                                                let mut next = r6.clone();
-                                                next.auto_reconnect = !next.auto_reconnect;
-                                                cb_reconn(next, w, cx);
-                                            }
-                                        },
-                                    ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child("缩放"),
-                                )
-                                .child(
-                                    toggle_switch(
-                                        "ss-rdp-smart",
-                                        theme,
-                                        rdp.smart_sizing,
-                                        !unlocked,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        move |_, w, cx| {
-                                            if unlocked {
-                                                let mut next = r7.clone();
-                                                next.smart_sizing = !next.smart_sizing;
-                                                cb_smart(next, w, cx);
-                                            }
-                                        },
-                                    ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child("动态"),
-                                )
-                                .child(
-                                    toggle_switch(
-                                        "ss-rdp-dyn",
-                                        theme,
-                                        rdp.dynamic_resolution,
-                                        !unlocked,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        move |_, w, cx| {
-                                            if unlocked {
-                                                let mut next = r8.clone();
-                                                next.dynamic_resolution = !next.dynamic_resolution;
-                                                cb_dyn(next, w, cx);
-                                            }
-                                        },
-                                    ),
-                                ),
-                        )
+                    "断线自动重连",
+                    Some("网络短暂抖动中断时按指数退避自动重连会话".into()),
+                    toggle_switch("ss-rdp-reconn", theme, rdp.auto_reconnect, !unlocked)
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            if unlocked {
+                                let mut next = r_reconn.clone();
+                                next.auto_reconnect = !next.auto_reconnect;
+                                cb_reconn(next, w, cx);
+                            }
+                        })
                         .into_any_element(),
                     false,
                 )),
@@ -3303,7 +3440,7 @@ pub fn render_system_settings_modal(
     modal_shell(
         "modal-system-settings",
         theme,
-        px(620.0),
+        px(640.0),
         "系统设置",
         Some("全局默认原生 RDP 参数、安全锁屏与系统托盘策略".into()),
         body,

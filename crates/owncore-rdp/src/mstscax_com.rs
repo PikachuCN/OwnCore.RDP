@@ -29,6 +29,42 @@ pub const ALLOWED_DESKTOP_SCALE_FACTORS: [u16; 7] = [100, 125, 150, 175, 200, 25
 /// `DeviceScaleFactor` 固定协议基线值（100%），确保远程 DPI 缩放完全由 `DesktopScaleFactor` 控制。
 pub const FIXED_DEVICE_SCALE_FACTOR: u32 = 100;
 
+/// COM `E_UNEXPECTED` (`0x8000FFFF`)：常见于刚完成登录、`DISPLAYCONTROL` 通道尚未就绪时调用 `UpdateSessionDisplaySettings`。
+pub const E_UNEXPECTED: i32 = 0x8000_FFFFu32 as i32;
+
+/// `MsRdpClientHost::configure` 的显示分辨率、DPI 缩放与初始 `SmartSizing` 覆盖参数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MstscaxConfigureOptions {
+    /// 覆盖建连初始远程桌面分辨率（自动/全屏模式下由窗口或显示器物理尺寸推导，写入前强制钳制 `800..=8192` x `600..=8192` 并偶数对齐）。
+    pub override_dimensions: Option<(u16, u16)>,
+    /// 覆盖建连初始远程 DPI 缩放百分比（自动 DPI 模式下由 `GetDpiForWindow` 换算）。
+    pub override_desktop_scale: Option<u16>,
+    /// 建连前写入 ActiveX 的初始 `SmartSizing` 开关。
+    pub initial_smart_sizing: bool,
+}
+
+/// 将远程桌面宽高钳制至 `800..=8192` x `600..=8192` 并向下偶数对齐（满足 `DISPLAYCONTROL` 协议要求）。
+#[must_use]
+pub const fn normalize_rdp_dimensions(width: u16, height: u16) -> (u16, u16) {
+    let clamped_w = if width < 800 {
+        800
+    } else if width > 8192 {
+        8192
+    } else {
+        width
+    };
+    let clamped_h = if height < 600 {
+        600
+    } else if height > 8192 {
+        8192
+    } else {
+        height
+    };
+    let w = clamped_w & !1;
+    let h = clamped_h & !1;
+    (if w < 800 { 800 } else { w }, if h < 600 { 600 } else { h })
+}
+
 /// 检查缩放倍率值是否合法（`0` = SmartSizing，或 `50/75/100/125/150/200`）。
 #[must_use]
 pub fn is_valid_zoom_level(zoom: u16) -> bool {
@@ -52,6 +88,17 @@ pub fn normalize_desktop_scale_factor(raw: u16) -> u32 {
         }
     }
     u32::from(best)
+}
+
+/// 将 Win32 窗口 DPI（`96->100, 120->125, 144->150, 168->175, 192->200, 240->250, 288->300, 0->100`）
+/// 按四舍五入百分比吸附至 [`ALLOWED_DESKTOP_SCALE_FACTORS`]。
+#[must_use]
+pub fn dpi_to_desktop_scale_factor(dpi: u32) -> u16 {
+    if dpi == 0 {
+        return 100;
+    }
+    let pct = ((u64::from(dpi) * 100 + 48) / 96).min(u64::from(u16::MAX)) as u16;
+    normalize_desktop_scale_factor(pct) as u16
 }
 
 /// 将协议层 [`NetworkSpeedProfile`] 映射为 `(NetworkConnectionType, PerformanceFlags, BandwidthDetection)`。
@@ -278,15 +325,10 @@ pub fn validate_session_config(
             "不支持的 RDP 色彩深度: {depth}"
         )));
     }
-    let width = if config.options.width == 0 {
-        1280
+    let (width, height) = if config.options.width == 0 || config.options.height == 0 {
+        (1280, 720)
     } else {
-        config.options.width.clamp(640, 8192)
-    };
-    let height = if config.options.height == 0 {
-        720
-    } else {
-        config.options.height.clamp(480, 8192)
+        normalize_rdp_dimensions(config.options.width, config.options.height)
     };
     Ok((width, height, depth))
 }
@@ -305,10 +347,11 @@ mod imp {
     use zeroize::{Zeroize as _, Zeroizing};
 
     use super::{
-        ALLOWED_DESKTOP_SCALE_FACTORS, FIXED_DEVICE_SCALE_FACTOR, MstscaxClientVersion,
-        MstscaxEvent, MstscaxProbeReport, ZoomSettingsAccess, apply_zoom_mode, current_zoom_mode,
-        is_valid_zoom_level, map_audio_mode, map_keyboard_hook_mode, map_network_profile,
-        normalize_desktop_scale_factor, validate_session_config,
+        ALLOWED_DESKTOP_SCALE_FACTORS, E_UNEXPECTED, FIXED_DEVICE_SCALE_FACTOR,
+        MstscaxClientVersion, MstscaxConfigureOptions, MstscaxEvent, MstscaxProbeReport,
+        ZoomSettingsAccess, apply_zoom_mode, current_zoom_mode, is_valid_zoom_level,
+        map_audio_mode, map_keyboard_hook_mode, map_network_profile,
+        normalize_desktop_scale_factor, normalize_rdp_dimensions, validate_session_config,
     };
     use crate::RdpError;
 
@@ -326,6 +369,7 @@ mod imp {
     const E_INVALIDARG: Hresult = 0x8007_0057u32 as i32;
     const DISP_E_MEMBERNOTFOUND: Hresult = 0x8002_0003u32 as i32;
     const DISP_E_UNKNOWNNAME: Hresult = 0x8002_0006u32 as i32;
+    const DISP_E_EXCEPTION: Hresult = 0x8002_0009u32 as i32;
 
     const CLSCTX_INPROC_SERVER: u32 = 1;
     const OLECLOSE_NOSAVE: u32 = 1;
@@ -742,6 +786,40 @@ mod imp {
         scode: Hresult,
     }
 
+    impl ExcepInfo {
+        const fn zeroed() -> Self {
+            Self {
+                w_code: 0,
+                w_reserved: 0,
+                bstr_source: null_mut(),
+                bstr_description: null_mut(),
+                bstr_help_file: null_mut(),
+                dw_help_context: 0,
+                pv_reserved: null_mut(),
+                pfn_deferred_fill_in: null_mut(),
+                scode: 0,
+            }
+        }
+
+        fn free_bstrs(&mut self) {
+            // SAFETY: 若 COM Invoke 写入了 BSTR 字段，由调用方负责释放。
+            unsafe {
+                if !self.bstr_source.is_null() {
+                    SysFreeString(self.bstr_source);
+                    self.bstr_source = null_mut();
+                }
+                if !self.bstr_description.is_null() {
+                    SysFreeString(self.bstr_description);
+                    self.bstr_description = null_mut();
+                }
+                if !self.bstr_help_file.is_null() {
+                    SysFreeString(self.bstr_help_file);
+                    self.bstr_help_file = null_mut();
+                }
+            }
+        }
+    }
+
     #[link(name = "ole32")]
     unsafe extern "system" {
         pub fn OleInitialize(pv_reserved: *mut c_void) -> Hresult;
@@ -1007,12 +1085,37 @@ mod imp {
         Ok(result)
     }
 
-    fn dispatch_call_method(
+    fn dispatch_call_method_hr(
         disp: &ComPtr,
         name: &str,
         args_logical_order: &[OwnedVariant],
-    ) -> Result<OwnedVariant, RdpError> {
-        let dispid = dispatch_get_id(disp, name)?;
+    ) -> Result<OwnedVariant, Hresult> {
+        let wide = to_wide_null(name);
+        let name_ptr = wide.as_ptr();
+        let mut dispid: i32 = 0;
+        // SAFETY: `IDispatch` slot 5 为 `GetIDsOfNames`。
+        let hr_id = unsafe {
+            let fn_ptr: unsafe extern "system" fn(
+                *mut c_void,
+                *const Guid,
+                *const *const u16,
+                u32,
+                u32,
+                *mut i32,
+            ) -> Hresult = std::mem::transmute(vtable_slot(disp.as_raw(), 5));
+            fn_ptr(
+                disp.as_raw(),
+                &GUID_NULL,
+                &name_ptr,
+                1,
+                LOCALE_USER_DEFAULT,
+                &mut dispid,
+            )
+        };
+        if hr_id < 0 {
+            return Err(hr_id);
+        }
+
         // COM Automation 约定：`DISPPARAMS.rgvarg` 须按实参逆序排列。
         let mut reversed: Vec<Variant> = args_logical_order.iter().rev().map(|v| v.0).collect();
         let mut params = DispParams {
@@ -1026,6 +1129,7 @@ mod imp {
             c_named_args: 0,
         };
         let mut result = OwnedVariant::empty();
+        let mut excep = ExcepInfo::zeroed();
         // SAFETY: `IDispatch::Invoke` 只借用 `reversed` 中实参副本，所有权仍归 `args_logical_order`。
         let hr = unsafe {
             let fn_ptr: unsafe extern "system" fn(
@@ -1047,12 +1151,35 @@ mod imp {
                 DISPATCH_METHOD,
                 &mut params,
                 &mut result.0,
-                null_mut(),
+                &mut excep,
                 null_mut(),
             )
         };
-        check_hr(hr, &format!("调用 RDP 方法 '{name}'"))?;
-        Ok(result)
+        let effective_hr = if hr == DISP_E_EXCEPTION && excep.scode < 0 {
+            excep.scode
+        } else {
+            hr
+        };
+        excep.free_bstrs();
+        if effective_hr < 0 {
+            Err(effective_hr)
+        } else {
+            Ok(result)
+        }
+    }
+
+    fn dispatch_call_method(
+        disp: &ComPtr,
+        name: &str,
+        args_logical_order: &[OwnedVariant],
+    ) -> Result<OwnedVariant, RdpError> {
+        match dispatch_call_method_hr(disp, name, args_logical_order) {
+            Ok(val) => Ok(val),
+            Err(hr) => {
+                check_hr(hr, &format!("调用 RDP 方法 '{name}'"))?;
+                unreachable!()
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1631,6 +1758,7 @@ mod imp {
         advise_cookie: u32,
         connected: bool,
         zoom_percent: u16,
+        zoom_applied: bool,
         desktop_scale: u32,
         last_display_size: (u32, u32),
     }
@@ -1692,6 +1820,7 @@ mod imp {
                 advise_cookie: 0,
                 connected: false,
                 zoom_percent: 0,
+                zoom_applied: false,
                 desktop_scale: 100,
                 last_display_size: (0, 0),
             };
@@ -1879,6 +2008,36 @@ mod imp {
         #[must_use]
         pub const fn zoom_percent(&self) -> u16 {
             self.zoom_percent
+        }
+
+        /// 当前缓存的缩放倍率是否尚未真正写入 COM 控件（例如握手期提前切换了固定倍率，待 `LoginComplete` 补刷）。
+        #[must_use]
+        pub const fn needs_zoom_sync(&self) -> bool {
+            !self.zoom_applied
+        }
+
+        /// 标记缩放状态需在下次布局同步时向 COM 复核补刷（如自动重连后）。
+        pub const fn invalidate_zoom_sync(&mut self) {
+            self.zoom_applied = false;
+        }
+
+        /// 当前 `SmartSizing` 是否处于启用状态。
+        #[must_use]
+        pub const fn is_smart_sizing(&self) -> bool {
+            self.zoom_percent == 0
+        }
+
+        /// 返回当前生效的远程桌面 DPI 缩放百分比（`100..=300`）。
+        #[must_use]
+        pub const fn desktop_scale(&self) -> u16 {
+            self.desktop_scale as u16
+        }
+
+        /// 在收到 `OnRemoteDesktopSizeChange` 事件后同步记录远端实际分辨率，防止后续动态更新误判跳过。
+        pub fn sync_remote_desktop_size(&mut self, w: u32, h: u32) {
+            if w > 0 && h > 0 {
+                self.last_display_size = (w, h);
+            }
         }
 
         /// 调整就地激活 ActiveX 控件的客户区矩形。
@@ -2202,11 +2361,14 @@ mod imp {
             connect_host: &str,
             connect_port: u16,
             password: &SecretString,
-            override_dimensions: Option<(u16, u16)>,
+            configure_opts: MstscaxConfigureOptions,
         ) -> Result<(u16, u16), RdpError> {
             let (base_w, base_h, depth) =
                 validate_session_config(config, connect_host, connect_port)?;
-            let (width, height) = override_dimensions.unwrap_or((base_w, base_h));
+            let (raw_w, raw_h) = configure_opts
+                .override_dimensions
+                .unwrap_or((base_w, base_h));
+            let (width, height) = normalize_rdp_dimensions(raw_w, raw_h);
             let opts = &config.options;
 
             let disp = self.dispatch_ref()?;
@@ -2292,7 +2454,7 @@ mod imp {
             dispatch_put_property(
                 &adv,
                 "SmartSizing",
-                OwnedVariant::from_bool(opts.smart_sizing),
+                OwnedVariant::from_bool(configure_opts.initial_smart_sizing),
             )?;
             dispatch_put_property(
                 &adv,
@@ -2329,8 +2491,16 @@ mod imp {
                 OwnedVariant::from_i32(map_keyboard_hook_mode(opts.keyboard_hook_mode)),
             )?;
 
-            self.configure_desktop_scale(opts.desktop_scale_factor)?;
-            self.zoom_percent = if opts.smart_sizing { 0 } else { 100 };
+            let effective_scale = configure_opts
+                .override_desktop_scale
+                .unwrap_or(opts.desktop_scale_factor);
+            self.configure_desktop_scale(effective_scale)?;
+            self.zoom_percent = if configure_opts.initial_smart_sizing {
+                0
+            } else {
+                100
+            };
+            self.zoom_applied = true;
             self.set_password(Some(password))?;
             self.last_display_size = (u32::from(width), u32::from(height));
 
@@ -2351,6 +2521,7 @@ mod imp {
                 let _ = dispatch_call_method(disp, "Disconnect", &[]);
             }
             self.connected = false;
+            self.zoom_applied = false;
         }
 
         /// 查询 `IMsRdpClient::GetErrorDescription(discReason, extendedReason)` 获取系统本地化断线说明。
@@ -2378,6 +2549,7 @@ mod imp {
             let adv = self.advanced_settings()?;
             dispatch_put_property(&adv, "SmartSizing", OwnedVariant::from_bool(enabled))?;
             self.zoom_percent = if enabled { 0 } else { 100 };
+            self.zoom_applied = true;
             Ok(())
         }
 
@@ -2388,7 +2560,8 @@ mod imp {
                     "不支持的画布显示倍率: {zoom_percent}%"
                 )));
             }
-            // 未登录完成前绝不写入 ZoomLevel，防止旧版 mstscax 在空会话上崩溃
+            // 未登录完成前绝不写入 ZoomLevel，防止旧版 mstscax 在空会话上崩溃；
+            // 若目标为固定倍率（非 0），则标记 `zoom_applied = false`，待 `LoginComplete` 后补刷入 COM。
             if !self.connected {
                 self.zoom_percent = zoom_percent;
                 let adv = self.advanced_settings()?;
@@ -2397,6 +2570,7 @@ mod imp {
                     "SmartSizing",
                     OwnedVariant::from_bool(zoom_percent == 0),
                 );
+                self.zoom_applied = zoom_percent == 0;
                 return Ok(());
             }
 
@@ -2421,10 +2595,14 @@ mod imp {
                     && is_valid_zoom_level(actual)
                 {
                     self.zoom_percent = actual;
+                    self.zoom_applied = true;
+                } else {
+                    self.zoom_applied = false;
                 }
                 return Err(err);
             }
             self.zoom_percent = zoom_percent;
+            self.zoom_applied = true;
             Ok(())
         }
 
@@ -2464,7 +2642,15 @@ mod imp {
                 OwnedVariant::from_u32(desktop_scale),
                 OwnedVariant::from_u32(FIXED_DEVICE_SCALE_FACTOR),
             ];
-            let _ = dispatch_call_method(disp, "UpdateSessionDisplaySettings", &args)?;
+            if let Err(hr) = dispatch_call_method_hr(disp, "UpdateSessionDisplaySettings", &args) {
+                if hr == E_UNEXPECTED {
+                    return Err(RdpError::DisplayUpdatePending { hresult: hr as u32 });
+                }
+                return Err(RdpError::Com(format!(
+                    "调用 RDP 方法 'UpdateSessionDisplaySettings' 失败（HRESULT 0x{:08X}）",
+                    hr as u32
+                )));
+            }
             self.last_display_size = (adj_w, adj_h);
             self.desktop_scale = desktop_scale;
             Ok((adj_w as u16, adj_h as u16))
@@ -2523,6 +2709,7 @@ mod imp {
                 }
             }
             self.connected = false;
+            self.zoom_applied = false;
         }
 
         /// 在不建立任何网络连接的前提下，完整校验系统 COM 控件的全部安全与显示属性回读。
@@ -2556,7 +2743,11 @@ mod imp {
                 &synthetic_cfg.host,
                 synthetic_cfg.port,
                 &synthetic_pass,
-                None,
+                MstscaxConfigureOptions {
+                    override_dimensions: None,
+                    override_desktop_scale: None,
+                    initial_smart_sizing: true,
+                },
             )?;
 
             let adv = self.advanced_settings()?;
@@ -2607,6 +2798,20 @@ mod imp {
                 NetworkSpeedProfile::Lan,
             ] {
                 self.configure_network_performance(profile)?;
+            }
+
+            // 校验握手期提前切换固定倍率会标记待补刷，随后还原为 SmartSizing
+            self.set_zoom(125)?;
+            if self.zoom_percent() != 125 || !self.needs_zoom_sync() {
+                return Err(RdpError::Com(
+                    "握手期提前切换固定倍率后未正确标记 needs_zoom_sync".to_owned(),
+                ));
+            }
+            self.set_smart_sizing(true)?;
+            if self.zoom_percent() != 0 || self.needs_zoom_sync() {
+                return Err(RdpError::Com(
+                    "还原 SmartSizing 后未清除 needs_zoom_sync 状态".to_owned(),
+                ));
             }
 
             // 清理临时探针密码

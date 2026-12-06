@@ -12,15 +12,18 @@ use gpui::{
 };
 use owncore_crypto::{KdfParams as CryptoKdfParams, SecretString};
 use owncore_protocol::{
-    BroadcastCoordinateMode, ColumnDef, ControlPlaneProxyMode, CredentialSource, DEFAULT_RDP_PORT,
-    ErrorCode, GroupEntry, HostEntry, PairingSessionMode, PairingStatus, ProxyAuth, ProxyBinding,
-    ProxyKind, ProxyProfile, RdpInputEvent, RdpOptions, RdpSessionConfig, RdpSessionState,
-    ReportTicketRequest, ResolvedProxyTarget, SecretRecord, SecurityTier, SensitiveString, SshAuth,
-    TicketSessionState, TicketStatus, TotpUnlockRequest, VaultItemType, VaultPushRequest,
-    VaultRuntimeMode, WindowArrangeMode, parse_host_port, validate_host,
+    AUTO_DPI_SCALE_FACTOR, BroadcastCoordinateMode, ColumnDef, ControlPlaneProxyMode,
+    CredentialSource, DEFAULT_RDP_PORT, ErrorCode, GroupEntry, HostEntry, PairingSessionMode,
+    PairingStatus, ProxyAuth, ProxyBinding, ProxyKind, ProxyProfile, RdpDisplayMode, RdpInputEvent,
+    RdpOptions, RdpOptionsOverride, RdpSessionConfig, RdpSessionState, ReportTicketRequest,
+    ResolvedProxyTarget, SecretRecord, SecurityTier, SensitiveString, SshAuth, TicketSessionState,
+    TicketStatus, TotpUnlockRequest, VaultItemType, VaultPushRequest, VaultRuntimeMode,
+    WindowArrangeMode, parse_host_port, validate_host,
 };
 use owncore_proxy::{probe_proxy, probe_target_via_proxy};
-use owncore_rdp::{NativeHwndBroadcastTarget, RdpConnectRequest, RdpEvent};
+use owncore_rdp::{
+    NativeHwndBroadcastTarget, RdpConnectRequest, RdpEvent, normalize_desktop_scale_factor,
+};
 use owncore_skin::{
     GlassPreset, GlassTuning, ResolvedTheme, SemanticTone, SkinExportRequest, ThemeMode,
     WallpaperFit, WindowMaterial,
@@ -45,7 +48,8 @@ use crate::state::{
     AppAsyncEvent, AppearanceStudioTab, CloudSyncResult, DesktopState, GroupEditorState,
     GroupFilter, HostModalMode, ImportModalState, ImportSourceTab, MemoryReplayTransport,
     NativeSessionItem, PairingDisplayMeta, PasswordPromptState, ProxyEditorState, SecondaryModal,
-    ToolbarMenu, current_unix_secs, host_requires_phone_approval, is_server_url_configured,
+    ToolbarMenu, apply_host_rdp_override_fields, current_unix_secs, host_requires_phone_approval,
+    is_server_url_configured, load_host_rdp_override_fields,
     resolve_existing_proxy_secret_and_notes,
 };
 use crate::ui::backdrop::render_backdrop_layers;
@@ -59,8 +63,8 @@ use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::titlebar::render_titlebar;
 use crate::ui::toast::render_toast_stack;
 use crate::views::hosts::{
-    HostModalInputs, HostsViewCallbacks, ImportModalInputs, render_host_editor_modal,
-    render_hosts_view, render_import_modal,
+    HostModalInputs, HostRdpOverrideCallbacks, HostsViewCallbacks, ImportModalInputs,
+    render_host_editor_modal, render_hosts_view, render_import_modal,
 };
 use crate::views::modals::{
     AppearanceModalCallbacks, BackupsModalCallbacks, ColumnsModalCallbacks, GroupsModalCallbacks,
@@ -1689,6 +1693,38 @@ impl OwnCoreApp {
                         sess.zoom_percent = zoom_percent;
                     }
                 }
+                RdpEvent::DisplaySettingsChanged {
+                    display_mode,
+                    smart_sizing,
+                    zoom_percent,
+                    requested_dpi_scale,
+                    effective_dpi_scale,
+                    dynamic_supported,
+                } => {
+                    let mut show_fallback_toast = false;
+                    if let Some(sess) = self
+                        .state
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.session_id == session_id)
+                    {
+                        show_fallback_toast = sess.apply_display_settings_change(
+                            display_mode,
+                            smart_sizing,
+                            zoom_percent,
+                            requested_dpi_scale,
+                            effective_dpi_scale,
+                            dynamic_supported,
+                        );
+                    }
+                    if show_fallback_toast {
+                        self.state.push_toast(
+                            SemanticTone::Amber,
+                            "远端暂不支持动态分辨率，已自动切换等比适应窗口",
+                            None,
+                        );
+                    }
+                }
                 RdpEvent::ReconnectRequested => {
                     let host_id = self
                         .state
@@ -2199,6 +2235,10 @@ impl OwnCoreApp {
         self.state.host_modal_mark = None;
         self.state.host_modal_proxy = ProxyBinding::Inherit;
         self.state.host_modal_favorite = false;
+        self.state.host_modal_rdp_resolution = None;
+        self.state.host_modal_rdp_mode = None;
+        self.state.host_modal_rdp_dpi = None;
+        self.state.host_modal_rdp_fullscreen = None;
 
         self.hm_name.update(cx, |i, cx| {
             i.set_placeholder("如：生产数据库-01", cx);
@@ -2248,6 +2288,11 @@ impl OwnCoreApp {
         self.state.host_modal_mark = host.mark;
         self.state.host_modal_proxy = host.proxy_override;
         self.state.host_modal_favorite = host.favorite;
+        let rdp_ov = load_host_rdp_override_fields(&host.rdp_override);
+        self.state.host_modal_rdp_resolution = rdp_ov.resolution;
+        self.state.host_modal_rdp_mode = rdp_ov.display_mode;
+        self.state.host_modal_rdp_dpi = rdp_ov.dpi;
+        self.state.host_modal_rdp_fullscreen = rdp_ov.fullscreen;
 
         self.hm_name.update(cx, |i, cx| i.set_value(host.name, cx));
         self.hm_host.update(cx, |i, cx| {
@@ -2293,6 +2338,10 @@ impl OwnCoreApp {
             .copied()
             .unwrap_or(ProxyBinding::Inherit);
         self.state.host_modal_favorite = editor.favorite.display_value().copied().unwrap_or(false);
+        self.state.host_modal_rdp_resolution = None;
+        self.state.host_modal_rdp_mode = None;
+        self.state.host_modal_rdp_dpi = None;
+        self.state.host_modal_rdp_fullscreen = None;
 
         let set_field =
             |inp: &Entity<TextInput>, state: &BatchFieldState<String>, cx: &mut Context<Self>| {
@@ -2407,6 +2456,15 @@ impl OwnCoreApp {
                     .map(|m| m.values().map(|h| h.sort_order).max().unwrap_or(0) + 1)
                     .unwrap_or(1);
 
+                let mut rdp_override = RdpOptionsOverride::default();
+                apply_host_rdp_override_fields(
+                    &mut rdp_override,
+                    self.state.host_modal_rdp_resolution,
+                    self.state.host_modal_rdp_mode,
+                    self.state.host_modal_rdp_dpi,
+                    self.state.host_modal_rdp_fullscreen,
+                );
+
                 let host = HostEntry {
                     id: Uuid::new_v4(),
                     name: display_name,
@@ -2426,7 +2484,7 @@ impl OwnCoreApp {
                     notes: notes_val,
                     custom_fields: std::collections::BTreeMap::new(),
                     proxy_override: self.state.host_modal_proxy,
-                    rdp_override: Default::default(),
+                    rdp_override,
                     pinned_cert_sha256: None,
                     sort_order: next_sort,
                     favorite: self.state.host_modal_favorite,
@@ -2492,6 +2550,13 @@ impl OwnCoreApp {
                 host.mark = self.state.host_modal_mark;
                 host.proxy_override = self.state.host_modal_proxy;
                 host.favorite = self.state.host_modal_favorite;
+                apply_host_rdp_override_fields(
+                    &mut host.rdp_override,
+                    self.state.host_modal_rdp_resolution,
+                    self.state.host_modal_rdp_mode,
+                    self.state.host_modal_rdp_dpi,
+                    self.state.host_modal_rdp_fullscreen,
+                );
 
                 let res = if !pass_val.is_empty() {
                     self.state.vault.upsert_host_with_password(
@@ -3055,6 +3120,15 @@ impl OwnCoreApp {
             cfg.options.height
         };
 
+        let init_mode = cfg.options.effective_display_mode();
+        let init_smart = init_mode == RdpDisplayMode::FitAspect;
+        let requested_dpi = RdpOptions::clamp_dpi_scale(cfg.options.desktop_scale_factor);
+        let effective_dpi = if requested_dpi == AUTO_DPI_SCALE_FACTOR {
+            100
+        } else {
+            normalize_desktop_scale_factor(requested_dpi) as u16
+        };
+
         let meta = NativeSessionItem {
             session_id,
             host_id,
@@ -3064,8 +3138,13 @@ impl OwnCoreApp {
             state: RdpSessionState::Connecting,
             hwnd: None,
             fullscreen: cfg.options.fullscreen,
-            smart_sizing: cfg.options.smart_sizing,
-            zoom_percent: if cfg.options.smart_sizing { 0 } else { 100 },
+            display_mode: init_mode,
+            smart_sizing: init_smart,
+            zoom_percent: if init_smart { 0 } else { 100 },
+            requested_dpi_scale: requested_dpi,
+            effective_dpi_scale: effective_dpi,
+            dynamic_supported: true,
+            dynamic_fallback_notified: false,
             topmost: cfg.options.window_topmost,
             desktop_dimensions: (init_w, init_h),
             approval_ticket_id: approval_ticket_id.clone(),
@@ -4464,10 +4543,14 @@ pub const fn main_window_title() -> &'static str {
 mod tests {
     use super::*;
     use crate::state::{
-        PersistedDesktopPrefs, SecondaryModal, SortDirection, is_server_url_configured,
+        PersistedDesktopPrefs, SecondaryModal, SortDirection, apply_host_rdp_override_fields,
+        is_server_url_configured, load_host_rdp_override_fields,
     };
     use crate::ui::icons::contains_emoji;
-    use crate::views::modals::proxy_kind_label;
+    use crate::views::modals::{
+        DEFAULT_RDP_DPI_PRESETS, DEFAULT_RDP_RESOLUTION_PRESETS, apply_default_rdp_resolution,
+        proxy_kind_label, rdp_display_mode_description,
+    };
     use crate::views::pairing_home::format_pairing_code_grouped;
 
     #[test]
@@ -4483,13 +4566,40 @@ mod tests {
             assert!(!contains_emoji(beh.label_zh()));
         }
         for &pct in crate::views::sessions::ZOOM_PRESETS {
-            assert!(!contains_emoji(&crate::views::sessions::format_zoom_label(
-                false, pct
+            let (lbl, _) = crate::views::sessions::format_display_mode_badge(
+                RdpDisplayMode::FixedZoom,
+                pct,
+                true,
+            );
+            assert!(!contains_emoji(&lbl));
+        }
+        for mode in [
+            RdpDisplayMode::DynamicResolution,
+            RdpDisplayMode::FitAspect,
+            RdpDisplayMode::FixedZoom,
+        ] {
+            assert!(!contains_emoji(mode.label()));
+            assert!(!contains_emoji(rdp_display_mode_description(mode)));
+            for supported in [true, false] {
+                let (lbl, _) =
+                    crate::views::sessions::format_display_mode_badge(mode, 100, supported);
+                assert!(!contains_emoji(&lbl));
+            }
+        }
+        for &scale in crate::views::sessions::DPI_PRESETS {
+            assert!(!contains_emoji(
+                &crate::views::sessions::format_dpi_preset_label(scale)
+            ));
+            assert!(!contains_emoji(&crate::views::sessions::format_dpi_badge(
+                scale, 150
             )));
         }
-        assert!(!contains_emoji(&crate::views::sessions::format_zoom_label(
-            true, 0
-        )));
+        for &(_, _, lbl) in DEFAULT_RDP_RESOLUTION_PRESETS {
+            assert!(!contains_emoji(lbl));
+        }
+        for &(_, lbl) in DEFAULT_RDP_DPI_PRESETS {
+            assert!(!contains_emoji(lbl));
+        }
         for st in [
             RdpSessionState::Connecting,
             RdpSessionState::Connected {
@@ -5022,7 +5132,7 @@ mod tests {
     }
 
     #[test]
-    fn native_session_item_sync_tracks_hwnd_and_user_close() {
+    fn native_session_item_sync_tracks_hwnd_display_mode_dpi_and_user_close() {
         let sid = Uuid::new_v4();
         let initial_snap = owncore_rdp::NativeSessionSnapshot {
             session_id: sid,
@@ -5033,16 +5143,24 @@ mod tests {
             state: RdpSessionState::Connecting,
             hwnd: None,
             fullscreen: false,
-            smart_sizing: true,
+            display_mode: RdpDisplayMode::DynamicResolution,
+            smart_sizing: false,
             zoom_percent: 100,
+            requested_dpi_scale: AUTO_DPI_SCALE_FACTOR,
+            effective_dpi_scale: 125,
+            dynamic_supported: true,
             topmost: false,
             desktop_dimensions: (1920, 1080),
         };
         let mut item = NativeSessionItem::from_snapshot(&initial_snap);
         assert!(!item.had_native_hwnd);
+        assert_eq!(item.display_mode, RdpDisplayMode::DynamicResolution);
+        assert_eq!(item.requested_dpi_scale, AUTO_DPI_SCALE_FACTOR);
+        assert_eq!(item.effective_dpi_scale, 125);
+        assert!(item.dynamic_supported);
         assert!(!item.sync_from_snapshot(&initial_snap));
 
-        // 绑定原生窗口句柄并进入 Connected
+        // 绑定原生窗口句柄并切换 FixedZoom 125% + 150% DPI
         let connected_snap = owncore_rdp::NativeSessionSnapshot {
             state: RdpSessionState::Connected {
                 width: 2560,
@@ -5050,8 +5168,12 @@ mod tests {
             },
             hwnd: Some(0x0012_3456),
             fullscreen: true,
+            display_mode: RdpDisplayMode::FixedZoom,
             smart_sizing: false,
             zoom_percent: 125,
+            requested_dpi_scale: 150,
+            effective_dpi_scale: 150,
+            dynamic_supported: true,
             topmost: true,
             desktop_dimensions: (2560, 1440),
             ..initial_snap.clone()
@@ -5060,10 +5182,41 @@ mod tests {
         assert!(item.had_native_hwnd);
         assert_eq!(item.hwnd, Some(0x0012_3456));
         assert!(item.fullscreen);
+        assert_eq!(item.display_mode, RdpDisplayMode::FixedZoom);
         assert!(!item.smart_sizing);
         assert_eq!(item.zoom_percent, 125);
+        assert_eq!(item.requested_dpi_scale, 150);
+        assert_eq!(item.effective_dpi_scale, 150);
+        assert!(item.dynamic_supported);
         assert!(item.topmost);
         assert_eq!(item.desktop_dimensions, (2560, 1440));
+
+        // 动态分辨率首次遭遇远端不支持回退时触发一次 Toast，后续重复事件不重复提示
+        assert!(!item.apply_display_settings_change(
+            RdpDisplayMode::DynamicResolution,
+            false,
+            100,
+            0,
+            125,
+            true,
+        ));
+        assert!(item.apply_display_settings_change(
+            RdpDisplayMode::DynamicResolution,
+            true,
+            0,
+            0,
+            125,
+            false,
+        ));
+        assert!(!item.dynamic_supported);
+        assert!(!item.apply_display_settings_change(
+            RdpDisplayMode::DynamicResolution,
+            true,
+            0,
+            0,
+            125,
+            false,
+        ));
 
         // 远端断线但原生窗口仍在显示重连卡片：hwnd 保持 Some
         let remote_disc_snap = owncore_rdp::NativeSessionSnapshot {
@@ -5083,5 +5236,94 @@ mod tests {
         assert!(item.had_native_hwnd);
         assert!(item.hwnd.is_none());
         assert!(matches!(item.state, RdpSessionState::Disconnected));
+    }
+
+    #[test]
+    fn host_rdp_override_roundtrip_preserves_unrelated_fields_and_links_resolution_mode() {
+        let mut ov = RdpOptionsOverride {
+            width: Some(1920),
+            height: Some(1080),
+            fullscreen: Some(true),
+            color_depth: Some(owncore_protocol::ColorDepth::Bpp24),
+            enable_nla: Some(false),
+            window_topmost: Some(true),
+            desktop_scale_factor: Some(150),
+            display_mode: Some(RdpDisplayMode::FitAspect),
+            ..Default::default()
+        };
+
+        // 读取到单主机弹窗状态
+        let loaded = load_host_rdp_override_fields(&ov);
+        assert_eq!(loaded.resolution, Some((1920, 1080)));
+        assert_eq!(loaded.display_mode, Some(RdpDisplayMode::FitAspect));
+        assert_eq!(loaded.dpi, Some(150));
+        assert_eq!(loaded.fullscreen, Some(true));
+
+        // 写回修改后应保留 color_depth / enable_nla / window_topmost 等未展示覆盖字段
+        apply_host_rdp_override_fields(
+            &mut ov,
+            Some((0, 0)),
+            Some(RdpDisplayMode::DynamicResolution),
+            Some(AUTO_DPI_SCALE_FACTOR),
+            Some(false),
+        );
+        assert_eq!(ov.width, Some(0));
+        assert_eq!(ov.height, Some(0));
+        assert_eq!(ov.display_mode, Some(RdpDisplayMode::DynamicResolution));
+        assert_eq!(ov.dynamic_resolution, Some(true));
+        assert_eq!(ov.smart_sizing, Some(true));
+        assert_eq!(ov.desktop_scale_factor, Some(AUTO_DPI_SCALE_FACTOR));
+        assert_eq!(ov.fullscreen, Some(false));
+        assert_eq!(ov.color_depth, Some(owncore_protocol::ColorDepth::Bpp24));
+        assert_eq!(ov.enable_nla, Some(false));
+        assert_eq!(ov.window_topmost, Some(true));
+
+        // 恢复继承全局时应清除显示覆盖与旧布尔标志，且依然保留未展示字段
+        apply_host_rdp_override_fields(&mut ov, None, None, None, None);
+        assert_eq!(ov.width, None);
+        assert_eq!(ov.height, None);
+        assert_eq!(ov.display_mode, None);
+        assert_eq!(ov.dynamic_resolution, None);
+        assert_eq!(ov.smart_sizing, None);
+        assert_eq!(ov.desktop_scale_factor, None);
+        assert_eq!(ov.fullscreen, None);
+        assert_eq!(ov.color_depth, Some(owncore_protocol::ColorDepth::Bpp24));
+        assert_eq!(ov.enable_nla, Some(false));
+        assert_eq!(ov.window_topmost, Some(true));
+
+        // 验证单主机弹窗分辨率联动逻辑（固定分辨率 -> FitAspect；自适应 -> DynamicResolution；1:1 保持不覆盖）
+        let mut state =
+            DesktopState::initialize(StructuredLogStore::new(16), DynamicSvgRegistry::new(), true);
+        state.set_host_modal_rdp_resolution(Some((1920, 1080)));
+        assert_eq!(state.host_modal_rdp_resolution, Some((1920, 1080)));
+        assert_eq!(state.host_modal_rdp_mode, Some(RdpDisplayMode::FitAspect));
+
+        state.host_modal_rdp_mode = Some(RdpDisplayMode::FixedZoom);
+        state.set_host_modal_rdp_resolution(Some((2560, 1440)));
+        assert_eq!(state.host_modal_rdp_mode, Some(RdpDisplayMode::FixedZoom));
+
+        state.set_host_modal_rdp_resolution(Some((0, 0)));
+        assert_eq!(state.host_modal_rdp_resolution, Some((0, 0)));
+        assert_eq!(
+            state.host_modal_rdp_mode,
+            Some(RdpDisplayMode::DynamicResolution)
+        );
+
+        // 验证系统设置默认分辨率防打架联动
+        let mut opts = RdpOptions::default();
+        apply_default_rdp_resolution(&mut opts, 1600, 900);
+        assert_eq!((opts.width, opts.height), (1600, 900));
+        assert_eq!(opts.effective_display_mode(), RdpDisplayMode::FitAspect);
+        assert!(!opts.dynamic_resolution);
+        assert!(opts.smart_sizing);
+
+        apply_default_rdp_resolution(&mut opts, 0, 0);
+        assert_eq!((opts.width, opts.height), (0, 0));
+        assert_eq!(
+            opts.effective_display_mode(),
+            RdpDisplayMode::DynamicResolution
+        );
+        assert!(opts.dynamic_resolution);
+        assert!(opts.smart_sizing);
     }
 }
