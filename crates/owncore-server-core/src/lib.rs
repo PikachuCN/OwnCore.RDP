@@ -40,8 +40,8 @@ impl AppState {
             .filter(|v| !v.trim().is_empty())
             .or_else(|| std::env::var("OWNCORE_DATABASE_URL").ok())
             .unwrap_or_else(|| "file:./data/owncore.db".to_string());
-        let origin = std::env::var("OWNCORE_ORIGIN")
-            .unwrap_or_else(|_| "http://127.0.0.1:8787".to_string());
+        let origin =
+            std::env::var("OWNCORE_ORIGIN").unwrap_or_else(|_| "http://127.0.0.1:8787".to_string());
 
         let storage = Arc::new(LibSqlStorage::new(endpoint)?);
         Ok(Self { storage, origin })

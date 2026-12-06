@@ -6,7 +6,10 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "owncore-server", about = "OwnCore.RDP 自托管服务端与运维命令行")]
+#[command(
+    name = "owncore-server",
+    about = "OwnCore.RDP 自托管服务端与运维命令行"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,

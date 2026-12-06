@@ -50,6 +50,9 @@ mod tests {
     fn ironrdp_backend_reports_name() {
         let backend = IronRdpBackend;
         assert_eq!(backend.backend_name(), "ironrdp");
-        assert_eq!(BroadcastCoordinateMode::default(), BroadcastCoordinateMode::Ratio);
+        assert_eq!(
+            BroadcastCoordinateMode::default(),
+            BroadcastCoordinateMode::Ratio
+        );
     }
 }
