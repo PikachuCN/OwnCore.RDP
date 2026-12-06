@@ -48,7 +48,7 @@
 | `crates/owncore-rdp` | `RdpBackend` Trait、纯 Rust `IronRdpBackend`、帧缓冲双缓冲、TOFU 证书校验、剪贴板与协议层群控广播器 | `owncore-crypto`, `owncore-protocol`, `owncore-proxy` | `axum`, `libsql`, `gpui`（仅输出帧快照与事件） |
 | `crates/owncore-vault` | 桌面端双模式保险库（云端 E2EE / 本地 `.ocdb` / 访客零落地）、剪贴板正则/CSV/`.rdp` 导入、`.ocbackup` 导出与自动快照 | `owncore-crypto`, `owncore-protocol`, `owncore-proxy` | `axum`, `libsql`, `gpui`, `ironrdp-*` |
 | `crates/owncore-skin` | GPUI 声明式主题 `ResolvedTheme`、4 套零位图内置皮肤、壁纸模糊管线、ClashTest `.zip` 兼容导入与目录热重载 | 无（可选轻量依赖 `owncore-protocol`） | 服务端、网络请求、密码学密钥管理 |
-| `crates/owncore-desktop` | Windows GPUI 主程序、Win11 DWM 材质、单实例互斥、系统托盘、12 个精简 UI 原语与全部业务视图 | `owncore-crypto`, `owncore-protocol`, `owncore-proxy`, `owncore-rdp`, `owncore-vault`, `owncore-skin` | `axum`, `libsql`, `vercel_runtime`, `webauthn-rs`, `totp-rs`, `rust-embed`, `clap` |
+| `crates/owncore-desktop` | Windows GPUI 主程序、Win11 DWM 材质、单实例互斥、系统托盘、12 个精简 UI 原语与全部业务视图 | `owncore-crypto`, `owncore-protocol`, `owncore-proxy`, `owncore-rdp`, `owncore-vault`, `owncore-skin` | `axum`, `libsql`, `vercel_runtime`, `webauthn-rs`, `totp-rs`, `clap`，以及直接依赖 `rust-embed`（注：`gpui 0.2.2` 经 `gpui_util` 存在受控传递依赖 `rust-embed`，属已知可接受项） |
 | `web/` | 手机端与管理端静态 Web UI（零外部 CDN、零 Emoji、原生 WebCrypto + IndexedDB） | 仅通过 HTTP JSON 与服务端交互 | 外部 CDN 脚本/字体、前端重型打包框架 |
 
 **前后端硬隔离红线**：`owncore-desktop` 绝对禁止直接或间接依赖任何服务端 Crate；`owncore-server-core` 与 `server-vercel` 绝对禁止依赖任何 GUI、RDP 或桌面平台 Crate。
@@ -220,3 +220,15 @@
 - 每位并行作者严格只编辑自己认领的 Crate 目录与明确授权的共享文件，**禁止两位作者同时修改根 `Cargo.toml` 或同一源文件**。
 - 若业务实现确需新增第三方依赖，须先检查是否已有可复用工作区依赖、是否遵守 `default-features = false` 与单一 `rustls + ring` 栈约束，并在公告板同步后再修改根 `Cargo.toml`。
 - 交付前须运行完整 `cargo check --workspace` 与 `cargo test --workspace`（并针对自身包运行 `cargo clippy -p <crate> --all-targets -- -D warnings`），再向 `@verifier` 提交验收请求。
+
+---
+
+## 10. 已落地核心文档索引
+
+| 文档路径 | 覆盖内容 |
+| --- | --- |
+| [`README.md`](README.md) | 项目总览、Monorepo 结构、客户端轻量化策略、本地开发与 CLI 命令、Vercel 部署入口 |
+| [`AGENTS.md`](AGENTS.md) | 8 项核心架构边界、分层隔离与瘦身红线、锁定依赖基线、PS 5.1 与中文 Git 提交规范 |
+| [`docs/SECURITY.md`](docs/SECURITY.md) | 云端零知识 E2EE、手机本地 Vault 与 P-256 端到端信封、服务端纵深防线、客户端内存清零与安全边界声明 |
+| [`docs/SKIN_SPEC.md`](docs/SKIN_SPEC.md) | 声明式 `skin.json`（Schema v1）、4 套内置零位图光学皮肤、壁纸去重 GC、`ClashTest` `.zip` 兼容导入与安全防线 |
+| [`docs/DEPLOYMENT_VERCEL.md`](docs/DEPLOYMENT_VERCEL.md) | Vercel（推荐 `Root Directory = server-vercel`）+ Turso 完整部署、安全核对清单与 `owncore-server` 自托管运维 |

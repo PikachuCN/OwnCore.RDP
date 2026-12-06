@@ -34,13 +34,20 @@
 OwnCore.RDP/
 ├── Cargo.toml                         # Cargo Workspace 统一依赖版本、Lints 与 Release 极致瘦身配置
 ├── Cargo.lock                         # 全栈锁定依赖图谱
-├── vercel.json                        # Vercel Rust Serverless 路由、函数配置与安全响应头
+├── vercel.json                        # 根级 Vercel 配置备份参考（CDN 静态直出场景）
 ├── .env.example                       # Vercel / Turso / 自托管环境变量模板
 ├── README.md                          # 项目说明、轻量化策略、开发与部署指南
 ├── AGENTS.md                          # 面向开发与多智能体协作的硬性工程规范
+├── docs/                              # 安全规范、皮肤规范与部署运维文档
+│   ├── SECURITY.md                    # 密码学、零知识 E2EE、服务端防线与安全边界
+│   ├── SKIN_SPEC.md                   # 声明式 skin.json Schema v1 与 ClashTest 兼容规范
+│   └── DEPLOYMENT_VERCEL.md           # Vercel Serverless + Turso 与单二进制自托管指南
+├── scripts/
+│   └── test-webcrypto-interop.mjs     # Rust 与浏览器 WebCrypto 双向加解密互操作测试
 ├── web/                               # 手机与 Web 配套端静态前端（零外部 CDN、零 Emoji）
-├── server-vercel/                     # Vercel Serverless Rust 入口（vercel_runtime 2.x + Axum 0.8）
+├── server-vercel/                     # Vercel Serverless Rust 入口（推荐 Root Directory = server-vercel）
 │   ├── Cargo.toml
+│   ├── vercel.json
 │   └── api/index.rs
 └── crates/
     ├── owncore-crypto/                # 统一密码学底座（Argon2id/PBKDF2/P-256 ECDH/AES-256-GCM/Zeroizing）
@@ -97,62 +104,90 @@ cargo test --workspace
 # 4. 严格静态代码审计（零告警要求）
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 5. 启动本地自托管服务端（默认监听 127.0.0.1:8787，自动使用本地 SQLite）
-cargo run -p owncore-server-cli -- serve
+# 5. 自托管服务端 CLI 常用运维命令（二进制名 owncore-server，默认本地 SQLite WAL）
+cargo run -p owncore-server-cli -- migrate
+cargo run -p owncore-server-cli -- serve --listen 127.0.0.1:8787
+cargo run -p owncore-server-cli -- backup --output ./backups/owncore-snapshot.db
+cargo run -p owncore-server-cli -- cleanup --retention-days 90
+cargo run -p owncore-server-cli -- recover-admin --username admin
 
-# 6. 启动桌面客户端（开发模式）
+# 6. 运行 Rust 与浏览器 WebCrypto 双向互操作测试（需本机安装 Node.js）
+node scripts/test-webcrypto-interop.mjs
+
+# 7. 启动桌面客户端（开发模式）
 cargo run -p owncore-desktop
 
-# 7. 构建极致瘦身版桌面客户端 Release 二进制
+# 8. 构建极致瘦身版桌面客户端 Release 二进制
 cargo build --release -p owncore-desktop
 ```
 
 ---
 
-## Vercel 一键部署指南
+## Vercel 部署与自托管指南
 
-OwnCore.RDP 服务端基于无状态 `axum 0.8` 与 `vercel_runtime 2.x` 构建，可直接部署在 Vercel 免费套餐并搭配 Turso 免费数据库运行。
+OwnCore.RDP 服务端核心（`owncore-server-core`，无状态 `axum 0.8`）在编译期通过 `rust-embed` 内嵌全部 `web/` 静态前端资源，支持 **Vercel（Rust Runtime + Fluid Compute）+ Turso (libSQL)** 免费 Serverless 部署，以及 `owncore-server-cli` 单二进制自托管。完整步骤与运维核对清单请参阅 [`docs/DEPLOYMENT_VERCEL.md`](docs/DEPLOYMENT_VERCEL.md)。
 
 ### 1. 准备免费 Turso (libSQL) 数据库
 
-由于 Serverless 函数无本地持久化磁盘，生产环境请先在 [Turso](https://turso.tech/) 创建一个免费数据库并获取：
+由于 Serverless 函数无本地持久化磁盘，生产环境请先在 [Turso](https://turso.tech/) 创建免费数据库并获取：
 
 - `TURSO_DATABASE_URL`（形如 `libsql://<db-name>-<org>.turso.io`）
 - `TURSO_AUTH_TOKEN`（具备读写权限的数据库 Token）
 
-### 2. 配置 Vercel 环境变量
+服务端冷启动执行 `AppState::from_env()` 时会自动幂等应用 `001..004` 编号 SQL 迁移，无需手动建表。
 
-将仓库导入 Vercel 项目（根目录保持为仓库根目录，自动识别 `vercel.json`、`server-vercel/api/index.rs` 与 `web/` 静态输出目录），并在 **Project Settings -> Environment Variables** 中配置以下必填项（完整字段见 [`.env.example`](.env.example)）：
+### 2. 导入项目并设置 `Root Directory = server-vercel`（推荐）
+
+Vercel 官方 Rust Runtime（`vercel_runtime 2.x`）约定在项目的 **Root Directory** 下识别 `Cargo.toml`（声明 `[[bin]] name = "index" path = "api/index.rs"`）与 `api/*.rs`。因此导入本仓库时**强烈推荐将 Project Settings -> General -> Root Directory 设置为 `server-vercel`**：
+
+- 自动识别 `server-vercel/Cargo.toml`、`server-vercel/api/index.rs` 与 `server-vercel/vercel.json`（将 `/(.*)` 全部路由至 `/api/index` 并注入全站安全响应头）；
+- 自动复用根 `Cargo.toml` Workspace 依赖与 `Cargo.lock` 锁定版本；
+- 编译期已内嵌全部 `web/` 静态资源，页面与 API 响应头完全一致。
+
+> 说明：仓库根目录同步保留了 `vercel.json` 供自定义边缘 CDN 直出场景参考。当前离线开发环境尚未联网实测 `vercel build`，首次上云请优先使用 `Root Directory = server-vercel` 并在 Vercel Build Logs 中确认 `/api/index` 注册成功。
+
+在 **Project Settings -> Environment Variables** 中配置以下核心项（完整清单见 [`.env.example`](.env.example) 与 [`docs/DEPLOYMENT_VERCEL.md`](docs/DEPLOYMENT_VERCEL.md)）：
 
 | 变量名 | 说明 |
 | --- | --- |
-| `OWNCORE_ORIGIN` | 对外访问规范域名（例如 `https://your-app.vercel.app`，末尾不带 `/`） |
+| `OWNCORE_ORIGIN` | 对外访问规范源（例如 `https://your-app.vercel.app`，末尾不带 `/`） |
 | `OWNCORE_RP_ID` | WebAuthn Relying Party ID（须与域名主机名一致，例如 `your-app.vercel.app`） |
-| `OWNCORE_RP_NAME` | WebAuthn 展示名称（例如 `OwnCore.RDP`） |
-| `OWNCORE_SESSION_SECRET` | 至少 32 字节的高熵随机密钥，用于会话签名与服务端敏感配置静态加密 |
-| `OWNCORE_INSTALL_TOKEN` | 一次性初始化令牌，首次管理员注册完成后建议删除 |
+| `OWNCORE_RP_NAME` | WebAuthn 与 TOTP 展示名称（默认 `OwnCore.RDP`） |
+| `OWNCORE_SESSION_SECRET` | 至少 32 字节的高熵随机密钥，用于静态加密 TOTP 密钥与临时交接令牌 |
+| `OWNCORE_INSTALL_CODE` | 一次性初始化安装码（兼容别名 `OWNCORE_INSTALL_TOKEN`），完成 `/install` 后建议删除 |
 | `TURSO_DATABASE_URL` | Turso libSQL 远程连接地址 |
-| `TURSO_AUTH_TOKEN` | Turso 数据库认证令牌 |
-| `OWNCORE_COOKIE_SECURE` | 生产环境必须设为 `true` |
+| `TURSO_AUTH_TOKEN` | Turso 数据库读写认证令牌 |
+| `OWNCORE_COOKIE_SECURE` | 生产环境必须设为 `true`（强制启用 `__Host-OwnCore; HttpOnly; Secure; SameSite=Strict`） |
+| `OWNCORE_TRUST_PROXY` | 建议设为 `true`（检测到 `VERCEL` 环境变量时亦自动开启） |
+| `OWNCORE_AUDIT_RETENTION_DAYS` | 可选，审计日志保留天数（默认 `90`） |
 
-### 3. 部署与验证
+### 3. 部署与验收
 
-通过 Git 推送触发自动部署，或使用 Vercel CLI 手动部署：
+在配置好 `Root Directory = server-vercel` 的 Vercel 项目中通过 Git 推送触发自动部署，或在 `server-vercel` 目录下执行：
 
 ```powershell
 vercel deploy --prod
 ```
 
-部署完成后访问 `https://<your-domain>/healthz`，返回 HTTP 200 及 JSON 状态即表示 Serverless 函数就绪。
+部署完成后访问 `https://<your-domain>/healthz`，返回 HTTP `200` 与 `{"status":"ok","protocol_version":1}` 即表示服务就绪；随后访问 `/install` 完成首位管理员初始化并移除安装码。
+
+---
+
+## 核心文档索引
+
+- [`docs/SECURITY.md`](docs/SECURITY.md)：云端零知识 E2EE、手机 Vault 与 P-256 端到端信封、服务端安全防线、内存清零与安全边界说明
+- [`docs/SKIN_SPEC.md`](docs/SKIN_SPEC.md)：声明式 `skin.json`（Schema v1）、4 套内置零位图光学皮肤、壁纸去重 GC、`ClashTest` `.zip` 兼容导入与安全防线
+- [`docs/DEPLOYMENT_VERCEL.md`](docs/DEPLOYMENT_VERCEL.md)：Vercel Serverless + Turso 完整部署步骤、安全核对清单与 `owncore-server` CLI 运维指南
+- [`AGENTS.md`](AGENTS.md)：核心架构边界、客户端体积瘦身红线、依赖锁定基线与工程提交规范
 
 ---
 
 ## 安全边界说明
 
-- **服务端盲态原则**：云端仅持久化经客户端 `AES-256-GCM` 加密且绑定 `user_id`、`record_id` 与版本号 AAD 的密文记录；手机端本地 Vault 密码永不上传云端，审批信封仅在 60–90 秒内有效且桌面端消费后即刻原子擦除。
-- **内存与日志防泄漏**：Rust 全栈所有口令、会话密钥与 RDP 凭据均封装于 `Zeroizing` 容器，禁止实现明文 `Debug` 输出与日志打印；公共机零落地访客模式强制阻断任何磁盘缓存、日志与配置写入。
-- **Web 与 API 边界防护**：客户端 `/api/v1/*` 接口拒绝携带浏览器 `Origin` 头与 Cookie；Web 变更接口强制校验 `__Host-OwnCore` Cookie（`HttpOnly; Secure; SameSite=Strict`）、`X-CSRF-Token` 与精确 `Origin == OWNCORE_ORIGIN`，并下发 `Cache-Control: no-store`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与严格 CSP。
-- **明确威胁边界**：本系统无法防止已被恶意木马或具备高权限调试器控制的终端读取正在运行中的进程内存，也不对未经真机实测的环境宣称已通过实机验收。高风险场景请优先启用「高敏主机手机逐次强审批」与「公共机零落地访客模式」。
+- **服务端盲态原则**：云端仅持久化经客户端 `AES-256-GCM` 加密且绑定 `owncore-vault-v1:{user_id}:{record_id}:{version}` AAD 的密文记录；手机端本地 Vault 密码永不上传云端，端到端审批信封有效期严格限制在 `now < expires_at <= now + 90s` 且桌面端原子消费后服务端立即擦除密文。
+- **内存与日志防泄漏**：Rust 全栈所有口令、会话密钥与 RDP 凭据均封装于 `Zeroizing` 容器，禁止明文 `Debug` 输出与日志打印；敏感载荷采用零重分配写入杜绝堆扩容残留；公共机零落地访客模式强制阻断任何磁盘写入。
+- **Web 与 API 边界防护**：客户端 `/api/v1/*` 接口拒绝携带浏览器 `Origin` 头与 `Cookie`；Web 变更接口强制校验 `__Host-OwnCore` Cookie（`HttpOnly; Secure; SameSite=Strict`）、`X-CSRF-Token` 与精确 `Origin == OWNCORE_ORIGIN`，全站限体 `512 KiB` 并注入 `Cache-Control: no-store`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、严格 CSP 与 HSTS。
+- **明确威胁边界**：本系统无法防止已被恶意木马或具备高权限调试器控制的终端读取运行中的进程内存，也不对未经真机实测的环境宣称已通过实机验收。详细安全架构与边界分析见 [`docs/SECURITY.md`](docs/SECURITY.md)。
 
 ---
 
