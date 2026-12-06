@@ -2,10 +2,52 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>OwnCore.RDP</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>OwnCore.RDP 移动认证与保险库</title>
+  <link rel="stylesheet" href="/styles/app.css">
 </head>
-<body>
-  <main id="app">OwnCore.RDP Web Companion</main>
+<body class="liquid-glass-shell">
+  <div id="app-shell" class="app-shell">
+    <header class="top-bar liquid-glass-bar" role="banner">
+      <div class="top-bar-inner">
+        <a href="/" class="brand-mark" data-nav="/">
+          <span class="brand-glyph" id="brand-icon"></span>
+          <span class="brand-text">
+            <span class="brand-title">OwnCore.RDP</span>
+            <span class="brand-subtitle">零知识 2FA 伴侣端</span>
+          </span>
+        </a>
+
+        <nav id="desktop-nav" class="desktop-nav hidden" aria-label="主导航"></nav>
+
+        <div class="top-actions">
+          <span id="session-pill" class="status-pill hidden" aria-live="polite"></span>
+          <button
+            type="button"
+            id="theme-toggle"
+            class="icon-btn"
+            aria-label="切换明暗外观"
+            title="切换明暗外观"
+          ></button>
+        </div>
+      </div>
+    </header>
+
+    <main id="view-root" class="view-root" role="main" aria-live="polite">
+      <section class="glass-card loading-card">
+        <div class="spinner" aria-hidden="true"></div>
+        <p class="muted-text">正在安全连接服务并验证会话状态...</p>
+      </section>
+    </main>
+
+    <nav id="mobile-nav" class="mobile-nav liquid-glass-bar hidden" aria-label="底部导航"></nav>
+  </div>
+
+  <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true"></div>
+  <div id="toast-root" class="toast-stack" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
 </body>
 </html>
