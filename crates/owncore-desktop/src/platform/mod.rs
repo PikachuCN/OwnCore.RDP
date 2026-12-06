@@ -141,22 +141,6 @@ pub fn apply_main_window_material(material: WindowMaterial, is_dark: bool) -> Wi
     effective
 }
 
-/// 为当前进程中指定标题的窗口挂载内嵌多分辨率品牌图标（覆盖主窗与多显示器拆出窗）。
-pub fn apply_window_icon_by_title(title: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(hwnd) = windows::find_current_process_window(title) {
-            return windows::apply_window_icon(hwnd);
-        }
-        false
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = title;
-        false
-    }
-}
-
 /// 隐藏主窗口到系统托盘。
 pub fn hide_main_window_to_tray() {
     #[cfg(target_os = "windows")]
@@ -198,28 +182,6 @@ pub fn system_idle_seconds() -> u64 {
     #[cfg(not(target_os = "windows"))]
     {
         0
-    }
-}
-
-/// 调整指定标题的拆出窗口位置与尺寸（用于多显示器网格/水平/垂直/层叠自动排列）。
-pub fn position_window_by_title(
-    title: &str,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    topmost: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(hwnd) = windows::find_current_process_window(title) {
-            windows::set_window_rect(hwnd, x, y, width, height, topmost);
-            let _ = windows::apply_window_icon(hwnd);
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (title, x, y, width, height, topmost);
     }
 }
 

@@ -3305,7 +3305,7 @@ pub fn render_system_settings_modal(
         theme,
         px(620.0),
         "系统设置",
-        Some("全局默认 IronRDP 参数、安全锁屏与系统托盘策略".into()),
+        Some("全局默认原生 RDP 参数、安全锁屏与系统托盘策略".into()),
         body,
         vec![
             button(

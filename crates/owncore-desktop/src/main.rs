@@ -1,4 +1,4 @@
-//! OwnCore.RDP Windows 桌面客户端主程序入口（纯 Rust GPUI + IronRDP + 液态玻璃皮肤引擎）。
+//! OwnCore.RDP Windows 桌面客户端主程序入口（纯 Rust GPUI + Windows 原生 `mstscax.dll` + 液态玻璃皮肤引擎）。
 //!
 //! 启动管线：
 //! 1. 安装全客户端单一纯 Rust `rustls + ring` 密码学提供器；
@@ -10,7 +10,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod layout;
 mod logging;
 mod platform;
 mod state;

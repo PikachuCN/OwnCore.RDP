@@ -11,16 +11,18 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{RenderImage, SharedString};
-use image::{Frame, RgbaImage};
 use owncore_crypto::{SecretString, VaultMasterKey};
 use owncore_protocol::{
     BroadcastState, CredentialSource, HostEntry, HostMark, PairingSessionMode, PairingState,
     ProxyAuth, ProxyBinding, ProxyKind, ProxyProbeResult, ProxyProfile, RdpSessionState,
-    SecurityTier, SensitiveString, SshAuth, TlsCertFingerprint, TotpUnlockResponse,
-    VaultChangesResponse, VaultRuntimeMode, WorkspaceLayoutMode,
+    SecurityTier, SensitiveString, SshAuth, TotpUnlockResponse, VaultChangesResponse,
+    VaultRuntimeMode,
 };
 use owncore_proxy::{ProxyDialer, ProxySecretResolver, ResolvedSecret};
-use owncore_rdp::{FrameBuffer, FramePixelFormat, RdpError, RdpEvent, SessionManager};
+use owncore_rdp::{
+    DisplayMonitorInfo, NativeHwndBroadcastTarget, NativeSessionManager, NativeSessionSnapshot,
+    RdpEvent,
+};
 use owncore_skin::{
     AppearanceSettings, BackdropCache, EffectiveBackdrop, ResolvedTheme, SkinDirWatcher,
     SkinManager, SkinSummary,
@@ -37,7 +39,6 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
-use crate::layout::GridWallPreset;
 use crate::logging::{LogLevel, StructuredLogStore};
 use crate::platform::{CloseBehavior, DwmSupportInfo, query_dwm_support};
 use crate::ui::icons::DynamicSvgRegistry;
@@ -106,6 +107,7 @@ pub enum ToolbarMenu {
     TopMenu,
     GroupFilter,
     SessionsMenu,
+    MonitorSelect,
     MoreMenu,
     BatchMoveGroup,
 }
@@ -154,63 +156,91 @@ pub struct ToastItem {
     pub created_at: Instant,
 }
 
-/// 单个 RDP 会话在桌面工作台中的展示与帧缓存元数据。
-#[derive(Clone)]
-pub struct SessionTabMeta {
-    pub session_id: Uuid,
-    pub display_name: String,
-    pub host: String,
-    pub port: u16,
-    pub state: RdpSessionState,
-    pub popped_out: bool,
-    pub smart_sizing: bool,
-    pub fullscreen_bar_offset_x: f32,
-    pub last_frame_version: u64,
-    pub cached_image: Option<Arc<RenderImage>>,
-    pub cert_fingerprint: Option<TlsCertFingerprint>,
-    /// 若此会话由手机端一次性审批信封创建，记录其票据 ID 以便回报连接/失败/结束状态。
-    pub approval_ticket_id: Option<String>,
-}
-
-impl SessionTabMeta {
-    /// 当后台 `FrameBuffer` 版本号递增时，零开销重建 BGRA `Arc<RenderImage>` 供 GPUI 直接上传 GPU。
-    pub fn refresh_frame_image(&mut self, fb: &FrameBuffer) -> bool {
-        let ver = fb.version();
-        if ver == self.last_frame_version && self.cached_image.is_some() {
-            return false;
-        }
-        let img_opt = fb.read_snapshot(|snap| {
-            if snap.width == 0 || snap.height == 0 {
-                return None;
-            }
-            let bgra_bytes = snap.pixels_as_format(FramePixelFormat::Bgra8888);
-            let buf =
-                RgbaImage::from_raw(u32::from(snap.width), u32::from(snap.height), bgra_bytes)?;
-            Some(Arc::new(RenderImage::new(vec![Frame::new(buf)])))
-        });
-        if let Some(img) = img_opt {
-            self.cached_image = Some(img);
-            self.last_frame_version = ver;
-            return true;
-        }
-        false
-    }
-}
-
-/// TOFU 证书首次确认或指纹漂移告警弹窗状态（密码仅内存托管，Drop 清零）。
-pub struct TofuCertPromptState {
+/// 单个 Windows 原生 `mstscax.dll` RDP 会话在桌面控制台中的实时状态元数据。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeSessionItem {
     pub session_id: Uuid,
     pub host_id: Option<Uuid>,
     pub display_name: String,
     pub host: String,
     pub port: u16,
-    pub username: String,
-    pub domain: Option<String>,
+    pub state: RdpSessionState,
+    pub hwnd: Option<isize>,
+    pub fullscreen: bool,
+    pub smart_sizing: bool,
+    pub zoom_percent: u16,
+    pub topmost: bool,
+    pub desktop_dimensions: (u16, u16),
+    /// 若此会话由手机端一次性审批信封创建，记录其票据 ID 以便回报连接/失败/结束状态。
     pub approval_ticket_id: Option<String>,
-    pub password: SecretString,
-    pub is_mismatch: bool,
-    pub expected_sha256: Option<String>,
-    pub actual: TlsCertFingerprint,
+    /// 是否已向控制面回报过 `TicketSessionState::Connected`（避免分辨率变更重复回报）。
+    pub ticket_connected_reported: bool,
+    /// 是否曾绑定过有效原生 Win32 宿主窗口句柄（用于识别用户直接关闭原生窗口）。
+    pub had_native_hwnd: bool,
+    /// 是否已将原生 HWND 绑定至 `NativeHwndBroadcastTarget`。
+    pub broadcast_hwnd_bound: bool,
+}
+
+impl NativeSessionItem {
+    /// 从 `NativeSessionManager::session_snapshots()` 导出的快照构造控制台条目。
+    #[must_use]
+    pub fn from_snapshot(snap: &NativeSessionSnapshot) -> Self {
+        Self {
+            session_id: snap.session_id,
+            host_id: snap.host_id,
+            display_name: snap.display_name.clone(),
+            host: snap.host.clone(),
+            port: snap.port,
+            state: snap.state.clone(),
+            hwnd: snap.hwnd,
+            fullscreen: snap.fullscreen,
+            smart_sizing: snap.smart_sizing,
+            zoom_percent: snap.zoom_percent,
+            topmost: snap.topmost,
+            desktop_dimensions: snap.desktop_dimensions,
+            approval_ticket_id: None,
+            ticket_connected_reported: false,
+            had_native_hwnd: snap.hwnd.is_some(),
+            broadcast_hwnd_bound: false,
+        }
+    }
+
+    /// 合并最新原生会话快照，返回 UI 展示字段是否发生变化。
+    pub fn sync_from_snapshot(&mut self, snap: &NativeSessionSnapshot) -> bool {
+        let mut changed = false;
+        if self.state != snap.state {
+            self.state = snap.state.clone();
+            changed = true;
+        }
+        if self.hwnd != snap.hwnd {
+            self.hwnd = snap.hwnd;
+            if snap.hwnd.is_some() {
+                self.had_native_hwnd = true;
+            }
+            changed = true;
+        }
+        if self.fullscreen != snap.fullscreen {
+            self.fullscreen = snap.fullscreen;
+            changed = true;
+        }
+        if self.smart_sizing != snap.smart_sizing {
+            self.smart_sizing = snap.smart_sizing;
+            changed = true;
+        }
+        if self.zoom_percent != snap.zoom_percent {
+            self.zoom_percent = snap.zoom_percent;
+            changed = true;
+        }
+        if self.topmost != snap.topmost {
+            self.topmost = snap.topmost;
+            changed = true;
+        }
+        if self.desktop_dimensions != snap.desktop_dimensions {
+            self.desktop_dimensions = snap.desktop_dimensions;
+            changed = true;
+        }
+        changed
+    }
 }
 
 /// 连接时临时询问密码弹窗状态（对应 `CredentialSource::AskOnConnect`）。
@@ -283,34 +313,6 @@ pub struct GroupEditorState {
     pub proxy_override: ProxyBinding,
 }
 
-/// RDP 连接失败详细分类（供上层精准触发 TOFU 确认弹窗或告警）。
-#[derive(Clone, Debug)]
-pub enum RdpConnectFailure {
-    CertificateFirstUse {
-        fingerprint: TlsCertFingerprint,
-    },
-    CertificateMismatch {
-        expected: String,
-        actual: TlsCertFingerprint,
-    },
-    Other(String),
-}
-
-impl From<RdpError> for RdpConnectFailure {
-    fn from(err: RdpError) -> Self {
-        match err {
-            RdpError::CertificateFirstUse { fingerprint } => Self::CertificateFirstUse {
-                fingerprint: *fingerprint,
-            },
-            RdpError::CertificateMismatch { expected, actual } => Self::CertificateMismatch {
-                expected,
-                actual: *actual,
-            },
-            other => Self::Other(other.to_string()),
-        }
-    }
-}
-
 /// 云端同步执行结果摘要。
 #[derive(Clone, Debug)]
 pub struct CloudSyncResult {
@@ -348,11 +350,8 @@ pub enum AppAsyncEvent {
     RdpConnectFinished {
         session_id: Uuid,
         host_id: Option<Uuid>,
-        username: String,
-        domain: Option<String>,
         approval_ticket_id: Option<String>,
-        password_for_retry: SecretString,
-        result: Result<TlsCertFingerprint, RdpConnectFailure>,
+        result: Result<Option<isize>, String>,
     },
     RdpEventReceived {
         session_id: Uuid,
@@ -628,15 +627,14 @@ pub struct DesktopState {
     pub probing_ids: HashSet<Uuid>,
     pub proxy_modal: Option<ProxyEditorState>,
 
-    // 远程工作台与群控状态
-    pub session_manager: Arc<SessionManager>,
-    pub sessions: Vec<SessionTabMeta>,
+    // 原生 `mstscax.dll` 多会话工作台与群控状态
+    pub session_manager: Arc<NativeSessionManager>,
+    pub sessions: Vec<NativeSessionItem>,
     pub active_session_id: Option<Uuid>,
-    pub workspace_layout: WorkspaceLayoutMode,
-    pub grid_wall_preset: GridWallPreset,
+    pub monitors: Vec<DisplayMonitorInfo>,
+    pub selected_monitor_index: Option<usize>,
     pub broadcast_state: BroadcastState,
     pub broadcast_bar_expanded: bool,
-    pub pending_tofu_prompt: Option<TofuCertPromptState>,
     pub password_prompt: Option<PasswordPromptState>,
 
     // 设置页自定义列输入状态
@@ -669,10 +667,8 @@ impl DesktopState {
         let secret_resolver = SharedVaultSecretResolver::new();
         let proxy_dialer =
             ProxyDialer::new().with_secret_resolver(Arc::new(secret_resolver.clone()));
-        let session_manager = Arc::new(SessionManager::new(
-            proxy_dialer.clone(),
-            FramePixelFormat::Bgra8888,
-        ));
+        let session_manager = Arc::new(NativeSessionManager::new(proxy_dialer.clone()));
+        let monitors = session_manager.list_monitors();
 
         let backup_manager = BackupManager::default_location();
         let backup_snapshots = backup_manager.list_snapshots().unwrap_or_default();
@@ -769,11 +765,10 @@ impl DesktopState {
             session_manager,
             sessions: Vec::new(),
             active_session_id: None,
-            workspace_layout: WorkspaceLayoutMode::Tabs,
-            grid_wall_preset: GridWallPreset::Auto,
+            monitors,
+            selected_monitor_index: None,
             broadcast_state: BroadcastState::default(),
             broadcast_bar_expanded: false,
-            pending_tofu_prompt: None,
             password_prompt: None,
             local_vault_exists,
         };
@@ -912,7 +907,6 @@ impl DesktopState {
         self.import_modal = None;
         self.group_modal = None;
         self.proxy_modal = None;
-        self.pending_tofu_prompt = None;
         self.password_prompt = None;
         self.sync_conflicts.clear();
 
@@ -1127,6 +1121,73 @@ impl DesktopState {
 
         owncore_vault::ControlPlaneClient::new(&self.control_plane_url, http)
             .map_err(|e| e.to_string())
+    }
+
+    /// 刷新当前系统物理显示器列表（供原生会话窗口多屏排列选择器使用）。
+    pub fn refresh_monitors(&mut self) {
+        self.monitors = self.session_manager.list_monitors();
+        if let Some(idx) = self.selected_monitor_index
+            && idx >= self.monitors.len()
+        {
+            self.selected_monitor_index = None;
+        }
+    }
+
+    /// 将 `NativeSessionManager::session_snapshots()` 同步至桌面端会话列表，绑定 `NativeHwndBroadcastTarget`，
+    /// 并返回 `(ui_dirty, closed_native_window_session_ids)`。
+    pub fn sync_native_session_snapshots(&mut self) -> (bool, Vec<Uuid>) {
+        let snapshots = self.session_manager.session_snapshots();
+        let mut dirty = false;
+        let mut closed_ids = Vec::new();
+        let bcast = self.session_manager.broadcast();
+
+        for snap in &snapshots {
+            if let Some(item) = self
+                .sessions
+                .iter_mut()
+                .find(|s| s.session_id == snap.session_id)
+            {
+                if item.sync_from_snapshot(snap) {
+                    dirty = true;
+                }
+                if let Some(hwnd) = item.hwnd
+                    && !item.broadcast_hwnd_bound
+                {
+                    bcast.register_session(
+                        item.session_id,
+                        Arc::new(NativeHwndBroadcastTarget::new(
+                            hwnd,
+                            item.desktop_dimensions,
+                        )),
+                        None,
+                    );
+                    item.broadcast_hwnd_bound = true;
+                }
+                if item.had_native_hwnd
+                    && item.hwnd.is_none()
+                    && matches!(item.state, RdpSessionState::Disconnected)
+                {
+                    closed_ids.push(item.session_id);
+                }
+            } else {
+                let mut item = NativeSessionItem::from_snapshot(snap);
+                if let Some(hwnd) = item.hwnd {
+                    bcast.register_session(
+                        item.session_id,
+                        Arc::new(NativeHwndBroadcastTarget::new(
+                            hwnd,
+                            item.desktop_dimensions,
+                        )),
+                        None,
+                    );
+                    item.broadcast_hwnd_bound = true;
+                }
+                self.sessions.push(item);
+                dirty = true;
+            }
+        }
+
+        (dirty, closed_ids)
     }
 
     /// 重置当前激活皮肤至默认液态玻璃皮肤（`aurora-glass`）。

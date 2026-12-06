@@ -87,8 +87,8 @@ pub fn build_palette_entries(state: &DesktopState, raw_query: &str) -> Vec<Palet
     if unlocked {
         quick_actions.extend([
             (
-                "进入远程会话工作台",
-                "多标签页、实时监控墙、独立窗与协议层群控",
+                "进入原生会话控制台",
+                "多屏窗口一键排列、缩放/全屏/置顶控制与窗口层群控广播",
                 IconName::Monitor,
                 PaletteCommand::OpenWorkspace,
             ),

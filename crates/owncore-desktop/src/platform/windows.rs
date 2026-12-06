@@ -26,11 +26,6 @@ const DWMSBT_NONE: i32 = 1;
 const DWMSBT_MAINWINDOW: i32 = 2; // Mica
 const DWMSBT_TRANSIENTWINDOW: i32 = 3; // Acrylic
 
-const HWND_TOPMOST: isize = -1;
-const HWND_NOTOPMOST: isize = -2;
-const SWP_NOACTIVATE: u32 = 0x0010;
-const SWP_SHOWWINDOW: u32 = 0x0040;
-
 const APP_ICON_RESOURCE_ID: usize = 1;
 const IMAGE_ICON: u32 = 1;
 const LR_DEFAULTSIZE: u32 = 0x0040;
@@ -86,15 +81,6 @@ unsafe extern "system" {
     ) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
     fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
-    fn SetWindowPos(
-        hwnd: isize,
-        hwnd_insert_after: isize,
-        x: i32,
-        y: i32,
-        cx: i32,
-        cy: i32,
-        u_flags: u32,
-    ) -> i32;
     fn GetSystemMetrics(n_index: i32) -> i32;
     fn LoadImageW(
         h_inst: isize,
@@ -372,30 +358,6 @@ pub fn toggle_maximize_window(hwnd: isize) {
             let zoomed = IsZoomed(hwnd) != 0;
             let _ = ShowWindowAsync(hwnd, next_maximize_show_cmd(zoomed));
         }
-    }
-}
-
-/// 按物理像素坐标设置窗口位置、大小及可选置顶状态。
-pub fn set_window_rect(hwnd: isize, x: i32, y: i32, width: i32, height: i32, topmost: bool) {
-    if hwnd == 0 || width <= 0 || height <= 0 {
-        return;
-    }
-    let z_order = if topmost {
-        HWND_TOPMOST
-    } else {
-        HWND_NOTOPMOST
-    };
-    // SAFETY: 标准 Win32 窗口定位调用。
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            z_order,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
     }
 }
 

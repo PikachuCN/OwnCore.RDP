@@ -1,29 +1,26 @@
-//! OwnCore.RDP 桌面端主根视图（`OwnCoreApp`）、拆出独立会话窗（`PopoutSessionView`）、
-//! 全局快捷键动作绑定、Tokio 异步事件泵与全链路交互控制器。
+//! OwnCore.RDP 桌面端主根视图（`OwnCoreApp`）、Windows 原生 `mstscax.dll` 多会话控制、
+//! 全表单键盘焦点/回车提交路由器、全局快捷键动作绑定与 Tokio 异步事件泵。
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, KeyBinding,
-    KeyDownEvent, MouseButton, PathPromptOptions, Render, SharedString, Stateful, Subscription,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    App, Context, Div, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton,
+    PathPromptOptions, Render, SharedString, Stateful, Subscription, UniformListScrollHandle,
+    Window, WindowAppearance, WindowBackgroundAppearance, actions, div, prelude::*, px,
 };
 use owncore_crypto::{KdfParams as CryptoKdfParams, SecretString};
 use owncore_protocol::{
     BroadcastCoordinateMode, ColumnDef, ControlPlaneProxyMode, CredentialSource, DEFAULT_RDP_PORT,
     ErrorCode, GroupEntry, HostEntry, PairingSessionMode, PairingStatus, ProxyAuth, ProxyBinding,
-    ProxyKind, ProxyProfile, RdpInputEvent, RdpKeyCombo, RdpOptions, RdpSessionConfig,
-    RdpSessionState, ReportTicketRequest, ResolvedProxyTarget, SecretRecord, SecurityTier,
-    SensitiveString, SshAuth, TicketSessionState, TicketStatus, TotpUnlockRequest, VaultItemType,
-    VaultPushRequest, VaultRuntimeMode, WindowArrangeMode, WorkspaceLayoutMode, parse_host_port,
-    validate_host,
+    ProxyKind, ProxyProfile, RdpInputEvent, RdpOptions, RdpSessionConfig, RdpSessionState,
+    ReportTicketRequest, ResolvedProxyTarget, SecretRecord, SecurityTier, SensitiveString, SshAuth,
+    TicketSessionState, TicketStatus, TotpUnlockRequest, VaultItemType, VaultPushRequest,
+    VaultRuntimeMode, WindowArrangeMode, parse_host_port, validate_host,
 };
 use owncore_proxy::{probe_proxy, probe_target_via_proxy};
-use owncore_rdp::{CertTrustPolicy, RdpConnectRequest, RdpEvent, SessionManager};
+use owncore_rdp::{NativeHwndBroadcastTarget, RdpConnectRequest, RdpEvent};
 use owncore_skin::{
     GlassPreset, GlassTuning, ResolvedTheme, SemanticTone, SkinExportRequest, ThemeMode,
     WallpaperFit, WindowMaterial,
@@ -38,19 +35,17 @@ use owncore_vault::{
 };
 use uuid::Uuid;
 
-use crate::layout::{GridWallPreset, ScreenRect, compute_window_arrangement};
 use crate::logging::{LogLevel, StructuredLogStore};
 use crate::platform::{
     CloseBehavior, MAIN_WINDOW_TITLE, SystemTrayManager, TrayCommand, apply_main_window_material,
-    apply_window_icon_by_title, hide_main_window_to_tray, position_window_by_title,
-    restore_main_window_from_tray, system_idle_seconds, validate_safe_external_url,
+    hide_main_window_to_tray, restore_main_window_from_tray, system_idle_seconds,
+    validate_safe_external_url,
 };
 use crate::state::{
     AppAsyncEvent, AppearanceStudioTab, CloudSyncResult, DesktopState, GroupEditorState,
     GroupFilter, HostModalMode, ImportModalState, ImportSourceTab, MemoryReplayTransport,
-    PairingDisplayMeta, PasswordPromptState, ProxyEditorState, RdpConnectFailure, SecondaryModal,
-    SessionTabMeta, TofuCertPromptState, ToolbarMenu, current_unix_secs,
-    host_requires_phone_approval, is_server_url_configured,
+    NativeSessionItem, PairingDisplayMeta, PasswordPromptState, ProxyEditorState, SecondaryModal,
+    ToolbarMenu, current_unix_secs, host_requires_phone_approval, is_server_url_configured,
     resolve_existing_proxy_secret_and_notes,
 };
 use crate::ui::backdrop::render_backdrop_layers;
@@ -63,7 +58,6 @@ use crate::ui::primitives::{
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::titlebar::render_titlebar;
 use crate::ui::toast::render_toast_stack;
-use crate::ui::{SharedUiCallback, SharedUiCallback2};
 use crate::views::hosts::{
     HostModalInputs, HostsViewCallbacks, ImportModalInputs, render_host_editor_modal,
     render_hosts_view, render_import_modal,
@@ -79,8 +73,7 @@ use crate::views::modals::{
 };
 use crate::views::pairing_home::{PairingHomeCallbacks, render_pairing_home};
 use crate::views::sessions::{
-    SessionsViewCallbacks, render_password_prompt_modal, render_rdp_interactive_surface,
-    render_sessions_view, render_tofu_cert_modal,
+    SessionsViewCallbacks, render_password_prompt_modal, render_sessions_view,
 };
 
 // 注册全部全局桌面快捷键动作
@@ -106,150 +99,268 @@ pub fn register_global_keybindings(cx: &mut App) {
     ]);
 }
 
-/// 独立拆出的多显示器 RDP 会话子窗口视图。
-pub struct PopoutSessionView {
-    session_id: Uuid,
-    session_manager: Arc<SessionManager>,
-    tokio_rt: Arc<tokio::runtime::Runtime>,
-    meta: SessionTabMeta,
-    privacy_mode: bool,
-    focus_handle: FocusHandle,
-    _bounds_subscription: Subscription,
+/// 表单回车路由决策：推进焦点至下一字段或直接提交表单。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FormEnterDecision<F> {
+    Focus(F),
+    Submit,
 }
 
-impl PopoutSessionView {
-    pub fn new(
-        meta: SessionTabMeta,
-        session_manager: Arc<SessionManager>,
-        tokio_rt: Arc<tokio::runtime::Runtime>,
-        privacy_mode: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let session_id = meta.session_id;
-        let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle);
+/// 共享控制面地址输入框在不同激活弹窗下的回车动作目标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServerUrlEnterTarget {
+    Ignore,
+    SaveAndRefreshQr,
+    FocusTotpUsername,
+    RefreshPairingQr,
+}
 
-        // 窗口尺寸或最大化状态变化时立即通知重绘，确保拆出画布实时铺满视口
-        let bounds_subscription = cx.observe_window_bounds(window, |_this, _window, cx| {
-            cx.notify();
-        });
+/// 按当前激活二级弹窗判定 `sec_server_url` 回车应触发的行为（杜绝跨弹窗误触发）。
+#[must_use]
+pub(crate) const fn resolve_server_url_enter(
+    active_modal: Option<SecondaryModal>,
+) -> ServerUrlEnterTarget {
+    match active_modal {
+        Some(SecondaryModal::ServerAndProxy) => ServerUrlEnterTarget::SaveAndRefreshQr,
+        Some(SecondaryModal::TotpUnlock) => ServerUrlEnterTarget::FocusTotpUsername,
+        Some(SecondaryModal::PairingAndMode) => ServerUrlEnterTarget::RefreshPairingQr,
+        _ => ServerUrlEnterTarget::Ignore,
+    }
+}
 
-        // 后台刷新此拆出窗口的帧缓冲（~30fps）
-        let popout_entity_id = cx.entity().entity_id();
-        window
-            .spawn(cx, async move |cx| {
-                loop {
-                    gpui::Timer::after(Duration::from_millis(33)).await;
-                    let keep_alive = cx
-                        .update(|_window, cx| {
-                            cx.notify(popout_entity_id);
-                        })
-                        .is_ok();
-                    if !keep_alive {
-                        break;
-                    }
-                }
-            })
-            .detach();
+/// TOTP 解锁弹窗三框焦点顺序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TotpFormField {
+    ServerUrl,
+    Username,
+    Code,
+}
 
-        Self {
-            session_id,
-            session_manager,
-            tokio_rt,
-            meta,
-            privacy_mode,
-            focus_handle,
-            _bounds_subscription: bounds_subscription,
+impl TotpFormField {
+    const ORDER: &'static [Self] = &[Self::ServerUrl, Self::Username, Self::Code];
+
+    #[must_use]
+    pub(crate) fn step(self, reverse: bool) -> Self {
+        step_slice_cycle(Self::ORDER, self, reverse)
+    }
+
+    #[must_use]
+    pub(crate) const fn enter_decision(self) -> FormEnterDecision<Self> {
+        match self {
+            Self::ServerUrl => FormEnterDecision::Focus(Self::Username),
+            Self::Username => FormEnterDecision::Focus(Self::Code),
+            Self::Code => FormEnterDecision::Submit,
         }
     }
 }
 
-impl Focusable for PopoutSessionView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+/// 主机编辑弹窗单行表单字段（支持 Tab/Shift+Tab 循环，批量模式自动跳过只读主机地址）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostFormField {
+    Name,
+    Host,
+    Port,
+    Username,
+    Domain,
+    Password,
+    Notes,
+}
+
+impl HostFormField {
+    const ALL_ORDER: &'static [Self] = &[
+        Self::Name,
+        Self::Host,
+        Self::Port,
+        Self::Username,
+        Self::Domain,
+        Self::Password,
+        Self::Notes,
+    ];
+
+    const BATCH_ORDER: &'static [Self] = &[
+        Self::Name,
+        Self::Port,
+        Self::Username,
+        Self::Domain,
+        Self::Password,
+        Self::Notes,
+    ];
+
+    #[must_use]
+    pub(crate) fn step(self, host_readonly: bool, reverse: bool) -> Self {
+        let order = if host_readonly {
+            Self::BATCH_ORDER
+        } else {
+            Self::ALL_ORDER
+        };
+        step_slice_cycle(order, self, reverse)
     }
 }
 
-impl Render for PopoutSessionView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<ResolvedTheme>().clone();
-        if let Some(backend) = self.session_manager.get_session(self.session_id) {
-            self.meta.state = backend.state();
-            let fb = backend.framebuffer();
-            self.meta.refresh_frame_image(&fb);
-        }
-
-        let bcast_state = self.session_manager.broadcast().state();
-        let is_master =
-            bcast_state.active && bcast_state.master_session_id == Some(self.session_id);
-        let is_slave =
-            bcast_state.active && bcast_state.target_session_ids.contains(&self.session_id);
-
-        let mgr_input = Arc::clone(&self.session_manager);
-        let rt_input = Arc::clone(&self.tokio_rt);
-        let on_input: SharedUiCallback2<Uuid, RdpInputEvent> =
-            std::rc::Rc::new(Box::new(move |sid, ev, _w, _cx| {
-                let mgr = Arc::clone(&mgr_input);
-                rt_input.spawn(async move {
-                    let bcast = mgr.broadcast();
-                    let st = bcast.state();
-                    if st.active && st.master_session_id == Some(sid) {
-                        let _ = bcast.dispatch_from_master(ev, true).await;
-                    } else if let Some(be) = mgr.get_session(sid) {
-                        let _ = be.send_input(ev).await;
-                    }
-                });
-            }));
-
-        let mgr_combo = Arc::clone(&self.session_manager);
-        let rt_combo = Arc::clone(&self.tokio_rt);
-        let sid_combo = self.session_id;
-        let on_combo: SharedUiCallback<RdpKeyCombo> =
-            std::rc::Rc::new(Box::new(move |combo, _w, _cx| {
-                let mgr = Arc::clone(&mgr_combo);
-                rt_combo.spawn(async move {
-                    if let Some(be) = mgr.get_session(sid_combo) {
-                        let _ = be.send_input(RdpInputEvent::KeyCombo { combo }).await;
-                    }
-                });
-            }));
-
-        let mgr_disc = Arc::clone(&self.session_manager);
-        let rt_disc = Arc::clone(&self.tokio_rt);
-        let on_disconnect: SharedUiCallback<Uuid> =
-            std::rc::Rc::new(Box::new(move |sid, w, _cx| {
-                let mgr = Arc::clone(&mgr_disc);
-                rt_disc.spawn(async move {
-                    let _ = mgr.disconnect_session(sid).await;
-                });
-                w.remove_window();
-            }));
-
-        let on_nudge: SharedUiCallback2<Uuid, f32> = std::rc::Rc::new(Box::new(|_, _, _, _| {}));
-
-        div()
-            .size_full()
-            .bg(theme.canvas_solid)
-            .font_family(theme.fonts.ui_family.clone())
-            .font_fallbacks(theme.fonts.ui_font_fallbacks())
-            .text_color(theme.text_primary)
-            .flex()
-            .flex_col()
-            .track_focus(&self.focus_handle)
-            .child(render_rdp_interactive_surface(
-                &theme,
-                &self.meta,
-                self.privacy_mode,
-                is_master,
-                is_slave,
-                window.is_fullscreen(),
-                on_input,
-                on_combo,
-                on_disconnect,
-                on_nudge,
-            ))
+/// 判定主机弹窗任意单行字段按回车后的动作：缺失必填字段自动跳焦，齐全则直接保存。
+#[must_use]
+pub(crate) fn resolve_host_modal_enter(
+    current: HostFormField,
+    is_batch: bool,
+    is_create: bool,
+    host_val: &str,
+    port_val: &str,
+) -> FormEnterDecision<HostFormField> {
+    if is_batch {
+        return FormEnterDecision::Submit;
     }
+    let host_trim = host_val.trim();
+    if host_trim.is_empty() {
+        return if current == HostFormField::Host {
+            FormEnterDecision::Submit
+        } else {
+            FormEnterDecision::Focus(HostFormField::Host)
+        };
+    }
+    let port_trim = port_val.trim();
+    let port_missing = port_trim.is_empty() && !is_create;
+    let port_invalid =
+        !port_trim.is_empty() && port_trim.parse::<u16>().ok().filter(|&p| p > 0).is_none();
+    if port_missing || port_invalid {
+        return if current == HostFormField::Port {
+            FormEnterDecision::Submit
+        } else {
+            FormEnterDecision::Focus(HostFormField::Port)
+        };
+    }
+    FormEnterDecision::Submit
+}
+
+/// 代理配置弹窗表单字段（按协议类型动态裁剪可见字段循环顺序）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProxyFormField {
+    Name,
+    Host,
+    Port,
+    Username,
+    Secret,
+    SshFingerprint,
+    Timeout,
+}
+
+impl ProxyFormField {
+    const NO_ENDPOINT_ORDER: &'static [Self] = &[Self::Name, Self::Timeout];
+    const STANDARD_ORDER: &'static [Self] = &[
+        Self::Name,
+        Self::Host,
+        Self::Port,
+        Self::Username,
+        Self::Secret,
+        Self::Timeout,
+    ];
+    const SSH_ORDER: &'static [Self] = &[
+        Self::Name,
+        Self::Host,
+        Self::Port,
+        Self::Username,
+        Self::Secret,
+        Self::SshFingerprint,
+        Self::Timeout,
+    ];
+
+    #[must_use]
+    pub(crate) const fn visible_order(kind: ProxyKind) -> &'static [Self] {
+        match kind {
+            ProxyKind::Direct | ProxyKind::System => Self::NO_ENDPOINT_ORDER,
+            ProxyKind::Socks5 | ProxyKind::HttpConnect => Self::STANDARD_ORDER,
+            ProxyKind::SshJump => Self::SSH_ORDER,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn step(self, kind: ProxyKind, reverse: bool) -> Self {
+        step_slice_cycle(Self::visible_order(kind), self, reverse)
+    }
+}
+
+/// 判定代理配置弹窗任意单行字段按回车后的动作：缺失必填字段自动跳焦，齐全则直接保存。
+#[must_use]
+pub(crate) fn resolve_proxy_modal_enter(
+    current: ProxyFormField,
+    kind: ProxyKind,
+    name_val: &str,
+    host_val: &str,
+    port_val: &str,
+) -> FormEnterDecision<ProxyFormField> {
+    if name_val.trim().is_empty() {
+        return if current == ProxyFormField::Name {
+            FormEnterDecision::Submit
+        } else {
+            FormEnterDecision::Focus(ProxyFormField::Name)
+        };
+    }
+    let needs_endpoint = !matches!(kind, ProxyKind::Direct | ProxyKind::System);
+    if needs_endpoint && host_val.trim().is_empty() {
+        return if current == ProxyFormField::Host {
+            FormEnterDecision::Submit
+        } else {
+            FormEnterDecision::Focus(ProxyFormField::Host)
+        };
+    }
+    let port_trim = port_val.trim();
+    if needs_endpoint
+        && !port_trim.is_empty()
+        && port_trim.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+    {
+        return if current == ProxyFormField::Port {
+            FormEnterDecision::Submit
+        } else {
+            FormEnterDecision::Focus(ProxyFormField::Port)
+        };
+    }
+    FormEnterDecision::Submit
+}
+
+/// 批量导入弹窗表单字段循环顺序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportFormField {
+    Find,
+    Replace,
+    RowSep,
+    ColSep,
+    RawText,
+}
+
+impl ImportFormField {
+    const ORDER: &'static [Self] = &[
+        Self::Find,
+        Self::Replace,
+        Self::RowSep,
+        Self::ColSep,
+        Self::RawText,
+    ];
+
+    #[must_use]
+    pub(crate) fn step(self, reverse: bool) -> Self {
+        step_slice_cycle(Self::ORDER, self, reverse)
+    }
+}
+
+/// 在给定有序切片中循环前移或后移一格。
+#[must_use]
+pub(crate) fn step_slice_cycle<T: Copy + PartialEq>(order: &[T], current: T, reverse: bool) -> T {
+    if order.is_empty() {
+        return current;
+    }
+    let idx = order.iter().position(|x| *x == current).unwrap_or(0);
+    let len = order.len();
+    let next = if reverse {
+        (idx + len - 1) % len
+    } else {
+        (idx + 1) % len
+    };
+    order[next]
+}
+
+/// 统一聚焦指定 `TextInput` 实体的辅助函数。
+fn focus_input(input: &Entity<TextInput>, window: &mut Window, cx: &App) {
+    let handle = input.read(cx).focus_handle(cx);
+    window.focus(&handle);
 }
 
 /// OwnCore.RDP 桌面端主窗口根视图。
@@ -258,7 +369,6 @@ pub struct OwnCoreApp {
     focus_handle: FocusHandle,
     tray: Option<SystemTrayManager>,
     host_list_scroll: UniformListScrollHandle,
-    popout_titles: HashMap<Uuid, String>,
     last_pairing_poll: Instant,
     last_tooltip_text: String,
     _subscriptions: Vec<Subscription>,
@@ -408,7 +518,7 @@ impl OwnCoreApp {
 
         let broadcast_text_input = cx.new(|cx| {
             TextInput::new(
-                "输入任意中英文文本，经 RDP Unicode PDU 同步群发至全部受控机...",
+                "输入任意中英文文本，按回车群发至全部受控原生 RDP 窗口...",
                 cx,
             )
         });
@@ -429,31 +539,80 @@ impl OwnCoreApp {
         let set_backup_pass =
             cx.new(|cx| TextInput::new("输入备份加密/解密口令（至少 6 位）", cx).masked(true));
 
-        // 订阅输入框实时变化驱动视图更新
+        // 订阅全部表单与搜索框事件（按当前激活模态精准分派 Enter 提交与 Tab/Shift+Tab 焦点切换，杜绝跨弹窗误触发）
         let mut subscriptions = Vec::new();
-        subscriptions.push(
-            cx.subscribe(&host_search_input, |this, _, ev: &TextInputEvent, cx| {
-                if let TextInputEvent::Changed(val) = ev {
+        subscriptions.push(cx.subscribe_in(
+            &host_search_input,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| match ev {
+                TextInputEvent::Changed(val) => {
                     this.state.host_search_query = val.clone();
                     cx.notify();
                 }
-            }),
-        );
+                TextInputEvent::Submitted(_) => {
+                    if !this.state.vault.is_unlocked()
+                        || this.state.in_session_workspace
+                        || this.has_any_blocking_overlay()
+                    {
+                        return;
+                    }
+                    let visible = this.state.filtered_sorted_hosts();
+                    if let Some(first) = visible.first() {
+                        let hid = first.id;
+                        this.state.selected_host_ids.clear();
+                        this.state.selected_host_ids.insert(hid);
+                        this.state.last_selected_host_id = Some(hid);
+                        this.initiate_host_connection(hid, None, window, cx);
+                    } else {
+                        this.state.push_toast(
+                            SemanticTone::Amber,
+                            "当前搜索条件下无匹配主机",
+                            None,
+                        );
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::TabNext | TextInputEvent::TabPrev => {}
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &cmd_palette_input,
             window,
-            |this, _, ev: &TextInputEvent, window, cx| match ev {
-                TextInputEvent::Changed(_) => {
-                    this.state.command_palette_selected = 0;
-                    cx.notify();
+            |this, _, ev: &TextInputEvent, window, cx| {
+                if !this.state.command_palette_open {
+                    return;
                 }
-                TextInputEvent::Submitted(q) => {
-                    let entries = build_palette_entries(&this.state, q);
-                    if let Some(first) = entries
-                        .get(this.state.command_palette_selected)
-                        .or_else(|| entries.first())
-                    {
-                        this.execute_palette_command(first.command.clone(), window, cx);
+                match ev {
+                    TextInputEvent::Changed(_) => {
+                        this.state.command_palette_selected = 0;
+                        cx.notify();
+                    }
+                    TextInputEvent::TabNext => {
+                        let q = this.cmd_palette_input.read(cx).value().to_string();
+                        let len = build_palette_entries(&this.state, &q).len();
+                        if len > 0 {
+                            this.state.command_palette_selected =
+                                (this.state.command_palette_selected + 1) % len;
+                            cx.notify();
+                        }
+                    }
+                    TextInputEvent::TabPrev => {
+                        let q = this.cmd_palette_input.read(cx).value().to_string();
+                        let len = build_palette_entries(&this.state, &q).len();
+                        if len > 0 {
+                            this.state.command_palette_selected =
+                                (this.state.command_palette_selected + len - 1) % len;
+                            cx.notify();
+                        }
+                    }
+                    TextInputEvent::Submitted(q) => {
+                        let entries = build_palette_entries(&this.state, q);
+                        if let Some(first) = entries
+                            .get(this.state.command_palette_selected)
+                            .or_else(|| entries.first())
+                        {
+                            this.execute_palette_command(first.command.clone(), window, cx);
+                        }
                     }
                 }
             },
@@ -464,14 +623,346 @@ impl OwnCoreApp {
                 cx.notify();
             },
         ));
-        subscriptions.push(
-            cx.subscribe(&sec_server_url, |this, _, ev: &TextInputEvent, _cx| {
-                if let TextInputEvent::Changed(val) = ev {
+        subscriptions.push(cx.subscribe_in(
+            &sec_server_url,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| match ev {
+                TextInputEvent::Changed(val) => {
                     this.state.control_plane_url = val.clone();
                     this.state.save_desktop_prefs();
                 }
-            }),
-        );
+                TextInputEvent::Submitted(_) => {
+                    match resolve_server_url_enter(this.state.active_modal) {
+                        ServerUrlEnterTarget::SaveAndRefreshQr => {
+                            this.submit_server_and_proxy(cx);
+                        }
+                        ServerUrlEnterTarget::FocusTotpUsername => {
+                            focus_input(&this.sec_totp_user, window, cx);
+                        }
+                        ServerUrlEnterTarget::RefreshPairingQr => {
+                            this.submit_pairing_server_url(cx);
+                        }
+                        ServerUrlEnterTarget::Ignore => {}
+                    }
+                }
+                TextInputEvent::TabNext => {
+                    if this.state.active_modal == Some(SecondaryModal::TotpUnlock) {
+                        this.focus_totp_field(TotpFormField::ServerUrl.step(false), window, cx);
+                    }
+                }
+                TextInputEvent::TabPrev => {
+                    if this.state.active_modal == Some(SecondaryModal::TotpUnlock) {
+                        this.focus_totp_field(TotpFormField::ServerUrl.step(true), window, cx);
+                    }
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &sec_totp_user,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| {
+                if this.state.active_modal != Some(SecondaryModal::TotpUnlock) {
+                    return;
+                }
+                match ev {
+                    TextInputEvent::Submitted(_) => {
+                        match TotpFormField::Username.enter_decision() {
+                            FormEnterDecision::Focus(next) => {
+                                this.focus_totp_field(next, window, cx)
+                            }
+                            FormEnterDecision::Submit => this.trigger_totp_unlock(cx),
+                        }
+                    }
+                    TextInputEvent::TabNext => {
+                        this.focus_totp_field(TotpFormField::Username.step(false), window, cx);
+                    }
+                    TextInputEvent::TabPrev => {
+                        this.focus_totp_field(TotpFormField::Username.step(true), window, cx);
+                    }
+                    TextInputEvent::Changed(_) => {}
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &sec_totp_code,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| {
+                if this.state.active_modal != Some(SecondaryModal::TotpUnlock) {
+                    return;
+                }
+                match ev {
+                    TextInputEvent::Submitted(_) => match TotpFormField::Code.enter_decision() {
+                        FormEnterDecision::Focus(next) => this.focus_totp_field(next, window, cx),
+                        FormEnterDecision::Submit => this.trigger_totp_unlock(cx),
+                    },
+                    TextInputEvent::TabNext => {
+                        this.focus_totp_field(TotpFormField::Code.step(false), window, cx);
+                    }
+                    TextInputEvent::TabPrev => {
+                        this.focus_totp_field(TotpFormField::Code.step(true), window, cx);
+                    }
+                    TextInputEvent::Changed(_) => {}
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &sec_local_pass,
+            window,
+            |this, _, ev: &TextInputEvent, _window, cx| {
+                if this.state.active_modal != Some(SecondaryModal::LocalVault) {
+                    return;
+                }
+                if matches!(ev, TextInputEvent::Submitted(_)) {
+                    this.submit_local_vault_unlock(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &ask_password_input,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| {
+                if this.state.password_prompt.is_none() {
+                    return;
+                }
+                if matches!(ev, TextInputEvent::Submitted(_)) {
+                    this.submit_password_prompt(window, cx);
+                }
+            },
+        ));
+        for (field, input_ref) in [
+            (HostFormField::Name, &hm_name),
+            (HostFormField::Host, &hm_host),
+            (HostFormField::Port, &hm_port),
+            (HostFormField::Username, &hm_user),
+            (HostFormField::Domain, &hm_domain),
+            (HostFormField::Password, &hm_pass),
+            (HostFormField::Notes, &hm_notes),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                input_ref,
+                window,
+                move |this, _, ev: &TextInputEvent, window, cx| {
+                    let Some(mode) = this.state.host_modal.as_ref() else {
+                        return;
+                    };
+                    let is_batch = matches!(mode, HostModalMode::BatchEdit { .. });
+                    let is_create = matches!(mode, HostModalMode::Create);
+                    let host_readonly = this.hm_host.read(cx).is_readonly();
+                    match ev {
+                        TextInputEvent::TabNext => {
+                            let next = field.step(host_readonly, false);
+                            this.focus_host_field(next, window, cx);
+                        }
+                        TextInputEvent::TabPrev => {
+                            let prev = field.step(host_readonly, true);
+                            this.focus_host_field(prev, window, cx);
+                        }
+                        TextInputEvent::Submitted(_) => {
+                            let host_val = this.hm_host.read(cx).value().to_string();
+                            let port_val = this.hm_port.read(cx).value().to_string();
+                            match resolve_host_modal_enter(
+                                field, is_batch, is_create, &host_val, &port_val,
+                            ) {
+                                FormEnterDecision::Focus(target) => {
+                                    this.focus_host_field(target, window, cx);
+                                }
+                                FormEnterDecision::Submit => {
+                                    this.save_host_modal(cx);
+                                }
+                            }
+                        }
+                        TextInputEvent::Changed(_) => {}
+                    }
+                },
+            ));
+        }
+        for (field, input_ref) in [
+            (ProxyFormField::Name, &pm_name),
+            (ProxyFormField::Host, &pm_host),
+            (ProxyFormField::Port, &pm_port),
+            (ProxyFormField::Username, &pm_user),
+            (ProxyFormField::Secret, &pm_secret),
+            (ProxyFormField::SshFingerprint, &pm_ssh_fp),
+            (ProxyFormField::Timeout, &pm_timeout),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                input_ref,
+                window,
+                move |this, _, ev: &TextInputEvent, window, cx| {
+                    let Some(modal) = this.state.proxy_modal.as_ref() else {
+                        return;
+                    };
+                    let kind = modal.kind;
+                    match ev {
+                        TextInputEvent::TabNext => {
+                            let next = field.step(kind, false);
+                            this.focus_proxy_field(next, window, cx);
+                        }
+                        TextInputEvent::TabPrev => {
+                            let prev = field.step(kind, true);
+                            this.focus_proxy_field(prev, window, cx);
+                        }
+                        TextInputEvent::Submitted(_) => {
+                            let name_val = this.pm_name.read(cx).value().to_string();
+                            let host_val = this.pm_host.read(cx).value().to_string();
+                            let port_val = this.pm_port.read(cx).value().to_string();
+                            match resolve_proxy_modal_enter(
+                                field, kind, &name_val, &host_val, &port_val,
+                            ) {
+                                FormEnterDecision::Focus(target) => {
+                                    this.focus_proxy_field(target, window, cx);
+                                }
+                                FormEnterDecision::Submit => {
+                                    this.save_proxy_modal(cx);
+                                }
+                            }
+                        }
+                        TextInputEvent::Changed(_) => {}
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &grp_name_input,
+            window,
+            |this, _, ev: &TextInputEvent, _window, cx| {
+                if this.state.group_modal.is_none() {
+                    return;
+                }
+                if matches!(ev, TextInputEvent::Submitted(_)) {
+                    this.save_group_modal(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &set_backup_pass,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| {
+                if this.state.active_modal != Some(SecondaryModal::Backups) {
+                    return;
+                }
+                if matches!(ev, TextInputEvent::Submitted(_)) {
+                    this.trigger_export_ocbackup_dialog(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &set_new_col_name,
+            window,
+            |this, _, ev: &TextInputEvent, _window, cx| {
+                if this.state.active_modal != Some(SecondaryModal::CustomColumns) {
+                    return;
+                }
+                if matches!(ev, TextInputEvent::Submitted(_)) {
+                    this.add_custom_column(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &probe_target_input,
+            window,
+            |this, _, ev: &TextInputEvent, _window, cx| {
+                if this.state.active_modal != Some(SecondaryModal::Proxies)
+                    || this.state.proxy_modal.is_some()
+                {
+                    return;
+                }
+                if matches!(ev, TextInputEvent::Submitted(_)) {
+                    this.probe_target_rdp(None, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &export_skin_name_input,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| {
+                if this.state.active_modal != Some(SecondaryModal::Appearance)
+                    || !this.state.export_skin_expanded
+                {
+                    return;
+                }
+                match ev {
+                    TextInputEvent::TabNext | TextInputEvent::TabPrev => {
+                        focus_input(&this.export_skin_author_input, window, cx);
+                    }
+                    TextInputEvent::Submitted(_) => {
+                        this.export_current_skin_zip(window, cx);
+                    }
+                    TextInputEvent::Changed(_) => {}
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &export_skin_author_input,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| {
+                if this.state.active_modal != Some(SecondaryModal::Appearance)
+                    || !this.state.export_skin_expanded
+                {
+                    return;
+                }
+                match ev {
+                    TextInputEvent::TabNext | TextInputEvent::TabPrev => {
+                        focus_input(&this.export_skin_name_input, window, cx);
+                    }
+                    TextInputEvent::Submitted(_) => {
+                        this.export_current_skin_zip(window, cx);
+                    }
+                    TextInputEvent::Changed(_) => {}
+                }
+            },
+        ));
+        for (field, input_ref) in [
+            (ImportFormField::Find, &imp_find),
+            (ImportFormField::Replace, &imp_replace),
+            (ImportFormField::RowSep, &imp_row_sep),
+            (ImportFormField::ColSep, &imp_col_sep),
+            (ImportFormField::RawText, &imp_raw_text),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                input_ref,
+                window,
+                move |this, _, ev: &TextInputEvent, window, cx| {
+                    if this.state.import_modal.is_none() {
+                        return;
+                    }
+                    match ev {
+                        TextInputEvent::TabNext => {
+                            this.focus_import_field(field.step(false), window, cx);
+                        }
+                        TextInputEvent::TabPrev => {
+                            this.focus_import_field(field.step(true), window, cx);
+                        }
+                        TextInputEvent::Submitted(_) => match field {
+                            ImportFormField::Find | ImportFormField::Replace => {
+                                this.run_import_find_replace(cx);
+                            }
+                            ImportFormField::RowSep
+                            | ImportFormField::ColSep
+                            | ImportFormField::RawText => {
+                                this.run_import_paste_and_preview(cx);
+                            }
+                        },
+                        TextInputEvent::Changed(_) => {}
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &broadcast_text_input,
+            window,
+            |this, _, ev: &TextInputEvent, _window, cx| {
+                if !this.state.vault.is_unlocked()
+                    || !this.state.in_session_workspace
+                    || this.has_any_blocking_overlay()
+                {
+                    return;
+                }
+                if matches!(ev, TextInputEvent::Submitted(_)) {
+                    this.send_broadcast_unicode_text(cx);
+                }
+            },
+        ));
 
         // 监听系统明暗主题自动切换
         let entity_appearance = cx.entity().clone();
@@ -580,7 +1071,6 @@ impl OwnCoreApp {
             focus_handle,
             tray,
             host_list_scroll: UniformListScrollHandle::new(),
-            popout_titles: HashMap::new(),
             last_pairing_poll: Instant::now(),
             last_tooltip_text: String::new(),
             _subscriptions: subscriptions,
@@ -645,34 +1135,97 @@ impl OwnCoreApp {
         self.clear_all_sensitive_inputs(cx);
     }
 
-    /// 退出前优雅断开全部 RDP 会话并立即清零内存中所有敏感凭据、密钥与敏感输入框。
+    /// 退出前优雅断开全部原生 RDP 会话与回环代理隧道，并立即清零内存中所有敏感凭据、密钥与敏感输入框。
     fn cleanup_before_exit(&mut self, cx: &mut Context<Self>) {
         let mgr = Arc::clone(&self.state.session_manager);
         let rt = Arc::clone(&self.state.tokio_rt);
         rt.block_on(async move {
             mgr.disconnect_all().await;
         });
+        self.state.sessions.clear();
+        self.state.active_session_id = None;
         self.lock_vault_now("应用退出清理", cx);
     }
 
-    /// 统一刷新 `ResolvedTheme`、3 层液态玻璃底图缓存与 Win11 DWM 窗体材质。
+    /// 判断当前是否存在打开的阻断型模态层或命令面板（防止后台输入框误触发回车）。
+    fn has_any_blocking_overlay(&self) -> bool {
+        self.state.command_palette_open
+            || self.state.close_confirm_open
+            || self.state.password_prompt.is_some()
+            || self.state.host_modal.is_some()
+            || self.state.import_modal.is_some()
+            || self.state.group_modal.is_some()
+            || self.state.proxy_modal.is_some()
+            || self.state.active_modal.is_some()
+            || !self.state.sync_conflicts.is_empty()
+    }
+
+    fn focus_totp_field(&self, field: TotpFormField, window: &mut Window, cx: &App) {
+        let target = match field {
+            TotpFormField::ServerUrl => &self.sec_server_url,
+            TotpFormField::Username => &self.sec_totp_user,
+            TotpFormField::Code => &self.sec_totp_code,
+        };
+        focus_input(target, window, cx);
+    }
+
+    fn focus_host_field(&self, field: HostFormField, window: &mut Window, cx: &App) {
+        let target = match field {
+            HostFormField::Name => &self.hm_name,
+            HostFormField::Host => &self.hm_host,
+            HostFormField::Port => &self.hm_port,
+            HostFormField::Username => &self.hm_user,
+            HostFormField::Domain => &self.hm_domain,
+            HostFormField::Password => &self.hm_pass,
+            HostFormField::Notes => &self.hm_notes,
+        };
+        focus_input(target, window, cx);
+    }
+
+    fn focus_proxy_field(&self, field: ProxyFormField, window: &mut Window, cx: &App) {
+        let target = match field {
+            ProxyFormField::Name => &self.pm_name,
+            ProxyFormField::Host => &self.pm_host,
+            ProxyFormField::Port => &self.pm_port,
+            ProxyFormField::Username => &self.pm_user,
+            ProxyFormField::Secret => &self.pm_secret,
+            ProxyFormField::SshFingerprint => &self.pm_ssh_fp,
+            ProxyFormField::Timeout => &self.pm_timeout,
+        };
+        focus_input(target, window, cx);
+    }
+
+    fn focus_import_field(&self, field: ImportFormField, window: &mut Window, cx: &App) {
+        let target = match field {
+            ImportFormField::Find => &self.imp_find,
+            ImportFormField::Replace => &self.imp_replace,
+            ImportFormField::RowSep => &self.imp_row_sep,
+            ImportFormField::ColSep => &self.imp_col_sep,
+            ImportFormField::RawText => &self.imp_raw_text,
+        };
+        focus_input(target, window, cx);
+    }
+
+    /// 统一刷新 `ResolvedTheme`、3 层液态玻璃底图缓存、Win11 DWM 窗体材质与所有活跃原生 RDP 窗口暗黑标题栏。
     fn refresh_theme_and_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.recompute_backdrop_image();
         let resolved = self.state.resolve_theme();
         let has_backdrop = resolved.has_backdrop;
+        let is_dark = self.state.is_dark();
         cx.set_global(resolved);
         apply_window_material_to_gpui(
             window,
             self.state.appearance.window_material,
-            self.state.is_dark(),
+            is_dark,
             self.state.appearance.reduced_transparency,
             has_backdrop,
         );
+        self.state.session_manager.set_dark_titlebar_all(is_dark);
         self.state.save_desktop_prefs();
         cx.notify();
     }
 
-    /// 主事件泵：拉取 Tokio 异步结果、刷新活跃 RDP 帧图像、处理托盘命令与系统空闲自动锁屏。
+    /// 主事件泵：拉取 Tokio 异步结果、同步原生 `mstscax.dll` 会话快照、处理托盘命令与系统空闲自动锁屏。
     fn tick_background_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut dirty = false;
 
@@ -682,19 +1235,14 @@ impl OwnCoreApp {
             self.handle_async_event(ev, window, cx);
         }
 
-        // 2. 刷新活跃 RDP 会话的 GPU 帧缓冲纹理
-        for sess in &mut self.state.sessions {
-            if let Some(backend) = self.state.session_manager.get_session(sess.session_id) {
-                let st = backend.state();
-                if st != sess.state {
-                    sess.state = st;
-                    dirty = true;
-                }
-                let fb = backend.framebuffer();
-                if sess.refresh_frame_image(&fb) {
-                    dirty = true;
-                }
-            }
+        // 2. 同步 Windows 原生 mstscax.dll 会话快照并回收用户手动关闭的原生窗口
+        let (snap_dirty, closed_ids) = self.state.sync_native_session_snapshots();
+        if snap_dirty {
+            dirty = true;
+        }
+        for sid in closed_ids {
+            self.finalize_closed_native_session(sid);
+            dirty = true;
         }
 
         // 3. 驱动活跃扫码配对的心跳轮询（每 2 秒）
@@ -997,101 +1545,53 @@ impl OwnCoreApp {
             AppAsyncEvent::RdpConnectFinished {
                 session_id,
                 host_id,
-                username,
-                domain,
                 approval_ticket_id,
-                password_for_retry,
                 result,
             } => match result {
-                Ok(cert) => {
+                Ok(hwnd_opt) => {
+                    let _ = self.state.sync_native_session_snapshots();
                     if let Some(sess) = self
                         .state
                         .sessions
                         .iter_mut()
                         .find(|s| s.session_id == session_id)
                     {
-                        sess.cert_fingerprint = Some(cert.clone());
+                        if let Some(hwnd) = hwnd_opt {
+                            sess.hwnd = Some(hwnd);
+                            sess.had_native_hwnd = true;
+                            if !sess.broadcast_hwnd_bound {
+                                self.state.session_manager.broadcast().register_session(
+                                    session_id,
+                                    Arc::new(NativeHwndBroadcastTarget::new(
+                                        hwnd,
+                                        sess.desktop_dimensions,
+                                    )),
+                                    None,
+                                );
+                                sess.broadcast_hwnd_bound = true;
+                            }
+                        }
                         if let Some(be) = self.state.session_manager.get_session(session_id) {
                             sess.state = be.state();
                         }
                     }
-                    if let Some(tid) = approval_ticket_id {
-                        self.report_ticket_status(tid, TicketSessionState::Connected, None);
-                    }
-                    // 更新主机最近连接时间
-                    if let Some(hid) = host_id
-                        && let Ok(Some(mut host)) =
-                            self.state.vault.get_host(hid).map(|o| o.cloned())
-                    {
-                        host.last_connected_at = Some(current_unix_secs());
-                        let _ = self.state.vault.upsert_host(host);
-                        self.state.persist_vault_if_local();
-                    }
-                    self.state.push_toast(
-                        SemanticTone::Emerald,
-                        "IronRDP 会话连接成功",
-                        Some(format!(
-                            "服务器证书 SHA-256 已校验: {}...",
-                            &cert.sha256_hex[..16]
-                        )),
-                    );
-                }
-                Err(RdpConnectFailure::CertificateFirstUse { fingerprint }) => {
-                    if let Some(sess) = self
+                    let already_connected = self
                         .state
                         .sessions
                         .iter()
                         .find(|s| s.session_id == session_id)
-                        .cloned()
-                    {
-                        self.state.pending_tofu_prompt = Some(TofuCertPromptState {
-                            session_id,
-                            host_id,
-                            display_name: sess.display_name,
-                            host: sess.host,
-                            port: sess.port,
-                            username,
-                            domain,
-                            approval_ticket_id,
-                            password: password_for_retry,
-                            is_mismatch: false,
-                            expected_sha256: None,
-                            actual: fingerprint,
-                        });
-                    }
-                }
-                Err(RdpConnectFailure::CertificateMismatch { expected, actual }) => {
-                    if let Some(tid) = approval_ticket_id.clone() {
-                        self.report_ticket_status(
-                            tid,
-                            TicketSessionState::Failed,
-                            Some(ErrorCode::RdpCertMismatch),
+                        .is_some_and(|s| matches!(s.state, RdpSessionState::Connected { .. }));
+                    if already_connected {
+                        self.on_session_connected(session_id, host_id);
+                    } else {
+                        self.state.push_toast(
+                            SemanticTone::Accent,
+                            "原生 RDP 会话窗口已启动",
+                            Some("已置前原生窗口，可在「会话」控制台平铺排列与群控".to_string()),
                         );
                     }
-                    if let Some(sess) = self
-                        .state
-                        .sessions
-                        .iter()
-                        .find(|s| s.session_id == session_id)
-                        .cloned()
-                    {
-                        self.state.pending_tofu_prompt = Some(TofuCertPromptState {
-                            session_id,
-                            host_id,
-                            display_name: sess.display_name,
-                            host: sess.host,
-                            port: sess.port,
-                            username,
-                            domain,
-                            approval_ticket_id,
-                            password: password_for_retry,
-                            is_mismatch: true,
-                            expected_sha256: Some(expected),
-                            actual,
-                        });
-                    }
                 }
-                Err(RdpConnectFailure::Other(msg)) => {
+                Err(msg) => {
                     if let Some(tid) = approval_ticket_id {
                         self.report_ticket_status(
                             tid,
@@ -1105,30 +1605,107 @@ impl OwnCoreApp {
                         .iter_mut()
                         .find(|s| s.session_id == session_id)
                     {
+                        sess.approval_ticket_id = None;
                         sess.state = RdpSessionState::Failed {
                             code: ErrorCode::RdpConnectFailed,
                             message: msg.clone(),
                         };
                     }
                     self.state
-                        .push_toast(SemanticTone::Rose, "RDP 连接失败", Some(msg));
+                        .push_toast(SemanticTone::Rose, "原生 RDP 连接失败", Some(msg));
                 }
             },
             AppAsyncEvent::RdpEventReceived { session_id, event } => match event {
                 RdpEvent::StateChanged(next) => {
+                    let mut connected_host_id = None;
+                    let mut failed_ticket = None;
                     if let Some(sess) = self
                         .state
                         .sessions
                         .iter_mut()
                         .find(|s| s.session_id == session_id)
                     {
-                        sess.state = next;
+                        sess.state = next.clone();
+                        match &next {
+                            RdpSessionState::Connected { .. } => {
+                                connected_host_id = Some(sess.host_id);
+                            }
+                            RdpSessionState::Failed { code, .. } => {
+                                if let Some(tid) = sess.approval_ticket_id.take() {
+                                    failed_ticket = Some((tid, *code));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(hid_opt) = connected_host_id {
+                        self.on_session_connected(session_id, hid_opt);
+                    }
+                    if let Some((tid, code)) = failed_ticket {
+                        self.report_ticket_status(tid, TicketSessionState::Failed, Some(code));
+                    }
+                    if matches!(
+                        next,
+                        RdpSessionState::Disconnected | RdpSessionState::Failed { .. }
+                    ) {
+                        self.state.broadcast_state = self.state.session_manager.broadcast().state();
                     }
                 }
-                RdpEvent::ClipboardTextReceived(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                RdpEvent::Resized { width, height } => {
+                    if let Some(sess) = self
+                        .state
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.session_id == session_id)
+                    {
+                        sess.desktop_dimensions = (width, height);
+                    }
                     self.state
-                        .push_toast(SemanticTone::Accent, "已同步远端 RDP 剪贴板文本", None);
+                        .session_manager
+                        .broadcast()
+                        .update_session_dimensions(session_id, width, height);
+                }
+                RdpEvent::FullscreenChanged(full) => {
+                    if let Some(sess) = self
+                        .state
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.session_id == session_id)
+                    {
+                        sess.fullscreen = full;
+                    }
+                }
+                RdpEvent::ZoomChanged {
+                    smart_sizing,
+                    zoom_percent,
+                } => {
+                    if let Some(sess) = self
+                        .state
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.session_id == session_id)
+                    {
+                        sess.smart_sizing = smart_sizing;
+                        sess.zoom_percent = zoom_percent;
+                    }
+                }
+                RdpEvent::ReconnectRequested => {
+                    let host_id = self
+                        .state
+                        .sessions
+                        .iter()
+                        .find(|s| s.session_id == session_id)
+                        .and_then(|s| s.host_id);
+                    self.finalize_closed_native_session(session_id);
+                    if let Some(hid) = host_id {
+                        self.initiate_host_connection(hid, None, window, cx);
+                    } else {
+                        self.state.push_toast(
+                            SemanticTone::Amber,
+                            "临时手机审批会话需重新在手机端批准",
+                            None,
+                        );
+                    }
                 }
                 RdpEvent::Disconnected { reason } => {
                     let ended_ticket = self
@@ -1137,15 +1714,17 @@ impl OwnCoreApp {
                         .iter_mut()
                         .find(|s| s.session_id == session_id)
                         .and_then(|sess| {
-                            sess.state = RdpSessionState::Disconnected;
+                            if !matches!(sess.state, RdpSessionState::Failed { .. }) {
+                                sess.state = RdpSessionState::Disconnected;
+                            }
                             sess.approval_ticket_id.take()
                         });
                     if let Some(tid) = ended_ticket {
                         self.report_ticket_status(tid, TicketSessionState::Ended, None);
                     }
-                    tracing::info!(session_id = %session_id, reason = %reason, "RDP 会话断开");
+                    self.state.broadcast_state = self.state.session_manager.broadcast().state();
+                    tracing::info!(session_id = %session_id, reason = %reason, "原生 RDP 会话断开");
                 }
-                _ => {}
             },
             AppAsyncEvent::BroadcastStateChanged(st) => {
                 self.state.broadcast_state = st;
@@ -1221,10 +1800,45 @@ impl OwnCoreApp {
         cx.notify();
     }
 
-    fn open_secondary_modal(&mut self, modal: SecondaryModal, cx: &mut Context<Self>) {
+    fn open_secondary_modal(
+        &mut self,
+        modal: SecondaryModal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_active_secondary_modal(cx);
         self.state.open_menu = ToolbarMenu::None;
         self.state.active_modal = Some(modal);
+        match modal {
+            SecondaryModal::ServerAndProxy | SecondaryModal::PairingAndMode => {
+                focus_input(&self.sec_server_url, window, cx);
+            }
+            SecondaryModal::TotpUnlock => {
+                if is_server_url_configured(&self.state.control_plane_url) {
+                    focus_input(&self.sec_totp_user, window, cx);
+                } else {
+                    focus_input(&self.sec_server_url, window, cx);
+                }
+            }
+            SecondaryModal::LocalVault => {
+                focus_input(&self.sec_local_pass, window, cx);
+            }
+            SecondaryModal::CustomColumns => {
+                focus_input(&self.set_new_col_name, window, cx);
+            }
+            SecondaryModal::Proxies => {
+                focus_input(&self.probe_target_input, window, cx);
+            }
+            SecondaryModal::Backups => {
+                focus_input(&self.set_backup_pass, window, cx);
+            }
+            SecondaryModal::Logs => {
+                focus_input(&self.log_search_input, window, cx);
+            }
+            SecondaryModal::Groups
+            | SecondaryModal::Appearance
+            | SecondaryModal::SystemSettings => {}
+        }
     }
 
     fn close_active_secondary_modal(&mut self, cx: &mut Context<Self>) {
@@ -1254,8 +1868,6 @@ impl OwnCoreApp {
             self.state.open_menu = ToolbarMenu::None;
         } else if self.state.close_confirm_open {
             self.state.close_confirm_open = false;
-        } else if self.state.pending_tofu_prompt.is_some() {
-            self.state.pending_tofu_prompt = None;
         } else if self.state.password_prompt.is_some() {
             self.state.password_prompt = None;
             self.ask_password_input.update(cx, |i, cx| i.clear(cx));
@@ -1286,6 +1898,7 @@ impl OwnCoreApp {
         match cmd {
             PaletteCommand::OpenWorkspace => {
                 if self.state.vault.is_unlocked() {
+                    self.state.refresh_monitors();
                     self.state.in_session_workspace = true;
                 }
             }
@@ -1293,7 +1906,7 @@ impl OwnCoreApp {
                 self.state.in_session_workspace = false;
             }
             PaletteCommand::OpenModal(modal) => {
-                self.open_secondary_modal(modal, cx);
+                self.open_secondary_modal(modal, window, cx);
             }
             PaletteCommand::ConnectHost(hid) => {
                 self.initiate_host_connection(hid, None, window, cx);
@@ -1303,7 +1916,7 @@ impl OwnCoreApp {
                 self.state.group_filter = GroupFilter::Group(gid);
             }
             PaletteCommand::ProbeProxy(pid) => {
-                self.open_secondary_modal(SecondaryModal::Proxies, cx);
+                self.open_secondary_modal(SecondaryModal::Proxies, window, cx);
                 self.spawn_probe_proxy(pid);
             }
             PaletteCommand::SwitchSkin(skin_id) => {
@@ -1576,7 +2189,7 @@ impl OwnCoreApp {
     // 主机资产管理、多选 BatchHostEditor 与批量导入
     // ------------------------------------------------------------------------
 
-    fn open_create_host_modal(&mut self, cx: &mut Context<Self>) {
+    fn open_create_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.host_modal = Some(HostModalMode::Create);
         self.state.host_modal_security_tier = SecurityTier::FastSession;
         self.state.host_modal_group_id = match self.state.group_filter {
@@ -1616,10 +2229,16 @@ impl OwnCoreApp {
             i.set_placeholder("支持备注或 控制台|https://...", cx);
             i.set_value("", cx);
         });
+        focus_input(&self.hm_name, window, cx);
         cx.notify();
     }
 
-    fn open_edit_single_host_modal(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+    fn open_edit_single_host_modal(
+        &mut self,
+        host_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Ok(Some(host)) = self.state.vault.get_host(host_id).map(|o| o.cloned()) else {
             return;
         };
@@ -1647,13 +2266,14 @@ impl OwnCoreApp {
         });
         self.hm_notes
             .update(cx, |i, cx| i.set_value(host.notes, cx));
+        focus_input(&self.hm_name, window, cx);
         cx.notify();
     }
 
-    fn open_batch_edit_modal(&mut self, cx: &mut Context<Self>) {
+    fn open_batch_edit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids: Vec<Uuid> = self.state.selected_host_ids.iter().copied().collect();
         if ids.len() == 1 {
-            self.open_edit_single_host_modal(ids[0], cx);
+            self.open_edit_single_host_modal(ids[0], window, cx);
             return;
         }
         let Ok(editor) = self.state.vault.create_batch_editor(&ids) else {
@@ -1731,6 +2351,7 @@ impl OwnCoreApp {
         self.state.host_modal = Some(HostModalMode::BatchEdit {
             editor: Box::new(editor),
         });
+        focus_input(&self.hm_name, window, cx);
         cx.notify();
     }
 
@@ -2051,7 +2672,12 @@ impl OwnCoreApp {
         });
     }
 
-    fn open_proxy_modal(&mut self, edit_id: Option<Uuid>, cx: &mut Context<Self>) {
+    fn open_proxy_modal(
+        &mut self,
+        edit_id: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(pid) = edit_id
             && let Ok(Some(p)) = self.state.vault.get_proxy(pid).map(|o| o.cloned())
         {
@@ -2100,6 +2726,7 @@ impl OwnCoreApp {
             self.pm_ssh_fp.update(cx, |i, cx| i.set_value("", cx));
             self.pm_timeout.update(cx, |i, cx| i.set_value("10000", cx));
         }
+        focus_input(&self.pm_name, window, cx);
         cx.notify();
     }
 
@@ -2243,7 +2870,7 @@ impl OwnCoreApp {
     }
 
     // ------------------------------------------------------------------------
-    // IronRDP 会话建立、TOFU 证书钉扎、多窗拆出与群控广播
+    // Windows 原生 `mstscax.dll` 会话建立、多屏排列与原生窗口层群控广播
     // ------------------------------------------------------------------------
 
     fn initiate_host_connection(
@@ -2268,7 +2895,7 @@ impl OwnCoreApp {
                 "请在已配对的手机端选择该主机并点击批准，客户端将自动领取 P-256 端到端信封建立连接"
                     .to_string()
             } else {
-                self.open_secondary_modal(SecondaryModal::PairingAndMode, cx);
+                self.open_secondary_modal(SecondaryModal::PairingAndMode, window, cx);
                 "请先完成手机扫码配对并由手机端下发一次性 P-256 审批信封".to_string()
             };
             let title = if matches!(host.credential_source, CredentialSource::PhoneVault { .. }) {
@@ -2282,7 +2909,7 @@ impl OwnCoreApp {
             return;
         }
 
-        // 检查凭据来源：若无存储密码则弹出临时输入密码窗
+        // 检查凭据来源：若无存储密码则弹出临时输入密码窗并自动聚焦
         if override_password.is_none() {
             let stored = self.state.vault.host_password(host_id).ok().flatten();
             if stored.is_none() {
@@ -2294,15 +2921,13 @@ impl OwnCoreApp {
                     username: host.username,
                 });
                 self.ask_password_input.update(cx, |i, cx| i.clear(cx));
-                let focus = self.ask_password_input.read(cx).focus_handle(cx);
-                window.focus(&focus);
+                focus_input(&self.ask_password_input, window, cx);
                 cx.notify();
                 return;
             }
         }
 
-        self.state.in_session_workspace = true;
-        self.spawn_connect_host_internal(host_id, override_password, None, false);
+        self.spawn_connect_host_internal(host_id, override_password, None);
         cx.notify();
     }
 
@@ -2311,7 +2936,6 @@ impl OwnCoreApp {
         host_id: Uuid,
         override_password: Option<SecretString>,
         approval_ticket_id: Option<String>,
-        accept_first_use: bool,
     ) {
         let Ok(Some(host)) = self.state.vault.get_host(host_id).map(|o| o.cloned()) else {
             return;
@@ -2352,10 +2976,10 @@ impl OwnCoreApp {
             approval_ticket_id,
         };
 
-        self.spawn_connect_with_config(cfg, password, accept_first_use);
+        self.spawn_connect_with_config(cfg, password);
     }
 
-    /// 消费手机端已审批并解封的一次性 P-256 端到端信封票据，绑定 `approval_ticket_id` 建立 RDP 会话。
+    /// 消费手机端已审批并解封的一次性 P-256 端到端信封票据，绑定 `approval_ticket_id` 建立原生 RDP 会话。
     fn spawn_connect_claimed_ticket(&mut self, claimed: ClaimedRdpTicket) {
         let ticket_id = claimed.ticket.ticket_id.clone();
         let host_id = claimed.ticket.host_id;
@@ -2408,64 +3032,62 @@ impl OwnCoreApp {
             approval_ticket_id: Some(ticket_id),
         };
 
-        self.state.in_session_workspace = true;
         self.state.push_toast(
             SemanticTone::Accent,
             format!("已领取手机审批信封：正在连接 {display_name}"),
             Some("一次性端到端解密凭据仅内存使用，绝不入库写盘".to_string()),
         );
-        self.spawn_connect_with_config(cfg, claimed.credential.password, false);
+        self.spawn_connect_with_config(cfg, claimed.credential.password);
     }
 
-    fn spawn_connect_with_config(
-        &mut self,
-        cfg: RdpSessionConfig,
-        password: SecretString,
-        accept_first_use: bool,
-    ) {
+    fn spawn_connect_with_config(&mut self, cfg: RdpSessionConfig, password: SecretString) {
         let session_id = cfg.session_id;
         let host_id = cfg.host_id;
-        let username = cfg.username.clone();
-        let domain = cfg.domain.clone();
         let approval_ticket_id = cfg.approval_ticket_id.clone();
+        let init_w = if cfg.options.width == 0 {
+            1280
+        } else {
+            cfg.options.width
+        };
+        let init_h = if cfg.options.height == 0 {
+            720
+        } else {
+            cfg.options.height
+        };
 
-        let meta = SessionTabMeta {
+        let meta = NativeSessionItem {
             session_id,
+            host_id,
             display_name: cfg.display_name.clone(),
             host: cfg.host.clone(),
             port: cfg.port,
             state: RdpSessionState::Connecting,
-            popped_out: false,
+            hwnd: None,
+            fullscreen: cfg.options.fullscreen,
             smart_sizing: cfg.options.smart_sizing,
-            fullscreen_bar_offset_x: 0.0,
-            last_frame_version: 0,
-            cached_image: None,
-            cert_fingerprint: None,
+            zoom_percent: if cfg.options.smart_sizing { 0 } else { 100 },
+            topmost: cfg.options.window_topmost,
+            desktop_dimensions: (init_w, init_h),
             approval_ticket_id: approval_ticket_id.clone(),
+            ticket_connected_reported: false,
+            had_native_hwnd: false,
+            broadcast_hwnd_bound: false,
         };
 
         self.state.sessions.push(meta);
         self.state.active_session_id = Some(session_id);
 
-        let policy = if accept_first_use {
-            CertTrustPolicy::AcceptFirstUse
-        } else {
-            CertTrustPolicy::StrictFirstUsePrompt
-        };
-
-        let password_retry = password.duplicate();
-        let request = RdpConnectRequest {
-            config: cfg,
-            password,
-            cert_policy: policy,
-        };
-
+        let request =
+            RdpConnectRequest::new(cfg, password).with_dark_titlebar(self.state.is_dark());
         let mgr = Arc::clone(&self.state.session_manager);
         let tx = self.state.async_tx.clone();
         self.state.tokio_rt.spawn(async move {
-            match mgr.connect_ironrdp_session(request).await {
-                Ok((sid, cert)) => {
+            match mgr.connect_session(request).await {
+                Ok(sid) => {
+                    let mut native_hwnd = None;
                     if let Some(backend) = mgr.get_session(sid) {
+                        native_hwnd = backend.native_hwnd();
+                        let _ = backend.focus();
                         let mut ev_rx = backend.subscribe_events();
                         let tx_ev = tx.clone();
                         tokio::spawn(async move {
@@ -2480,25 +3102,75 @@ impl OwnCoreApp {
                     let _ = tx.send(AppAsyncEvent::RdpConnectFinished {
                         session_id: sid,
                         host_id,
-                        username,
-                        domain,
                         approval_ticket_id,
-                        password_for_retry: SecretString::new(String::new()),
-                        result: Ok(cert),
+                        result: Ok(native_hwnd),
                     });
                 }
                 Err(err) => {
                     let _ = tx.send(AppAsyncEvent::RdpConnectFinished {
                         session_id,
                         host_id,
-                        username,
-                        domain,
                         approval_ticket_id,
-                        password_for_retry: password_retry,
-                        result: Err(RdpConnectFailure::from(err)),
+                        result: Err(err.to_string()),
                     });
                 }
             }
+        });
+    }
+
+    /// 会话进入 `Connected` 状态时的统一钩子：更新主机最近连接时间并单次回报手机审批票据 `Connected`。
+    fn on_session_connected(&mut self, session_id: Uuid, host_id: Option<Uuid>) {
+        let mut ticket_to_report = None;
+        let mut display_name = None;
+        if let Some(sess) = self
+            .state
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+            && !sess.ticket_connected_reported
+        {
+            sess.ticket_connected_reported = true;
+            ticket_to_report = sess.approval_ticket_id.clone();
+            display_name = Some(sess.display_name.clone());
+        }
+
+        if let Some(tid) = ticket_to_report {
+            self.report_ticket_status(tid, TicketSessionState::Connected, None);
+        }
+        if let Some(hid) = host_id
+            && let Ok(Some(mut host)) = self.state.vault.get_host(hid).map(|o| o.cloned())
+        {
+            host.last_connected_at = Some(current_unix_secs());
+            let _ = self.state.vault.upsert_host(host);
+            self.state.persist_vault_if_local();
+        }
+        if let Some(name) = display_name {
+            self.state.push_toast(
+                SemanticTone::Emerald,
+                format!("原生 RDP 已连接：{name}"),
+                None,
+            );
+        }
+    }
+
+    /// 回收已被用户关闭或主动断开的原生会话，回报 `Ended` 并从管理器注销。
+    fn finalize_closed_native_session(&mut self, session_id: Uuid) {
+        let ended_ticket = self
+            .state
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+            .and_then(|s| s.approval_ticket_id.take());
+        if let Some(tid) = ended_ticket {
+            self.report_ticket_status(tid, TicketSessionState::Ended, None);
+        }
+        self.state.sessions.retain(|s| s.session_id != session_id);
+        if self.state.active_session_id == Some(session_id) {
+            self.state.active_session_id = self.state.sessions.first().map(|s| s.session_id);
+        }
+        let mgr = Arc::clone(&self.state.session_manager);
+        self.state.tokio_rt.spawn(async move {
+            let _ = mgr.disconnect_session(session_id).await;
         });
     }
 
@@ -2528,158 +3200,123 @@ impl OwnCoreApp {
         });
     }
 
-    fn trust_and_pin_tofu_cert(&mut self, cx: &mut Context<Self>) {
-        let Some(prompt) = self.state.pending_tofu_prompt.take() else {
-            return;
-        };
-        // 移除旧失败占位会话
-        self.state
-            .sessions
-            .retain(|s| s.session_id != prompt.session_id);
-
-        if let Some(hid) = prompt.host_id
-            && let Ok(Some(mut host)) = self.state.vault.get_host(hid).map(|o| o.cloned())
-        {
-            host.pinned_cert_sha256 = Some(prompt.actual.sha256_hex.clone());
-            let _ = self.state.vault.upsert_host(host);
-            self.state.persist_vault_if_local();
-            self.spawn_connect_host_internal(
-                hid,
-                Some(prompt.password),
-                prompt.approval_ticket_id,
-                false,
-            );
-            self.state.push_toast(
-                SemanticTone::Emerald,
-                "已钉扎服务器 TLS 证书指纹并重连",
-                None,
-            );
-        } else {
-            // 手机 Vault 临时审批票据（未关联本地主机 ID）：本次连接接受并显式钉扎当前指纹重连
-            let settings = self.state.vault.settings().cloned().unwrap_or_default();
-            let proxy = settings
-                .global_default_proxy_id
-                .and_then(|pid| self.state.vault.get_proxy(pid).ok().flatten().cloned());
-            let cfg = RdpSessionConfig {
-                session_id: Uuid::new_v4(),
-                host_id: None,
-                display_name: prompt.display_name,
-                host: prompt.host,
-                port: prompt.port,
-                domain: prompt.domain,
-                username: prompt.username,
-                options: settings.default_rdp_options,
-                proxy,
-                pinned_cert_sha256: Some(prompt.actual.sha256_hex),
-                approval_ticket_id: prompt.approval_ticket_id,
-            };
-            self.spawn_connect_with_config(cfg, prompt.password, false);
-            self.state.push_toast(
-                SemanticTone::Emerald,
-                "已确认本次会话服务器证书指纹并重连",
-                None,
-            );
+    fn arrange_native_windows(&mut self, mode: WindowArrangeMode, cx: &mut Context<Self>) {
+        self.state.refresh_monitors();
+        match self.state.session_manager.arrange_windows(
+            mode,
+            self.state.selected_monitor_index,
+            None,
+        ) {
+            Ok(0) => {
+                self.state.push_toast(
+                    SemanticTone::Amber,
+                    "尚无可排列的原生 RDP 窗口",
+                    Some("请先建立至少 1 个原生 RDP 连接".to_string()),
+                );
+            }
+            Ok(count) => {
+                let mode_name = match mode {
+                    WindowArrangeMode::Grid => "网格平铺",
+                    WindowArrangeMode::Horizontal => "水平并排",
+                    WindowArrangeMode::Vertical => "垂直堆叠",
+                    WindowArrangeMode::Cascade => "层叠排列",
+                };
+                self.state.push_toast(
+                    SemanticTone::Emerald,
+                    format!("已按「{mode_name}」排列 {count} 个原生窗口"),
+                    None,
+                );
+            }
+            Err(err) => {
+                self.state.push_toast(
+                    SemanticTone::Rose,
+                    "原生窗口排列失败",
+                    Some(err.to_string()),
+                );
+            }
         }
         cx.notify();
     }
 
-    fn popout_session_window(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        let Some(meta) = self
-            .state
-            .sessions
-            .iter_mut()
-            .find(|s| s.session_id == session_id)
-        else {
-            return;
-        };
-        meta.popped_out = true;
-        let meta_clone = meta.clone();
-        let title = format!(
-            "OwnCore.RDP - {} [{}]",
-            meta_clone.display_name,
-            &session_id.to_string()[..6]
-        );
-        self.popout_titles.insert(session_id, title.clone());
-
-        let mgr = Arc::clone(&self.state.session_manager);
-        let rt = Arc::clone(&self.state.tokio_rt);
-        let privacy = self.state.privacy_mode;
-        let bounds = Bounds::centered(None, size(px(1120.0), px(680.0)), cx);
-
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from(title.clone())),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
-            focus: true,
-            show: true,
-            ..Default::default()
-        };
-
-        let _ = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| PopoutSessionView::new(meta_clone, mgr, rt, privacy, window, cx))
-        });
-        let _ = apply_window_icon_by_title(&title);
-
+    fn minimize_all_native_windows(&mut self, cx: &mut Context<Self>) {
+        let count = self.state.session_manager.minimize_all(None);
         self.state.push_toast(
             SemanticTone::Accent,
-            "已拆出独立 GPUI 会话窗口",
-            Some("可在「多窗拆出」模式下一键网格/水平/垂直/层叠排列".to_string()),
+            format!("已最小化 {count} 个原生 RDP 窗口"),
+            None,
         );
         cx.notify();
     }
 
-    fn arrange_popout_windows(
-        &mut self,
-        mode: WindowArrangeMode,
-        span_all_monitors: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let titles: Vec<String> = self
-            .state
-            .sessions
-            .iter()
-            .filter_map(|s| self.popout_titles.get(&s.session_id).cloned())
-            .collect();
-        if titles.is_empty() {
-            self.state.push_toast(
-                SemanticTone::Amber,
-                "尚无已拆出的独立会话窗口",
-                Some("请先点击任意会话的「拆出独立 GPUI 窗口」".to_string()),
-            );
+    fn restore_all_native_windows(&mut self, cx: &mut Context<Self>) {
+        let count = self.state.session_manager.restore_all(None);
+        self.state.push_toast(
+            SemanticTone::Accent,
+            format!("已还原 {count} 个原生 RDP 窗口"),
+            None,
+        );
+        cx.notify();
+    }
+
+    fn send_broadcast_unicode_text(&mut self, cx: &mut Context<Self>) {
+        let text = self.broadcast_text_input.read(cx).value().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.state.sessions.is_empty() {
+            self.state
+                .push_toast(SemanticTone::Amber, "暂无活跃原生 RDP 会话", None);
             cx.notify();
             return;
         }
-
-        let displays = cx.displays();
-        let monitors: Vec<ScreenRect> = displays
-            .iter()
-            .map(|d| {
-                let b = d.bounds();
-                ScreenRect::new(
-                    f32::from(b.origin.x) as i32,
-                    f32::from(b.origin.y) as i32,
-                    f32::from(b.size.width) as i32,
-                    f32::from(b.size.height) as i32,
-                )
-            })
-            .collect();
-
-        let rects = compute_window_arrangement(mode, titles.len(), &monitors, span_all_monitors);
-        for (title, rect) in titles.iter().zip(rects.iter()) {
-            position_window_by_title(title, rect.x, rect.y, rect.width, rect.height, false);
-        }
-        self.state.push_toast(
-            SemanticTone::Emerald,
-            format!("已排列 {} 个独立会话窗口", titles.len()),
-            Some(if span_all_monitors {
-                "跨全部显示器模式".to_string()
-            } else {
-                "当前主显示器模式".to_string()
-            }),
-        );
+        let mgr = Arc::clone(&self.state.session_manager);
+        let fallback_sid = self
+            .state
+            .broadcast_state
+            .master_session_id
+            .or(self.state.active_session_id)
+            .or_else(|| self.state.sessions.first().map(|s| s.session_id));
+        let tx = self.state.async_tx.clone();
+        self.state.tokio_rt.spawn(async move {
+            let bcast = mgr.broadcast();
+            if bcast.state().active {
+                let report = bcast.broadcast_unicode_text(text, true).await;
+                let detail = if report.failed.is_empty() {
+                    None
+                } else {
+                    Some(format!("{} 台会话投递失败", report.failed.len()))
+                };
+                let _ = tx.send(AppAsyncEvent::Toast {
+                    tone: if report.delivered_count > 0 {
+                        SemanticTone::Emerald
+                    } else {
+                        SemanticTone::Amber
+                    },
+                    title: format!("Unicode 文本已群发至 {} 台会话", report.delivered_count),
+                    detail,
+                });
+            } else if let Some(sid) = fallback_sid
+                && let Some(be) = mgr.get_session(sid)
+            {
+                match be.send_input(RdpInputEvent::UnicodeText { text }).await {
+                    Ok(()) => {
+                        let _ = tx.send(AppAsyncEvent::Toast {
+                            tone: SemanticTone::Emerald,
+                            title: "Unicode 文本已发送至当前会话".to_string(),
+                            detail: Some("启动群控后可同时广播至多台受控窗口".to_string()),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AppAsyncEvent::Toast {
+                            tone: SemanticTone::Rose,
+                            title: "发送 Unicode 文本失败".to_string(),
+                            detail: Some(err.to_string()),
+                        });
+                    }
+                }
+            }
+        });
+        self.broadcast_text_input.update(cx, |i, cx| i.clear(cx));
         cx.notify();
     }
 
@@ -2690,6 +3327,334 @@ impl OwnCoreApp {
                 .emergency_stop("用户触发 Ctrl+Alt+Pause 紧急熔断")
                 .await;
         });
+    }
+
+    // ------------------------------------------------------------------------
+    // 全表单统一提交助手（回车快捷键与点击提交按钮共用同一实现，零分叉）
+    // ------------------------------------------------------------------------
+
+    fn submit_server_and_proxy(&mut self, cx: &mut Context<Self>) {
+        let url = self.sec_server_url.read(cx).value().trim().to_string();
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            self.state.push_toast(
+                SemanticTone::Rose,
+                "服务端地址须以 https:// 或 http:// 开头",
+                None,
+            );
+            cx.notify();
+            return;
+        }
+        self.state.control_plane_url = url;
+        self.state.save_desktop_prefs();
+        self.state.active_modal = None;
+        self.start_qr_pairing(cx);
+    }
+
+    fn submit_pairing_server_url(&mut self, cx: &mut Context<Self>) {
+        let url = self.sec_server_url.read(cx).value().trim().to_string();
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            self.state.push_toast(
+                SemanticTone::Rose,
+                "服务端地址须以 https:// 或 http:// 开头",
+                None,
+            );
+            cx.notify();
+            return;
+        }
+        self.state.control_plane_url = url;
+        self.state.save_desktop_prefs();
+        self.start_qr_pairing(cx);
+    }
+
+    fn submit_local_vault_unlock(&mut self, cx: &mut Context<Self>) {
+        let pw = self.sec_local_pass.update(cx, |i, cx| i.take_secret(cx));
+        match self.state.unlock_or_init_local_vault(pw.expose_secret()) {
+            Ok(existed) => {
+                self.state.active_modal = None;
+                self.state.open_menu = ToolbarMenu::None;
+                self.state.in_session_workspace = false;
+                self.state.push_toast(
+                    SemanticTone::Emerald,
+                    if existed {
+                        "本地离线加密库已解锁"
+                    } else {
+                        "已创建并解锁全新本地离线 .ocdb"
+                    },
+                    None,
+                );
+            }
+            Err(err) => {
+                self.state
+                    .push_toast(SemanticTone::Rose, "本地加密库解锁失败", Some(err));
+            }
+        }
+        cx.notify();
+    }
+
+    fn submit_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.state.password_prompt.take() else {
+            return;
+        };
+        let pw = self
+            .ask_password_input
+            .update(cx, |i, cx| i.take_secret(cx));
+        self.initiate_host_connection(prompt.host_id, Some(pw), window, cx);
+    }
+
+    fn open_group_modal(
+        &mut self,
+        gid_opt: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(gid) = gid_opt
+            && let Ok(Some(g)) = self.state.vault.get_group(gid).map(|o| o.cloned())
+        {
+            self.grp_name_input
+                .update(cx, |i, cx| i.set_value(g.name, cx));
+            self.state.group_modal = Some(GroupEditorState {
+                editing_id: Some(gid),
+                default_security_tier: g.default_security_tier,
+                proxy_override: g.proxy_override,
+            });
+        } else {
+            self.grp_name_input.update(cx, |i, cx| i.set_value("", cx));
+            self.state.group_modal = Some(GroupEditorState {
+                editing_id: None,
+                default_security_tier: None,
+                proxy_override: ProxyBinding::Inherit,
+            });
+        }
+        focus_input(&self.grp_name_input, window, cx);
+        cx.notify();
+    }
+
+    fn save_group_modal(&mut self, cx: &mut Context<Self>) {
+        let name = self.grp_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.state
+                .push_toast(SemanticTone::Rose, "分组名称不能为空", None);
+            cx.notify();
+            return;
+        }
+        if let Some(m) = self.state.group_modal.take() {
+            let now = current_unix_secs();
+            let entry = GroupEntry {
+                id: m.editing_id.unwrap_or_else(Uuid::new_v4),
+                name,
+                parent_id: None,
+                is_expanded: true,
+                proxy_override: m.proxy_override,
+                default_security_tier: m.default_security_tier,
+                sort_order: self
+                    .state
+                    .vault
+                    .groups()
+                    .map(|g| g.len() as i64)
+                    .unwrap_or(0),
+                updated_at: now,
+            };
+            let _ = self.state.vault.upsert_group(entry);
+            self.state.persist_vault_if_local();
+            self.state
+                .push_toast(SemanticTone::Emerald, "分组已保存", None);
+        }
+        cx.notify();
+    }
+
+    fn open_import_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.open_menu = ToolbarMenu::None;
+        self.state.import_modal = Some(ImportModalState::default());
+        focus_input(&self.imp_raw_text, window, cx);
+        cx.notify();
+    }
+
+    fn run_import_find_replace(&mut self, cx: &mut Context<Self>) {
+        let raw = self.imp_raw_text.read(cx).value().to_string();
+        let find = self.imp_find.read(cx).value().to_string();
+        let replace = self.imp_replace.read(cx).value().to_string();
+        if let Some(m) = &mut self.state.import_modal {
+            m.find_replace.find = find;
+            m.find_replace.replace = replace;
+            match apply_find_replace(&raw, &m.find_replace) {
+                Ok((next, count)) => {
+                    self.imp_raw_text.update(cx, |i, cx| i.set_value(next, cx));
+                    m.last_status = Some(format!("已执行查找替换 {count} 处"));
+                }
+                Err(err) => {
+                    m.last_status = Some(format!("替换正则错误: {err}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_import_paste_and_preview(&mut self, cx: &mut Context<Self>) {
+        let clip_text = cx.read_from_clipboard().and_then(|c| c.text());
+        let current_text = self.imp_raw_text.read(cx).value().to_string();
+        let source = if current_text.trim().is_empty() {
+            if let Some(ct) = clip_text {
+                self.imp_raw_text
+                    .update(cx, |i, cx| i.set_value(ct.clone(), cx));
+                ct
+            } else {
+                current_text
+            }
+        } else {
+            current_text
+        };
+        let row_sep = self.imp_row_sep.read(cx).value().to_string();
+        let col_sep = self.imp_col_sep.read(cx).value().to_string();
+        if let Some(m) = &mut self.state.import_modal {
+            m.parse_opts.row_separator = row_sep;
+            m.parse_opts.cell_separator = col_sep;
+            match parse_clipboard_preview(&source, &m.parse_opts) {
+                Ok(preview) => {
+                    m.column_mapping = preview.suggested_mapping.clone();
+                    m.last_status = Some(format!(
+                        "解析预览完成：{} 行有效记录，{} 列",
+                        preview.rows.len(),
+                        preview.max_columns
+                    ));
+                    m.preview = Some(preview);
+                }
+                Err(err) => {
+                    m.last_status = Some(format!("分列解析失败: {err}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_custom_column(&mut self, cx: &mut Context<Self>) {
+        let name = self.set_new_col_name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let next_order = self
+            .state
+            .vault
+            .columns()
+            .map(|c| c.len() as i64)
+            .unwrap_or(10);
+        let col = ColumnDef {
+            id: Uuid::new_v4(),
+            key: name.clone(),
+            name,
+            width_px: 140,
+            visible: true,
+            pinned: false,
+            built_in_kind: None,
+            sort_order: next_order,
+        };
+        let _ = self.state.vault.upsert_column(col);
+        self.state.persist_vault_if_local();
+        self.set_new_col_name.update(cx, |i, cx| i.clear(cx));
+        self.state
+            .push_toast(SemanticTone::Emerald, "已添加自定义列", None);
+        cx.notify();
+    }
+
+    fn probe_target_rdp(&mut self, pid_opt: Option<Uuid>, cx: &mut Context<Self>) {
+        let raw = self.probe_target_input.read(cx).value().trim().to_string();
+        let parsed = match parse_host_port(&raw, DEFAULT_RDP_PORT) {
+            Ok(p) => p,
+            Err(err) => {
+                self.state.push_toast(
+                    SemanticTone::Rose,
+                    "目标 RDP 地址格式无效",
+                    Some(err.to_string()),
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let profile =
+            pid_opt.and_then(|pid| self.state.vault.get_proxy(pid).ok().flatten().cloned());
+        let dialer = self.state.proxy_dialer.clone();
+        let tx = self.state.async_tx.clone();
+        self.state.tokio_rt.spawn(async move {
+            let result =
+                probe_target_via_proxy(&dialer, profile.as_ref(), &parsed.host, parsed.port).await;
+            let _ = tx.send(AppAsyncEvent::TargetProbeFinished {
+                host_id: Uuid::nil(),
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn trigger_export_ocbackup_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(msg) = self.state.ensure_disk_write_allowed("导出加密备份包") {
+            self.set_backup_pass.update(cx, |i, cx| i.clear(cx));
+            self.state.push_toast(SemanticTone::Amber, msg, None);
+            cx.notify();
+            return;
+        }
+        if self.set_backup_pass.read(cx).value().len() < 6 {
+            self.state
+                .push_toast(SemanticTone::Amber, "请先输入至少 6 位备份口令", None);
+            focus_input(&self.set_backup_pass, window, cx);
+            cx.notify();
+            return;
+        }
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let rx = cx.prompt_for_new_path(&dir, Some("owncore-vault.ocbackup"));
+        let ent = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Ok(Some(dest))) = rx.await {
+                    let _ = cx.update(|_w, cx| {
+                        ent.update(cx, |this, cx| {
+                            // 异步文件对话框返回后二次校验 GuestZeroDisk 防 TOCTOU 写盘
+                            if let Err(msg) = this.state.ensure_disk_write_allowed("导出加密备份包")
+                            {
+                                this.set_backup_pass.update(cx, |i, cx| i.clear(cx));
+                                this.state.push_toast(SemanticTone::Amber, msg, None);
+                                cx.notify();
+                                return;
+                            }
+                            let secret = this.set_backup_pass.update(cx, |i, cx| i.take_secret(cx));
+                            if secret.expose_secret().len() < 6 {
+                                this.state.push_toast(
+                                    SemanticTone::Amber,
+                                    "请先输入至少 6 位备份口令",
+                                    None,
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            if let Ok(snap) = this.state.vault.to_snapshot(true) {
+                                let opts = OcBackupExportOptions {
+                                    kdf: CryptoKdfParams::argon2id_production(),
+                                    include_secrets: true,
+                                    note: Some("OwnCore.RDP 加密备份包".to_string()),
+                                };
+                                match export_ocbackup_to_file(
+                                    this.state.vault.mode(),
+                                    &dest,
+                                    &snap,
+                                    &secret,
+                                    &opts,
+                                ) {
+                                    Ok(_) => this.state.push_toast(
+                                        SemanticTone::Emerald,
+                                        "已导出 .ocbackup 加密备份包",
+                                        Some(dest.display().to_string()),
+                                    ),
+                                    Err(err) => this.state.push_toast(
+                                        SemanticTone::Rose,
+                                        "导出备份失败",
+                                        Some(err.to_string()),
+                                    ),
+                                }
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
     }
 
     // ------------------------------------------------------------------------
@@ -3348,38 +4313,7 @@ impl OwnCoreApp {
                     false,
                 )
                 .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                    entity_save.update(cx, |this, cx| {
-                        let name = this.grp_name_input.read(cx).value().trim().to_string();
-                        if name.is_empty() {
-                            this.state
-                                .push_toast(SemanticTone::Rose, "分组名称不能为空", None);
-                            cx.notify();
-                            return;
-                        }
-                        if let Some(m) = this.state.group_modal.take() {
-                            let now = current_unix_secs();
-                            let entry = GroupEntry {
-                                id: m.editing_id.unwrap_or_else(Uuid::new_v4),
-                                name,
-                                parent_id: None,
-                                is_expanded: true,
-                                proxy_override: m.proxy_override,
-                                default_security_tier: m.default_security_tier,
-                                sort_order: this
-                                    .state
-                                    .vault
-                                    .groups()
-                                    .map(|g| g.len() as i64)
-                                    .unwrap_or(0),
-                                updated_at: now,
-                            };
-                            let _ = this.state.vault.upsert_group(entry);
-                            this.state.persist_vault_if_local();
-                            this.state
-                                .push_toast(SemanticTone::Emerald, "分组已保存", None);
-                        }
-                        cx.notify();
-                    });
+                    entity_save.update(cx, |this, cx| this.save_group_modal(cx));
                 })
                 .into_any_element(),
             ],
@@ -3548,12 +4482,32 @@ mod tests {
         ] {
             assert!(!contains_emoji(beh.label_zh()));
         }
-        for preset in [
-            GridWallPreset::Auto,
-            GridWallPreset::Grid2x2,
-            GridWallPreset::Grid3x3,
+        for &pct in crate::views::sessions::ZOOM_PRESETS {
+            assert!(!contains_emoji(&crate::views::sessions::format_zoom_label(
+                false, pct
+            )));
+        }
+        assert!(!contains_emoji(&crate::views::sessions::format_zoom_label(
+            true, 0
+        )));
+        for st in [
+            RdpSessionState::Connecting,
+            RdpSessionState::Connected {
+                width: 1920,
+                height: 1080,
+            },
+            RdpSessionState::Reconnecting {
+                attempt: 1,
+                max_attempts: 3,
+            },
+            RdpSessionState::Disconnected,
+            RdpSessionState::Failed {
+                code: ErrorCode::RdpConnectFailed,
+                message: "timeout".to_string(),
+            },
         ] {
-            assert!(!contains_emoji(preset.label_zh()));
+            let (label, _) = crate::views::sessions::session_state_badge(&st);
+            assert!(!contains_emoji(&label));
         }
         for kind in [
             ProxyKind::Direct,
@@ -3888,5 +4842,246 @@ mod tests {
         let win10_default = state.resolve_theme();
         assert!(!win10_default.has_backdrop);
         assert_eq!(win10_default.effective_material, WindowMaterial::Solid);
+    }
+
+    #[test]
+    fn totp_form_tab_cycle_and_enter_progression() {
+        assert_eq!(
+            TotpFormField::ServerUrl.step(false),
+            TotpFormField::Username
+        );
+        assert_eq!(TotpFormField::Username.step(false), TotpFormField::Code);
+        assert_eq!(TotpFormField::Code.step(false), TotpFormField::ServerUrl);
+
+        assert_eq!(TotpFormField::ServerUrl.step(true), TotpFormField::Code);
+        assert_eq!(TotpFormField::Code.step(true), TotpFormField::Username);
+        assert_eq!(TotpFormField::Username.step(true), TotpFormField::ServerUrl);
+
+        assert_eq!(
+            TotpFormField::ServerUrl.enter_decision(),
+            FormEnterDecision::Focus(TotpFormField::Username)
+        );
+        assert_eq!(
+            TotpFormField::Username.enter_decision(),
+            FormEnterDecision::Focus(TotpFormField::Code)
+        );
+        assert_eq!(
+            TotpFormField::Code.enter_decision(),
+            FormEnterDecision::Submit
+        );
+    }
+
+    #[test]
+    fn server_url_enter_routing_respects_active_modal_isolation() {
+        assert_eq!(
+            resolve_server_url_enter(Some(SecondaryModal::ServerAndProxy)),
+            ServerUrlEnterTarget::SaveAndRefreshQr
+        );
+        assert_eq!(
+            resolve_server_url_enter(Some(SecondaryModal::TotpUnlock)),
+            ServerUrlEnterTarget::FocusTotpUsername
+        );
+        assert_eq!(
+            resolve_server_url_enter(Some(SecondaryModal::PairingAndMode)),
+            ServerUrlEnterTarget::RefreshPairingQr
+        );
+        assert_eq!(resolve_server_url_enter(None), ServerUrlEnterTarget::Ignore);
+        assert_eq!(
+            resolve_server_url_enter(Some(SecondaryModal::Appearance)),
+            ServerUrlEnterTarget::Ignore
+        );
+        assert_eq!(
+            resolve_server_url_enter(Some(SecondaryModal::Backups)),
+            ServerUrlEnterTarget::Ignore
+        );
+    }
+
+    #[test]
+    fn host_modal_tab_cycle_and_enter_missing_required_jump() {
+        // 普通新建/编辑模式遍历全部 7 个字段
+        assert_eq!(HostFormField::Name.step(false, false), HostFormField::Host);
+        assert_eq!(HostFormField::Host.step(false, false), HostFormField::Port);
+        assert_eq!(HostFormField::Notes.step(false, false), HostFormField::Name);
+        assert_eq!(HostFormField::Name.step(false, true), HostFormField::Notes);
+
+        // 批量编辑模式跳过只读 Host 字段
+        assert_eq!(HostFormField::Name.step(true, false), HostFormField::Port);
+        assert_eq!(HostFormField::Port.step(true, true), HostFormField::Name);
+
+        // 缺失必填主机地址时，按回车跳焦到 Host
+        assert_eq!(
+            resolve_host_modal_enter(HostFormField::Name, false, true, "", "3389"),
+            FormEnterDecision::Focus(HostFormField::Host)
+        );
+        // 若当前已在 Host 且仍为空，提交以触发校验提示
+        assert_eq!(
+            resolve_host_modal_enter(HostFormField::Host, false, true, "  ", "3389"),
+            FormEnterDecision::Submit
+        );
+        // 端口非法时跳焦到 Port
+        assert_eq!(
+            resolve_host_modal_enter(HostFormField::Notes, false, true, "10.0.0.8", "abc"),
+            FormEnterDecision::Focus(HostFormField::Port)
+        );
+        // 编辑模式下清空端口同样跳焦到 Port
+        assert_eq!(
+            resolve_host_modal_enter(HostFormField::Username, false, false, "10.0.0.8", ""),
+            FormEnterDecision::Focus(HostFormField::Port)
+        );
+        // 必填项齐全直接保存
+        assert_eq!(
+            resolve_host_modal_enter(HostFormField::Name, false, true, "10.0.0.8", "3389"),
+            FormEnterDecision::Submit
+        );
+        // 批量编辑模式在任意字段按回车直接提交
+        assert_eq!(
+            resolve_host_modal_enter(HostFormField::Username, true, false, "", ""),
+            FormEnterDecision::Submit
+        );
+    }
+
+    #[test]
+    fn proxy_modal_dynamic_tab_order_and_enter_validation() {
+        // Direct / System 仅包含 Name <-> Timeout
+        assert_eq!(
+            ProxyFormField::Name.step(ProxyKind::Direct, false),
+            ProxyFormField::Timeout
+        );
+        assert_eq!(
+            ProxyFormField::Timeout.step(ProxyKind::System, false),
+            ProxyFormField::Name
+        );
+        // Socks5 / HttpConnect 跳过 SshFingerprint
+        assert_eq!(
+            ProxyFormField::Secret.step(ProxyKind::Socks5, false),
+            ProxyFormField::Timeout
+        );
+        // SshJump 包含 SshFingerprint
+        assert_eq!(
+            ProxyFormField::Secret.step(ProxyKind::SshJump, false),
+            ProxyFormField::SshFingerprint
+        );
+        assert_eq!(
+            ProxyFormField::SshFingerprint.step(ProxyKind::SshJump, false),
+            ProxyFormField::Timeout
+        );
+
+        // 回车路由校验：缺名称跳名称，缺主机跳主机，端口非法跳端口，齐全直接保存
+        assert_eq!(
+            resolve_proxy_modal_enter(
+                ProxyFormField::Host,
+                ProxyKind::Socks5,
+                "",
+                "1.2.3.4",
+                "1080"
+            ),
+            FormEnterDecision::Focus(ProxyFormField::Name)
+        );
+        assert_eq!(
+            resolve_proxy_modal_enter(
+                ProxyFormField::Name,
+                ProxyKind::Socks5,
+                "香港节点",
+                "",
+                "1080"
+            ),
+            FormEnterDecision::Focus(ProxyFormField::Host)
+        );
+        assert_eq!(
+            resolve_proxy_modal_enter(
+                ProxyFormField::Name,
+                ProxyKind::Socks5,
+                "香港节点",
+                "1.2.3.4",
+                "0"
+            ),
+            FormEnterDecision::Focus(ProxyFormField::Port)
+        );
+        assert_eq!(
+            resolve_proxy_modal_enter(
+                ProxyFormField::Timeout,
+                ProxyKind::Socks5,
+                "香港节点",
+                "1.2.3.4",
+                "1080"
+            ),
+            FormEnterDecision::Submit
+        );
+        // Direct 无需主机端口即可保存
+        assert_eq!(
+            resolve_proxy_modal_enter(ProxyFormField::Name, ProxyKind::Direct, "直连出口", "", ""),
+            FormEnterDecision::Submit
+        );
+    }
+
+    #[test]
+    fn import_form_tab_cycle_wraps_cleanly() {
+        assert_eq!(ImportFormField::Find.step(false), ImportFormField::Replace);
+        assert_eq!(ImportFormField::RawText.step(false), ImportFormField::Find);
+        assert_eq!(ImportFormField::Find.step(true), ImportFormField::RawText);
+    }
+
+    #[test]
+    fn native_session_item_sync_tracks_hwnd_and_user_close() {
+        let sid = Uuid::new_v4();
+        let initial_snap = owncore_rdp::NativeSessionSnapshot {
+            session_id: sid,
+            host_id: None,
+            display_name: "核心堡垒机".to_string(),
+            host: "10.0.1.20".to_string(),
+            port: 3389,
+            state: RdpSessionState::Connecting,
+            hwnd: None,
+            fullscreen: false,
+            smart_sizing: true,
+            zoom_percent: 100,
+            topmost: false,
+            desktop_dimensions: (1920, 1080),
+        };
+        let mut item = NativeSessionItem::from_snapshot(&initial_snap);
+        assert!(!item.had_native_hwnd);
+        assert!(!item.sync_from_snapshot(&initial_snap));
+
+        // 绑定原生窗口句柄并进入 Connected
+        let connected_snap = owncore_rdp::NativeSessionSnapshot {
+            state: RdpSessionState::Connected {
+                width: 2560,
+                height: 1440,
+            },
+            hwnd: Some(0x0012_3456),
+            fullscreen: true,
+            smart_sizing: false,
+            zoom_percent: 125,
+            topmost: true,
+            desktop_dimensions: (2560, 1440),
+            ..initial_snap.clone()
+        };
+        assert!(item.sync_from_snapshot(&connected_snap));
+        assert!(item.had_native_hwnd);
+        assert_eq!(item.hwnd, Some(0x0012_3456));
+        assert!(item.fullscreen);
+        assert!(!item.smart_sizing);
+        assert_eq!(item.zoom_percent, 125);
+        assert!(item.topmost);
+        assert_eq!(item.desktop_dimensions, (2560, 1440));
+
+        // 远端断线但原生窗口仍在显示重连卡片：hwnd 保持 Some
+        let remote_disc_snap = owncore_rdp::NativeSessionSnapshot {
+            state: RdpSessionState::Disconnected,
+            ..connected_snap.clone()
+        };
+        assert!(item.sync_from_snapshot(&remote_disc_snap));
+        assert!(item.hwnd.is_some());
+
+        // 用户关闭原生窗口：hwnd 归 None 且 state 为 Disconnected，触发闭环清理判定
+        let closed_snap = owncore_rdp::NativeSessionSnapshot {
+            state: RdpSessionState::Disconnected,
+            hwnd: None,
+            ..remote_disc_snap
+        };
+        assert!(item.sync_from_snapshot(&closed_snap));
+        assert!(item.had_native_hwnd);
+        assert!(item.hwnd.is_none());
+        assert!(matches!(item.state, RdpSessionState::Disconnected));
     }
 }

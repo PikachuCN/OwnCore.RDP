@@ -98,6 +98,19 @@ pub(crate) fn split_text_at_cursor(
 pub enum TextInputEvent {
     Changed(String),
     Submitted(String),
+    TabNext,
+    TabPrev,
+}
+
+/// 根据 Shift 修饰键状态返回对应的焦点切换事件（`Shift+Tab` -> `TabPrev`，`Tab` -> `TabNext`）。
+#[inline]
+#[must_use]
+pub(crate) const fn tab_event_for_modifiers(shift: bool) -> TextInputEvent {
+    if shift {
+        TextInputEvent::TabPrev
+    } else {
+        TextInputEvent::TabNext
+    }
 }
 
 /// 轻量 GPUI 原生文本输入框实体。
@@ -245,6 +258,11 @@ impl TextInput {
     pub fn set_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
         self.readonly = readonly;
         cx.notify();
+    }
+
+    #[must_use]
+    pub const fn is_readonly(&self) -> bool {
+        self.readonly
     }
 
     fn clamp_cursor(&mut self) {
@@ -415,6 +433,12 @@ impl TextInput {
                 self.cursor_byte = self.value.len();
                 cx.notify();
                 cx.stop_propagation();
+            }
+            "tab" => {
+                if !mods.alt {
+                    cx.emit(tab_event_for_modifiers(mods.shift));
+                    cx.stop_propagation();
+                }
             }
             "enter" => {
                 if self.multiline {
@@ -966,6 +990,7 @@ mod tests {
             "\"right\" =>",
             "\"home\" =>",
             "\"end\" =>",
+            "\"tab\" =>",
             "\"enter\" =>",
         ] {
             let matches: Vec<usize> = handle_key_down_src
@@ -1144,5 +1169,14 @@ mod tests {
             render_src.contains(".whitespace_nowrap()") && render_src.contains(".items_start()"),
             "单行模式必须启用 whitespace_nowrap 防止 32px 内折行，多行模式必须使用 items_start 顶左对齐"
         );
+    }
+
+    #[test]
+    fn tab_navigation_maps_shift_and_prevents_wm_char_leak() {
+        assert_eq!(tab_event_for_modifiers(false), TextInputEvent::TabNext);
+        assert_eq!(tab_event_for_modifiers(true), TextInputEvent::TabPrev);
+        // Tab 字符若经 WM_CHAR 漏入亦会被控制字符清洗拦截
+        assert_eq!(sanitize_input_text("\t", false), "");
+        assert!(should_ignore_control_only_replace("\t", "", false, false));
     }
 }
