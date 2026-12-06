@@ -1,0 +1,364 @@
+//! Windows 原生纯 `extern "system"` Win32 FFI 层（零额外依赖 crate）：
+//! - 单实例进程互斥锁（`CreateMutexW`）与二次启动唤醒既有窗口；
+//! - Win11 22H2+（Build >= 22621）`DwmSetWindowAttribute` 实时热切换 `Acrylic` / `Mica` / `Solid`；
+//! - `DWMWA_USE_IMMERSIVE_DARK_MODE` 暗黑标题栏边框同步；
+//! - `GetLastInputInfo` 系统键鼠空闲时长检测驱动自动锁屏；
+//! - 窗口隐藏/恢复/最大化切换与多显示器定位。
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::ptr::{null, null_mut};
+
+use owncore_skin::WindowMaterial;
+
+use super::{DwmSupportInfo, MAIN_WINDOW_TITLE};
+
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const SW_HIDE: i32 = 0;
+const SW_MAXIMIZE: i32 = 3;
+const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
+
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+const DWMSBT_NONE: i32 = 1;
+const DWMSBT_MAINWINDOW: i32 = 2; // Mica
+const DWMSBT_TRANSIENTWINDOW: i32 = 3; // Acrylic
+
+const HWND_TOPMOST: isize = -1;
+const HWND_NOTOPMOST: isize = -2;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+
+#[repr(C)]
+struct Margins {
+    cx_left_width: i32,
+    cx_right_width: i32,
+    cy_top_height: i32,
+    cy_bottom_height: i32,
+}
+
+#[repr(C)]
+struct LastInputInfo {
+    cb_size: u32,
+    dw_time: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *mut c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> isize;
+    fn GetLastError() -> u32;
+    fn CloseHandle(h_object: isize) -> i32;
+    fn GetCurrentProcessId() -> u32;
+    fn GetTickCount() -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+    fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn IsZoomed(hwnd: isize) -> i32;
+    fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+    fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+        l_param: isize,
+    ) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+    fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        hwnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        dw_attribute: u32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
+    fn DwmExtendFrameIntoClientArea(hwnd: isize, p_mar_inset: *const Margins) -> i32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetNtVersionNumbers(major: *mut u32, minor: *mut u32, build: *mut u32);
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 尝试创建命名单实例互斥锁；若已存在则唤醒既有窗口并返回 `None`。
+pub fn acquire_single_instance_mutex(mutex_name: &str) -> Option<isize> {
+    let wide = to_wide_null(mutex_name);
+    // SAFETY: `wide` 为合法 NUL 结尾 UTF-16 字符串，指针在调用期间有效。
+    let handle = unsafe { CreateMutexW(null_mut(), 1, wide.as_ptr()) };
+    if handle == 0 {
+        // 极端权限受限场景下不阻断应用启动
+        return Some(0);
+    }
+    // SAFETY: 立即读取同线程 `CreateMutexW` 的系统错误码。
+    let err = unsafe { GetLastError() };
+    if err == ERROR_ALREADY_EXISTS {
+        wake_existing_window_by_title(MAIN_WINDOW_TITLE);
+        close_handle(handle);
+        return None;
+    }
+    Some(handle)
+}
+
+/// 关闭 Win32 内核句柄。
+pub fn close_handle(handle: isize) {
+    if handle != 0 {
+        // SAFETY: 仅关闭由 `CreateMutexW` 返回的有效非零句柄。
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+/// 通过窗口标题查找并唤醒既有实例的主窗口。
+pub fn wake_existing_window_by_title(title: &str) {
+    let wide = to_wide_null(title);
+    // SAFETY: `wide` 为有效 NUL 结尾 UTF-16 字符串。
+    let hwnd = unsafe { FindWindowW(null(), wide.as_ptr()) };
+    if hwnd != 0 {
+        restore_and_focus_window(hwnd);
+    }
+}
+
+/// 查询真实 Windows 版本构建号（绕过 Manifest 兼容性谎报），判定 Win11 22H2+ DWM 支持。
+#[must_use]
+pub fn query_dwm_support() -> DwmSupportInfo {
+    let mut major = 0u32;
+    let mut minor = 0u32;
+    let mut build_raw = 0u32;
+    // SAFETY: 三个输出指针均指向有效的栈上 `u32` 变量。
+    unsafe {
+        RtlGetNtVersionNumbers(&mut major, &mut minor, &mut build_raw);
+    }
+    // `RtlGetNtVersionNumbers` 高 16 位可能带内部标志位，取低 16 位为真实 Build 号。
+    let build = build_raw & 0xFFFF;
+    DwmSupportInfo {
+        os_build: build,
+        supports_backdrop_material: major > 10 || (major == 10 && build >= 22621),
+        supports_dark_border: major > 10 || (major == 10 && build >= 19041),
+    }
+}
+
+/// 实时将 DWM 窗体材质与暗黑边框写入指定 HWND（Win10 优雅降级为 Solid）。
+pub fn apply_dwm_material(
+    hwnd: isize,
+    material: WindowMaterial,
+    is_dark: bool,
+    support: &DwmSupportInfo,
+) {
+    if hwnd == 0 {
+        return;
+    }
+
+    if support.supports_dark_border {
+        let dark_val: i32 = i32::from(is_dark);
+        // SAFETY: `dark_val` 为有效的 4 字节 BOOL 值，符合 `DWMWA_USE_IMMERSIVE_DARK_MODE` 要求。
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_val as *const i32).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    if !support.supports_backdrop_material {
+        return;
+    }
+
+    let (backdrop_type, margins) = match material {
+        WindowMaterial::Glass => (
+            DWMSBT_TRANSIENTWINDOW,
+            Margins {
+                cx_left_width: -1,
+                cx_right_width: -1,
+                cy_top_height: -1,
+                cy_bottom_height: -1,
+            },
+        ),
+        WindowMaterial::Mica => (
+            DWMSBT_MAINWINDOW,
+            Margins {
+                cx_left_width: -1,
+                cx_right_width: -1,
+                cy_top_height: -1,
+                cy_bottom_height: -1,
+            },
+        ),
+        WindowMaterial::Solid => (
+            DWMSBT_NONE,
+            Margins {
+                cx_left_width: 0,
+                cx_right_width: 0,
+                cy_top_height: 0,
+                cy_bottom_height: 0,
+            },
+        ),
+    };
+
+    // SAFETY: `margins` 与 `backdrop_type` 均为栈上有效 POD 结构体与 4 字节整型。
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&backdrop_type as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// 查询自上次全局键鼠输入以来经过的空闲秒数（驱动空闲自动锁屏）。
+#[must_use]
+pub fn idle_duration_secs() -> u64 {
+    let mut info = LastInputInfo {
+        cb_size: size_of::<LastInputInfo>() as u32,
+        dw_time: 0,
+    };
+    // SAFETY: `info.cb_size` 严格等于 `size_of::<LastInputInfo>()`。
+    let ok = unsafe { GetLastInputInfo(&mut info) };
+    if ok == 0 {
+        return 0;
+    }
+    // SAFETY: `GetTickCount` 无副作用且返回同为 32 位毫秒计数器，使用 `wrapping_sub` 免疫 49.7 天回绕。
+    let now = unsafe { GetTickCount() };
+    let elapsed_ms = now.wrapping_sub(info.dw_time);
+    u64::from(elapsed_ms / 1000)
+}
+
+/// 查找属于当前进程且标题匹配的顶层窗口句柄。
+#[must_use]
+pub fn find_current_process_window(expected_title: &str) -> Option<isize> {
+    struct SearchCtx<'a> {
+        pid: u32,
+        expected: &'a str,
+        exact_match: isize,
+        fallback_match: isize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: isize, l_param: isize) -> i32 {
+        // SAFETY: `l_param` 指向 `find_current_process_window` 栈帧中的有效 `SearchCtx`。
+        let ctx = unsafe { &mut *(l_param as *mut SearchCtx<'_>) };
+        let mut win_pid = 0u32;
+        // SAFETY: `win_pid` 为有效栈指针。
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, &mut win_pid);
+        }
+        if win_pid != ctx.pid {
+            return 1;
+        }
+
+        let mut buf = [0u16; 256];
+        // SAFETY: `buf` 长度与 `n_max_count` 一致。
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == ctx.expected {
+                ctx.exact_match = hwnd;
+                return 0;
+            }
+            if ctx.fallback_match == 0 && title.starts_with(ctx.expected) {
+                ctx.fallback_match = hwnd;
+            }
+        }
+        1
+    }
+
+    // SAFETY: `GetCurrentProcessId` 始终安全。
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = SearchCtx {
+        pid,
+        expected: expected_title,
+        exact_match: 0,
+        fallback_match: 0,
+    };
+    // SAFETY: `ctx` 在 `EnumWindows` 同步返回前始终有效。
+    unsafe {
+        let _ = EnumWindows(enum_proc, (&mut ctx as *mut SearchCtx<'_>) as isize);
+    }
+    if ctx.exact_match != 0 {
+        Some(ctx.exact_match)
+    } else if ctx.fallback_match != 0 {
+        Some(ctx.fallback_match)
+    } else {
+        None
+    }
+}
+
+/// 隐藏指定窗口（最小化到托盘）。
+pub fn hide_window(hwnd: isize) {
+    if hwnd != 0 {
+        // SAFETY: Win32 `ShowWindow` 对无效 HWND 安全返回 0。
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// 恢复并激活置前指定窗口。
+pub fn restore_and_focus_window(hwnd: isize) {
+    if hwnd != 0 {
+        // SAFETY: 标准 Win32 窗口恢复与激活调用。
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// 切换最大化 / 还原状态。
+pub fn toggle_maximize_window(hwnd: isize) {
+    if hwnd != 0 {
+        // SAFETY: 标准 Win32 状态查询与切换调用。
+        unsafe {
+            let zoomed = IsZoomed(hwnd) != 0;
+            let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+        }
+    }
+}
+
+/// 按物理像素坐标设置窗口位置、大小及可选置顶状态。
+pub fn set_window_rect(hwnd: isize, x: i32, y: i32, width: i32, height: i32, topmost: bool) {
+    if hwnd == 0 || width <= 0 || height <= 0 {
+        return;
+    }
+    let z_order = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    // SAFETY: 标准 Win32 窗口定位调用。
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            z_order,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}

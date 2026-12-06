@@ -1,50 +1,99 @@
-//! OwnCore.RDP Windows 桌面端主程序入口（GPUI + 纯 Rust IronRDP + 液态玻璃皮肤引擎）。
+//! OwnCore.RDP Windows 桌面客户端主程序入口（纯 Rust GPUI + IronRDP + 液态玻璃皮肤引擎）。
+//!
+//! 启动管线：
+//! 1. 安装全客户端单一纯 Rust `rustls + ring` 密码学提供器；
+//! 2. 获取 Windows 单实例互斥锁（若已有实例运行则唤醒既有窗口后立即退出）；
+//! 3. 初始化零写盘结构化内存环形日志收集层（供底部日志抽屉检索，绝不记录凭据）；
+//! 4. 挂载零外部文件 Lucide SVG 图标与动态二维码 `OwnCoreAssetSource`；
+//! 5. 注册全局快捷键并以 38px 无边框液态玻璃窗口启动 `OwnCoreApp`。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app;
+mod layout;
+mod logging;
+mod platform;
+mod state;
+mod ui;
+mod views;
+
 use gpui::{
-    App, Application, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px,
-    rgb, size,
+    App, Application, Bounds, SharedString, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
-struct BootstrapView;
-
-impl Render for BootstrapView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .size_full()
-            .bg(rgb(0x09090b))
-            .text_color(rgb(0xf4f4f5))
-            .child("OwnCore.RDP")
-    }
-}
-
-fn install_tls_provider() {
-    // 刻意锁定纯 Rust `ring` 提供器以保持客户端单栈小体积并避免 aws-lc-rs 构建膨胀
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
+use crate::app::{OwnCoreApp, main_window_title, register_global_keybindings};
+use crate::logging::{LogLevel, RingLogLayer, StructuredLogStore};
+use crate::platform::{SingleInstanceGuard, query_dwm_support};
+use crate::ui::icons::{DynamicSvgRegistry, OwnCoreAssetSource};
 
 fn main() {
-    install_tls_provider();
+    // 1. 锁定纯 Rust `ring` TLS 提供器，遵守单栈瘦身红线
+    owncore_proxy::ensure_rustls_ring_provider();
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+    // 2. 单实例互斥锁检测（二次启动自动唤醒既有窗口并退出）
+    let _single_instance = match SingleInstanceGuard::acquire_or_wake_existing() {
+        Some(guard) => guard,
+        None => return,
+    };
+
+    // 3. 初始化结构化内存环形日志层（不写盘，严格保护公共机访客零落地）
+    let log_store = StructuredLogStore::default();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(RingLogLayer::new(log_store.clone()))
         .try_init();
 
-    Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
-        };
-        let _ = cx.open_window(options, |_window, cx| cx.new(|_| BootstrapView));
-    });
+    log_store.push(
+        LogLevel::Info,
+        "owncore::desktop",
+        format!(
+            "OwnCore.RDP v{} 启动（Win32 Build {}，DWM 液态玻璃支持: {}）",
+            env!("CARGO_PKG_VERSION"),
+            query_dwm_support().os_build,
+            query_dwm_support().supports_backdrop_material
+        ),
+    );
+
+    // 4. 装配零外部文件精简 SVG 图标与动态二维码资产源
+    let dynamic_svgs = DynamicSvgRegistry::new();
+    let assets = OwnCoreAssetSource::new(dynamic_svgs.clone());
+
+    // 5. 启动 GPUI 应用并打开无边框液态玻璃主窗口
+    Application::new()
+        .with_assets(assets)
+        .run(move |cx: &mut App| {
+            register_global_keybindings(cx);
+
+            let bounds = Bounds::centered(None, size(px(1340.0), px(840.0)), cx);
+            let dwm = query_dwm_support();
+            let window_background = if dwm.supports_backdrop_material {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            };
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from(main_window_title())),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_background,
+                focus: true,
+                show: true,
+                ..Default::default()
+            };
+
+            let log_for_win = log_store.clone();
+            let svgs_for_win = dynamic_svgs.clone();
+            let _ = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| OwnCoreApp::new(log_for_win, svgs_for_win, window, cx))
+            });
+        });
 }
