@@ -1,50 +1,61 @@
-//! OwnCore.RDP 纯 Rust IronRDP 引擎抽象层、TOFU 证书钉扎、双缓冲帧容器与协议层群控核心。
+//! OwnCore.RDP Windows 原生 `mstscax.dll` ActiveX 引擎、一次性本地回环代理隧道、
+//! 原生多屏宿主窗口管理器与协议/窗口层群控广播核心。
 //!
-//! 职责边界（严禁引入 `axum`、`libsql`、`gpui`）：
-//! - [`backend`]：[`RdpBackend`] 异步 Trait、连接请求与事件流模型；
-//! - [`cert_store`]：自定义 `rustls` TOFU 服务器证书校验器（SHA-256 钉扎 + `ring` 验签 + MITM 拦截）；
-//! - [`framebuffer`]：线程安全双缓冲 [`FrameBuffer`]（RGBA/BGRA、局部脏矩形与无锁版本号）；
-//! - [`input`]：`RdpInputEvent` -> IronRDP `FastPathInputEvent` PDU 精确映射（含 UTF-16 中文与代理对）与 `Ctrl+Alt+Pause` 检测；
-//! - [`clipboard`]：`CLIPRDR` 双向纯文本剪贴板后端；
-//! - [`broadcast`]：协议层「群控」广播控制器（异构分辨率归一化映射、1:1 对齐、单机静默与 `Ctrl+Alt+Pause` 全局紧急熔断）；
-//! - [`ironrdp_impl`]：纯 Rust [`IronRdpBackend`] 与 [`SessionManager`] 多会话生命周期管理器。
+//! 职责边界（严禁引入 `axum`、`libsql`、`gpui` 及任何 `ironrdp-*` 依赖）：
+//! - [`backend`]：[`RdpBackend`] 异步 Trait、[`RdpConnectRequest`] 与 [`RdpEvent`] 事件模型；
+//! - [`mstscax_com`]：纯 Rust `extern "system"` COM ActiveX 宿主（`MsRdpClient10 -> 9 -> 8` 回退、
+//!   零残留凭据策略回读校验、即时清零 BSTR 密码、`IMsRdpExtendedSettings` 与独立 [`probe_mstscax_com`] 探针）；
+//! - [`tunnel`]：直连零开销路由与一次性 `127.0.0.1:0` 本地回环代理隧道（30s 超时、单次接入即关监听、退出即回收）；
+//! - [`host_window`]：单一专用 STA OLE UI 线程、独立顶层原生 RDP 窗口、悬浮可拖拽 `ConnectionBar`、
+//!   多显示器枚举与二分法自适应平铺、[`MstscaxBackend`] 及 [`NativeSessionManager`]；
+//! - [`broadcast`]：协议/窗口层群控广播控制器（异构分辨率 `Ratio` / `Pixel1to1` 映射、单机静默、
+//!   `Ctrl+Alt+Pause` 全局紧急熔断）与 `mstscax.dll` 内部 `IHWindowClass` 定位转发；
+//! - [`input`]：PS/2 Set 1 扫描码、坐标归一化、Win32 键鼠消息打包与紧急熔断检测器。
 
 pub mod backend;
 pub mod broadcast;
-pub mod cert_store;
-pub mod clipboard;
-pub mod framebuffer;
+pub mod host_window;
 pub mod input;
-pub mod ironrdp_impl;
+pub mod mstscax_com;
+pub mod tunnel;
 
-use owncore_protocol::{ErrorCode, TlsCertFingerprint};
+use owncore_protocol::ErrorCode;
 use thiserror::Error;
 use uuid::Uuid;
 
 pub use backend::{RdpBackend, RdpConnectRequest, RdpEvent};
 pub use broadcast::{
     BroadcastController, BroadcastDispatchReport, BroadcastStatusEvent, BroadcastTarget,
-    map_event_for_target,
+    NativeHwndBroadcastTarget, dispatch_input_to_hwnd, find_mstscax_input_hwnd,
+    get_hwnd_client_dimensions, map_event_for_target,
 };
-pub use cert_store::{
-    CertConfirmCallback, CertTrustPolicy, CertVerificationDecision, TofuServerCertVerifier,
-    TofuTlsOutcome, build_tofu_rustls_config, extract_cert_fingerprint,
-    extract_server_public_key_from_der, upgrade_tls_with_tofu,
+#[cfg(windows)]
+pub use broadcast::{dispatch_unicode_via_clipboard, set_system_clipboard_unicode};
+pub use host_window::{
+    DisplayMonitorInfo, MstscaxBackend, NativeSessionManager, NativeSessionSnapshot, ScreenRect,
+    compute_arrange_rects, enumerate_monitors,
 };
-pub use clipboard::{
-    TextClipboardState, TextCliprdrBackend, decode_windows_unicode_text,
-    encode_windows_unicode_text,
-};
-pub use framebuffer::{BYTES_PER_PIXEL, DirtyRect, FrameBuffer, FramePixelFormat, FrameSnapshot};
 pub use input::{
-    EmergencyStopDetector, batch_to_fast_path_events, encode_key_combo,
-    encode_release_all_modifiers, encode_unicode_text, map_ratio_to_pixels, pixels_to_ratio,
-    scancode, to_fast_path_events,
+    ALL_MODIFIER_SCANCODES, EmergencyStopDetector, is_vk_emergency_stop, key_combo_scancodes,
+    map_ratio_to_pixels, pack_key_lparam, pack_point_lparam, pixels_to_ratio, scancode,
+    scancode_to_vk, unpack_key_lparam, unpack_point_lparam,
 };
-pub use ironrdp_impl::{IronRdpBackend, ReconnectPolicy, SessionManager};
+pub use mstscax_com::{
+    ALLOWED_DESKTOP_SCALE_FACTORS, ALLOWED_ZOOM_LEVELS, FIXED_DEVICE_SCALE_FACTOR,
+    MstscaxClientVersion, MstscaxEvent, MstscaxProbeReport, ZoomSettingsAccess, apply_zoom_mode,
+    current_zoom_mode, disconnect_reason_message, is_valid_zoom_level, map_audio_mode,
+    map_keyboard_hook_mode, map_network_profile, normalize_desktop_scale_factor, probe_mstscax_com,
+    validate_session_config,
+};
+#[cfg(windows)]
+pub use mstscax_com::{MsRdpClientHost, WinMsg, WinPoint, WinRect};
 pub use owncore_protocol::{
     BroadcastCoordinateMode, BroadcastState, MouseButton, RdpInputEvent, RdpKeyCombo,
-    RdpSessionConfig, RdpSessionState,
+    RdpSessionConfig, RdpSessionState, WindowArrangeMode,
+};
+pub use tunnel::{
+    DEFAULT_TUNNEL_ACCEPT_TIMEOUT, LoopbackTunnel, ResolvedEndpoint, TunnelAcceptor,
+    resolve_endpoint, resolve_endpoint_with_timeout,
 };
 
 /// RDP 引擎统一错误类型（严禁包含用户口令、私钥或敏感会话令牌）。
@@ -54,19 +65,12 @@ pub enum RdpError {
     InvalidConfig(String),
     #[error("代理拨号失败: {0}")]
     Proxy(#[from] owncore_proxy::ProxyError),
-    #[error("首次连接目标服务器，请核对证书指纹: {}", fingerprint.formatted_colon_hex())]
-    CertificateFirstUse {
-        fingerprint: Box<TlsCertFingerprint>,
-    },
-    #[error("服务器证书指纹与已钉扎记录不匹配（期望 {expected}，实际 {}），已阻断连接以防中间人攻击", actual.sha256_hex)]
-    CertificateMismatch {
-        expected: String,
-        actual: Box<TlsCertFingerprint>,
-    },
-    #[error("已拒绝信任目标服务器证书: {}", .0.formatted_colon_hex())]
-    CertificateRejected(Box<TlsCertFingerprint>),
-    #[error("RDP TLS 安全层异常: {0}")]
-    Tls(String),
+    #[error("Windows mstscax COM 组件异常: {0}")]
+    Com(String),
+    #[error("原生 RDP 宿主窗口异常: {0}")]
+    Window(String),
+    #[error("RDP 零残留安全策略校验失败: {0}")]
+    SecurityPolicyViolation(String),
     #[error("RDP 身份认证失败: {0}")]
     AuthFailed(String),
     #[error("RDP 协议交互异常: {0}")]
@@ -77,6 +81,8 @@ pub enum RdpError {
     NotConnected,
     #[error("未找到指定 RDP 会话: {0}")]
     SessionNotFound(Uuid),
+    #[error("当前操作系统不支持 Windows 原生 mstscax.dll 引擎")]
+    UnsupportedPlatform,
     #[error("底层网络 I/O 异常: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -86,14 +92,15 @@ impl RdpError {
     #[must_use]
     pub const fn error_code(&self) -> ErrorCode {
         match self {
-            Self::InvalidConfig(_) | Self::SessionNotFound(_) => ErrorCode::RdpConfigInvalid,
+            Self::InvalidConfig(_) | Self::SessionNotFound(_) | Self::UnsupportedPlatform => {
+                ErrorCode::RdpConfigInvalid
+            }
             Self::Proxy(err) => err.error_code(),
-            Self::CertificateFirstUse { .. }
-            | Self::CertificateMismatch { .. }
-            | Self::CertificateRejected(_) => ErrorCode::RdpCertMismatch,
+            Self::SecurityPolicyViolation(_) => ErrorCode::RdpConnectFailed,
             Self::AuthFailed(_) => ErrorCode::RdpAuthFailed,
-            Self::Tls(_) => ErrorCode::RdpConnectFailed,
-            Self::Protocol(_) | Self::Io(_) => ErrorCode::RdpProtocolError,
+            Self::Com(_) | Self::Window(_) | Self::Protocol(_) | Self::Io(_) => {
+                ErrorCode::RdpProtocolError
+            }
             Self::Disconnected(_) | Self::NotConnected => ErrorCode::RdpDisconnected,
         }
     }

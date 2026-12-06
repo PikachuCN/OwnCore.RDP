@@ -1,0 +1,4217 @@
+//! Windows 原生 RDP 顶层宿主窗口管理器（单一专用 STA OLE UI 线程 + 无边框全屏悬浮 `ConnectionBar` + 多屏自适应排列）。
+//!
+//! 架构亮点：
+//! - **单一专用 STA OLE 线程**：进程内懒启动唯一 STA 线程（`OleInitialize` + `PerMonitorV2` DPI 感知），
+//!   统一托管全部活跃原生 `mstscax.dll` 顶层窗口与悬浮 `ConnectionBar`，零跨线程 COM 违例；
+//! - **现代桌面体验**：挂载可执行文件内嵌品牌图标（`MAKEINTRESOURCEW(1)`）、同步 Win11 暗黑标题栏、
+//!   支持无边框全屏、顶部可水平拖拽悬浮 `ConnectionBar`（`Ctrl+Alt+Home` 唤出、全屏 900ms 自动隐藏与固定）、
+//!   `SmartSizing` 与 `50%–200%` 缩放、300ms 防抖动态分辨率 `UpdateSessionDisplaySettings`、断线中文提示与重连入口；
+//! - **原生群控闭环**：STA 消息泵拦截 `Ctrl+Alt+Pause` 全局紧急熔断，并在群控激活时零延迟同步转发主控 `IHWindowClass` 键鼠消息至全部受控原生窗口；
+//! - **多显示器与窗口排列**：支持列举全部显示器与 `Grid`（二分法宽高比自适应平铺）/ `Horizontal` / `Vertical` / `Cascade` / `MinimizeAll` / `RestoreAll` / `DisconnectAll`。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, Ordering};
+
+use async_trait::async_trait;
+use owncore_protocol::{RdpInputEvent, RdpSessionConfig, RdpSessionState, WindowArrangeMode};
+use owncore_proxy::ProxyDialer;
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::RdpError;
+use crate::backend::{RdpBackend, RdpConnectRequest, RdpEvent};
+use crate::broadcast::{BroadcastController, BroadcastTarget};
+use crate::mstscax_com::is_valid_zoom_level;
+
+/// 屏幕或工作区矩形（物理像素，左上含、右下不含）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScreenRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl ScreenRect {
+    /// 构造屏幕矩形。
+    #[must_use]
+    pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// 返回宽度（负值钳制为 `0`）。
+    #[must_use]
+    pub const fn width(self) -> i32 {
+        let w = self.right - self.left;
+        if w < 0 { 0 } else { w }
+    }
+
+    /// 返回高度（负值钳制为 `0`）。
+    #[must_use]
+    pub const fn height(self) -> i32 {
+        let h = self.bottom - self.top;
+        if h < 0 { 0 } else { h }
+    }
+
+    /// 矩形面积是否为 0。
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.width() == 0 || self.height() == 0
+    }
+
+    /// 判定另一个矩形是否完全落在本矩形边界内。
+    #[must_use]
+    pub const fn contains_rect(self, other: Self) -> bool {
+        other.left >= self.left
+            && other.top >= self.top
+            && other.right <= self.right
+            && other.bottom <= self.bottom
+    }
+
+    /// 判定两个矩形是否存在正面积重叠。
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+}
+
+/// 单个物理显示器元数据。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayMonitorInfo {
+    /// 从 `0` 开始的枚举索引。
+    pub index: usize,
+    /// 显示器设备名或可读名称（如 `显示器 1 (1920x1080)`）。
+    pub name: String,
+    /// 完整显示器边界（全屏模式使用）。
+    pub bounds: ScreenRect,
+    /// 扣除任务栏后的可用工作区（窗口排列模式使用）。
+    pub work_area: ScreenRect,
+    /// 是否为主显示器。
+    pub is_primary: bool,
+}
+
+/// 活跃原生 RDP 会话只读快照（供桌面端 UI 展示会话列表、状态与控制按钮）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeSessionSnapshot {
+    pub session_id: Uuid,
+    pub host_id: Option<Uuid>,
+    pub display_name: String,
+    pub host: String,
+    pub port: u16,
+    pub state: RdpSessionState,
+    pub hwnd: Option<isize>,
+    pub fullscreen: bool,
+    pub smart_sizing: bool,
+    pub zoom_percent: u16,
+    pub topmost: bool,
+    pub desktop_dimensions: (u16, u16),
+}
+
+/// 排列窗口时单个窗口的最小可用宽高（防止窗口过多时标题栏塌陷）。
+const MIN_TILE_WIDTH: i32 = 160;
+const MIN_TILE_HEIGHT: i32 = 100;
+
+/// 纯几何窗口多屏排列算法（`Grid` 二分法宽高比自适应平铺 / `Horizontal` / `Vertical` / `Cascade`）。
+///
+/// 保证输出矩形数量与 `desktop_sizes.len()` 严格一致，且所有非层叠平铺互不重叠并完全落在 `work_area` 内。
+#[must_use]
+pub fn compute_arrange_rects(
+    work_area: ScreenRect,
+    mode: WindowArrangeMode,
+    desktop_sizes: &[(u16, u16)],
+    non_client_size: (i32, i32),
+) -> Vec<ScreenRect> {
+    let count = desktop_sizes.len();
+    if count == 0 || work_area.is_empty() {
+        return Vec::new();
+    }
+
+    let fits_min = |rects: &[ScreenRect]| -> bool {
+        rects
+            .iter()
+            .all(|r| r.width() >= MIN_TILE_WIDTH && r.height() >= MIN_TILE_HEIGHT)
+    };
+
+    match mode {
+        WindowArrangeMode::Grid => {
+            if let Some(tiled) =
+                compute_binary_search_aspect_grid(work_area, desktop_sizes, non_client_size)
+                && fits_min(&tiled)
+            {
+                return tiled;
+            }
+            let uniform = compute_uniform_grid(work_area, count);
+            if fits_min(&uniform) {
+                uniform
+            } else {
+                compute_cascade(work_area, count)
+            }
+        }
+        WindowArrangeMode::Horizontal => {
+            let rects = compute_strip(work_area, count, true);
+            if fits_min(&rects) {
+                rects
+            } else {
+                compute_arrange_rects(
+                    work_area,
+                    WindowArrangeMode::Grid,
+                    desktop_sizes,
+                    non_client_size,
+                )
+            }
+        }
+        WindowArrangeMode::Vertical => {
+            let rects = compute_strip(work_area, count, false);
+            if fits_min(&rects) {
+                rects
+            } else {
+                compute_arrange_rects(
+                    work_area,
+                    WindowArrangeMode::Grid,
+                    desktop_sizes,
+                    non_client_size,
+                )
+            }
+        }
+        WindowArrangeMode::Cascade => compute_cascade(work_area, count),
+    }
+}
+
+/// 二分法宽高比自适应平铺算法（参考 `RemoteDesktopSessionForm::TileConnectionWindowsToFit` 并增强 4K/多屏适配）。
+fn compute_binary_search_aspect_grid(
+    work_area: ScreenRect,
+    desktop_sizes: &[(u16, u16)],
+    non_client_size: (i32, i32),
+) -> Option<Vec<ScreenRect>> {
+    let count = desktop_sizes.len();
+    if count == 0 {
+        return None;
+    }
+
+    let mut sum_w = 0.0_f64;
+    let mut sum_h = 0.0_f64;
+    for &(w, h) in desktop_sizes {
+        let ew = if w >= 320 { f64::from(w) } else { 1280.0 };
+        let eh = if h >= 240 { f64::from(h) } else { 720.0 };
+        sum_w += ew;
+        sum_h += eh;
+    }
+    let avg_w = (sum_w / count as f64).max(320.0);
+    let avg_h = (sum_h / count as f64).max(240.0);
+
+    let nc_w = non_client_size.0.max(0);
+    let nc_h = non_client_size.1.max(0);
+    let avail_w = work_area.width();
+    let avail_h = work_area.height();
+    if avail_w <= nc_w + 60 || avail_h <= nc_h + 60 {
+        return None;
+    }
+
+    let max_fit_scale = (((avail_w - nc_w) as f64) / avg_w)
+        .min(((avail_h - nc_h) as f64) / avg_h)
+        .clamp(0.05, 2.0);
+    let min_scale = ((f64::from(MIN_TILE_WIDTH - nc_w).max(60.0)) / avg_w)
+        .max((f64::from(MIN_TILE_HEIGHT - nc_h).max(60.0)) / avg_h)
+        .min(max_fit_scale);
+    let precision = (1.0 / avg_h).min(1.0 / avg_w).max(1e-4);
+
+    let mut lo = min_scale;
+    let mut hi = max_fit_scale;
+    let mut best: Option<(i32, i32, i32, i32)> = None;
+
+    // 先测试上限（例如单窗口或双宽屏直接完整契合）
+    let eval = |scale: f64| -> Option<(i32, i32, i32, i32)> {
+        let tw = ((avg_w * scale).round() as i32 + nc_w).clamp(1, avail_w);
+        let th = ((avg_h * scale).round() as i32 + nc_h).clamp(1, avail_h);
+        let cols = avail_w / tw;
+        let rows = avail_h / th;
+        if cols > 0 && rows > 0 && (cols as usize).saturating_mul(rows as usize) >= count {
+            Some((cols, rows, tw, th))
+        } else {
+            None
+        }
+    };
+
+    if let Some(top) = eval(hi) {
+        best = Some(top);
+    } else {
+        for _ in 0..40 {
+            if hi - lo < precision {
+                break;
+            }
+            let mid = (lo + hi) * 0.5;
+            if let Some(candidate) = eval(mid) {
+                best = Some(candidate);
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if best.is_none() {
+            best = eval(lo);
+        }
+    }
+
+    let (cols, _rows, tile_w, tile_h) = best?;
+    let used_cols = (cols as usize).min(count) as i32;
+    let used_rows = (count as i32 + used_cols - 1) / used_cols;
+    let total_w = used_cols * tile_w;
+    let total_h = used_rows * tile_h;
+    let origin_x = work_area.left + (avail_w - total_w) / 2;
+    let origin_y = work_area.top + (avail_h - total_h) / 2;
+
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let col = (idx as i32) % used_cols;
+        let row = (idx as i32) / used_cols;
+        let left = origin_x + col * tile_w;
+        let top = origin_y + row * tile_h;
+        out.push(ScreenRect::new(left, top, left + tile_w, top + tile_h));
+    }
+    Some(out)
+}
+
+fn compute_uniform_grid(work_area: ScreenRect, count: usize) -> Vec<ScreenRect> {
+    let cols = (count as f64).sqrt().ceil().max(1.0) as i32;
+    let rows = (count as i32 + cols - 1) / cols;
+    let w = work_area.width();
+    let h = work_area.height();
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let x = (idx as i32) % cols;
+        let y = (idx as i32) / cols;
+        let left = work_area.left + w * x / cols;
+        let top = work_area.top + h * y / rows;
+        let right = work_area.left + w * (x + 1) / cols;
+        let bottom = work_area.top + h * (y + 1) / rows;
+        out.push(ScreenRect::new(left, top, right, bottom));
+    }
+    out
+}
+
+fn compute_strip(work_area: ScreenRect, count: usize, horizontal: bool) -> Vec<ScreenRect> {
+    let n = count as i32;
+    let w = work_area.width();
+    let h = work_area.height();
+    let mut out = Vec::with_capacity(count);
+    for i in 0..n {
+        if horizontal {
+            let left = work_area.left + w * i / n;
+            let right = work_area.left + w * (i + 1) / n;
+            out.push(ScreenRect::new(
+                left,
+                work_area.top,
+                right,
+                work_area.bottom,
+            ));
+        } else {
+            let top = work_area.top + h * i / n;
+            let bottom = work_area.top + h * (i + 1) / n;
+            out.push(ScreenRect::new(
+                work_area.left,
+                top,
+                work_area.right,
+                bottom,
+            ));
+        }
+    }
+    out
+}
+
+fn compute_cascade(work_area: ScreenRect, count: usize) -> Vec<ScreenRect> {
+    let w = work_area.width();
+    let h = work_area.height();
+    let mut step = 32i32;
+    if count > 1 {
+        let max_step = (w.min(h) / 2 / ((count - 1) as i32)).max(16);
+        step = step.min(max_step);
+    }
+    let win_w = (w - step * ((count as i32).min(8) - 1)).clamp(MIN_TILE_WIDTH.min(w), w);
+    let win_h = (h - step * ((count as i32).min(8) - 1)).clamp(MIN_TILE_HEIGHT.min(h), h);
+    let max_offset_x = (w - win_w).max(0);
+    let max_offset_y = (h - win_h).max(0);
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let idx = i as i32;
+        let mut ox = idx * step;
+        let mut oy = idx * step;
+        if max_offset_x > 0 && ox > max_offset_x {
+            ox %= max_offset_x + 1;
+        } else {
+            ox = ox.min(max_offset_x);
+        }
+        if max_offset_y > 0 && oy > max_offset_y {
+            oy %= max_offset_y + 1;
+        } else {
+            oy = oy.min(max_offset_y);
+        }
+        let left = work_area.left + ox;
+        let top = work_area.top + oy;
+        out.push(ScreenRect::new(left, top, left + win_w, top + win_h));
+    }
+    out
+}
+
+// ============================================================================
+// 共享会话状态（跨线程安全读写）
+// ============================================================================
+
+#[derive(Debug)]
+pub(crate) struct MstscaxSessionShared {
+    pub session_id: Uuid,
+    pub host_id: Option<Uuid>,
+    pub display_name: String,
+    pub host: String,
+    pub port: u16,
+    pub state: RwLock<RdpSessionState>,
+    pub desktop_dims: RwLock<(u16, u16)>,
+    pub hwnd: AtomicIsize,
+    pub ih_hwnd: AtomicIsize,
+    pub fullscreen: AtomicBool,
+    pub smart_sizing: AtomicBool,
+    pub zoom_percent: AtomicU16,
+    pub topmost: AtomicBool,
+    pub event_tx: broadcast::Sender<RdpEvent>,
+}
+
+impl MstscaxSessionShared {
+    fn new(config: &RdpSessionConfig) -> Arc<Self> {
+        let (event_tx, _) = broadcast::channel(64);
+        let init_w = if config.options.width == 0 {
+            1280
+        } else {
+            config.options.width
+        };
+        let init_h = if config.options.height == 0 {
+            720
+        } else {
+            config.options.height
+        };
+        let smart = config.options.smart_sizing;
+        Arc::new(Self {
+            session_id: config.session_id,
+            host_id: config.host_id,
+            display_name: config.display_name.clone(),
+            host: config.host.clone(),
+            port: config.port,
+            state: RwLock::new(RdpSessionState::Disconnected),
+            desktop_dims: RwLock::new((init_w, init_h)),
+            hwnd: AtomicIsize::new(0),
+            ih_hwnd: AtomicIsize::new(0),
+            fullscreen: AtomicBool::new(config.options.fullscreen),
+            smart_sizing: AtomicBool::new(smart),
+            zoom_percent: AtomicU16::new(if smart { 0 } else { 100 }),
+            topmost: AtomicBool::new(config.options.window_topmost),
+            event_tx,
+        })
+    }
+
+    pub(crate) fn set_state(&self, next: RdpSessionState) {
+        *self.state.write() = next.clone();
+        let _ = self.event_tx.send(RdpEvent::StateChanged(next));
+    }
+
+    fn snapshot(&self) -> NativeSessionSnapshot {
+        let raw_hwnd = self.hwnd.load(Ordering::Acquire);
+        NativeSessionSnapshot {
+            session_id: self.session_id,
+            host_id: self.host_id,
+            display_name: self.display_name.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            state: self.state.read().clone(),
+            hwnd: (raw_hwnd != 0).then_some(raw_hwnd),
+            fullscreen: self.fullscreen.load(Ordering::Acquire),
+            smart_sizing: self.smart_sizing.load(Ordering::Acquire),
+            zoom_percent: self.zoom_percent.load(Ordering::Acquire),
+            topmost: self.topmost.load(Ordering::Acquire),
+            desktop_dimensions: *self.desktop_dims.read(),
+        }
+    }
+}
+
+// ============================================================================
+// Windows 专用 STA OLE UI 线程与原生宿主窗口 / ConnectionBar 实现
+// ============================================================================
+
+#[cfg(windows)]
+mod win32_host {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use owncore_crypto::SecretString;
+    use owncore_protocol::{MouseButton, RdpInputEvent, RdpSessionConfig, RdpSessionState};
+    use parking_lot::Mutex;
+    use tokio::sync::oneshot;
+    use tracing::warn;
+    use uuid::Uuid;
+
+    use super::{DisplayMonitorInfo, MstscaxSessionShared, ScreenRect};
+    use crate::RdpError;
+    use crate::broadcast::{
+        BroadcastController, dispatch_input_to_hwnd, find_mstscax_input_hwnd,
+        get_hwnd_client_dimensions,
+    };
+    use crate::input::{is_vk_emergency_stop, unpack_key_lparam, unpack_point_lparam};
+    use crate::mstscax_com::{
+        ALLOWED_ZOOM_LEVELS, MsRdpClientHost, MstscaxEvent, OleInitialize, OleUninitialize, WinMsg,
+        WinPoint, WinRect, disconnect_reason_message,
+    };
+    use crate::tunnel::LoopbackTunnel;
+
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_SIZE: u32 = 0x0005;
+    const WM_ACTIVATE: u32 = 0x0006;
+    const WM_SETFOCUS: u32 = 0x0007;
+    const WM_PAINT: u32 = 0x000F;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_GETMINMAXINFO: u32 = 0x0024;
+    const WM_SETICON: u32 = 0x0080;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_RBUTTONDBLCLK: u32 = 0x0206;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
+    const WM_MBUTTONDBLCLK: u32 = 0x0209;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_XBUTTONDOWN: u32 = 0x020B;
+    const WM_XBUTTONUP: u32 = 0x020C;
+    const WM_XBUTTONDBLCLK: u32 = 0x020D;
+    const WM_MOUSEHWHEEL: u32 = 0x020E;
+    const WM_DPICHANGED: u32 = 0x02E0;
+    const WM_APP_CMD: u32 = 0x8001;
+    const WM_APP_RDP_EVENT: u32 = 0x8002;
+
+    const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+    const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+    const CS_DBLCLKS: u32 = 0x0008;
+
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
+    const SW_MINIMIZE: i32 = 6;
+    const SW_RESTORE: i32 = 9;
+    const SIZE_MINIMIZED: usize = 1;
+    const WA_INACTIVE: usize = 0;
+
+    const HWND_TOP: isize = 0;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const GWL_STYLE: i32 = -16;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const MONITORINFOF_PRIMARY: u32 = 1;
+
+    const APP_ICON_RESOURCE_ID: usize = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTSIZE: u32 = 0x0040;
+    const LR_SHARED: u32 = 0x8000;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+    const SM_CXSIZEFRAME: i32 = 32;
+    const SM_CYSIZEFRAME: i32 = 33;
+    const SM_CYCAPTION: i32 = 4;
+    const SM_CXPADDEDBORDER: i32 = 92;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const IDC_ARROW: usize = 32512;
+
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
+    const VK_HOME: usize = 0x24;
+
+    const MF_STRING: u32 = 0x0000;
+    const MF_SEPARATOR: u32 = 0x0800;
+    const SYSMENU_FULLSCREEN: usize = 0x1010;
+    const SYSMENU_SMARTSIZING: usize = 0x1020;
+    const SYSMENU_TOPMOST: usize = 0x1030;
+    const SYSMENU_TOGGLE_BAR: usize = 0x1040;
+
+    const TIMER_TRACK_BAR: usize = 1;
+    const TIMER_DYNAMIC_RESIZE: usize = 2;
+
+    const BAR_BTN_NONE: i32 = 0;
+    const BAR_BTN_PIN: i32 = 1;
+    const BAR_BTN_ZOOM: i32 = 2;
+    const BAR_BTN_FULLSCREEN: i32 = 3;
+    const BAR_BTN_MINIMIZE: i32 = 4;
+    const BAR_BTN_DISCONNECT: i32 = 5;
+
+    const DT_CENTER: u32 = 0x0001;
+    const DT_VCENTER: u32 = 0x0004;
+    const DT_WORDBREAK: u32 = 0x0010;
+    const DT_SINGLELINE: u32 = 0x0020;
+    const DT_NOPREFIX: u32 = 0x0800;
+    const DT_END_ELLIPSIS: u32 = 0x8000;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const TRANSPARENT: i32 = 1;
+
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        hbr_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: isize,
+    }
+
+    #[repr(C)]
+    struct PaintStruct {
+        hdc: isize,
+        f_erase: i32,
+        rc_paint: WinRect,
+        f_restore: i32,
+        f_inc_update: i32,
+        rgb_reserved: [u8; 32],
+    }
+
+    #[repr(C)]
+    struct MinMaxInfo {
+        pt_reserved: WinPoint,
+        pt_max_size: WinPoint,
+        pt_max_position: WinPoint,
+        pt_min_track_size: WinPoint,
+        pt_max_track_size: WinPoint,
+    }
+
+    #[repr(C)]
+    struct MonitorInfoExW {
+        cb_size: u32,
+        rc_monitor: WinRect,
+        rc_work: WinRect,
+        dw_flags: u32,
+        sz_device: [u16; 32],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateFontW(
+            c_height: i32,
+            c_width: i32,
+            c_escapement: i32,
+            c_orientation: i32,
+            c_weight: i32,
+            b_italic: u32,
+            b_underline: u32,
+            b_strike_out: u32,
+            i_char_set: u32,
+            i_out_precision: u32,
+            i_clip_precision: u32,
+            i_quality: u32,
+            i_pitch_and_family: u32,
+            psz_face_name: *const u16,
+        ) -> isize;
+        fn CreateSolidBrush(color: u32) -> isize;
+        fn CreatePen(i_style: i32, c_width: i32, color: u32) -> isize;
+        fn CreateCompatibleDC(hdc: isize) -> isize;
+        fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
+        fn SelectObject(hdc: isize, h: isize) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
+        fn DeleteDC(hdc: isize) -> i32;
+        fn BitBlt(
+            hdc: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: isize,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+        fn RoundRect(
+            hdc: isize,
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> i32;
+        fn SetBkMode(hdc: isize, mode: i32) -> i32;
+        fn SetTextColor(hdc: isize, color: u32) -> u32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+        fn GetDpiForWindow(hwnd: isize) -> u32;
+        fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            hwnd_parent: isize,
+            h_menu: isize,
+            h_instance: isize,
+            lp_param: *mut c_void,
+        ) -> isize;
+        fn DestroyWindow(hwnd: isize) -> i32;
+        fn DefWindowProcW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn GetMessageW(
+            lp_msg: *mut WinMsg,
+            hwnd: isize,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const WinMsg) -> i32;
+        fn DispatchMessageW(lp_msg: *const WinMsg) -> isize;
+        fn PostMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn PostQuitMessage(n_exit_code: i32);
+        fn SendMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn IsWindow(hwnd: isize) -> i32;
+        fn SetWindowPos(
+            hwnd: isize,
+            hwnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        #[cfg(target_pointer_width = "64")]
+        fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        fn SetWindowLongW(hwnd: isize, n_index: i32, dw_new_long: i32) -> i32;
+        fn SetWindowTextW(hwnd: isize, lp_string: *const u16) -> i32;
+        fn GetClientRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
+        fn InvalidateRect(hwnd: isize, lp_rect: *const WinRect, b_erase: i32) -> i32;
+        fn BeginPaint(hwnd: isize, lp_paint: *mut PaintStruct) -> isize;
+        fn EndPaint(hwnd: isize, lp_paint: *const PaintStruct) -> i32;
+        fn FillRect(hdc: isize, lprc: *const WinRect, hbr: isize) -> i32;
+        fn DrawTextW(
+            hdc: isize,
+            lpch_text: *const u16,
+            cch_text: i32,
+            lprc: *mut WinRect,
+            format: u32,
+        ) -> i32;
+        fn SetTimer(hwnd: isize, n_id_event: usize, u_elapse: u32, lp_timer_func: isize) -> usize;
+        fn KillTimer(hwnd: isize, u_id_event: usize) -> i32;
+        fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
+        fn ScreenToClient(hwnd: isize, lp_point: *mut WinPoint) -> i32;
+        fn GetKeyState(n_virt_key: i32) -> i16;
+        fn SetCapture(hwnd: isize) -> isize;
+        fn ReleaseCapture() -> i32;
+        fn LoadCursorW(h_instance: isize, lp_cursor_name: *const u16) -> isize;
+        fn LoadImageW(
+            h_inst: isize,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> isize;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn GetSystemMenu(hwnd: isize, b_revert: i32) -> isize;
+        fn InsertMenuW(
+            h_menu: isize,
+            u_position: u32,
+            u_flags: u32,
+            u_id_new_item: usize,
+            lp_new_item: *const u16,
+        ) -> i32;
+        fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfoExW) -> i32;
+        fn EnumDisplayMonitors(
+            hdc: isize,
+            lprc_clip: *const WinRect,
+            lpfn_enum: unsafe extern "system" fn(isize, isize, *mut WinRect, isize) -> i32,
+            dw_data: isize,
+        ) -> i32;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn set_window_style(hwnd: isize, style: u32) {
+        #[cfg(target_pointer_width = "64")]
+        // SAFETY: 标准 Win32 窗口样式写入。
+        unsafe {
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style as usize as isize);
+        }
+        #[cfg(target_pointer_width = "32")]
+        // SAFETY: 同上（32 位目标）。
+        unsafe {
+            let _ = SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+        }
+    }
+
+    fn load_app_icons(hinst: isize) -> (isize, isize) {
+        let res_id = APP_ICON_RESOURCE_ID as *const u16;
+        // SAFETY: 读取系统图标尺寸并加载可执行文件资源 ID=1（`LR_SHARED` 无需销毁）。
+        unsafe {
+            let big_w = GetSystemMetrics(SM_CXICON).max(32);
+            let big_h = GetSystemMetrics(SM_CYICON).max(32);
+            let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
+            let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+            let mut big = LoadImageW(hinst, res_id, IMAGE_ICON, big_w, big_h, LR_SHARED);
+            if big == 0 {
+                big = LoadImageW(hinst, res_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+            }
+            let mut small = LoadImageW(hinst, res_id, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+            if small == 0 {
+                small = big;
+            }
+            (big, small)
+        }
+    }
+
+    fn apply_dark_titlebar(hwnd: isize, dark: bool) {
+        if hwnd == 0 {
+            return;
+        }
+        let val: i32 = i32::from(dark);
+        // SAFETY: `DWMWA_USE_IMMERSIVE_DARK_MODE` 接受 4 字节 BOOL，在不支持的系统上静默返回错误码。
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const val).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    /// 枚举当前系统全部物理显示器及其工作区。
+    #[must_use]
+    pub fn enumerate_monitors() -> Vec<DisplayMonitorInfo> {
+        unsafe extern "system" fn enum_proc(
+            hmon: isize,
+            _hdc: isize,
+            _rect: *mut WinRect,
+            l_param: isize,
+        ) -> i32 {
+            // SAFETY: `l_param` 指向栈上 `Vec<DisplayMonitorInfo>`。
+            let list = unsafe { &mut *(l_param as *mut Vec<DisplayMonitorInfo>) };
+            let mut info = MonitorInfoExW {
+                cb_size: size_of::<MonitorInfoExW>() as u32,
+                rc_monitor: WinRect::default(),
+                rc_work: WinRect::default(),
+                dw_flags: 0,
+                sz_device: [0u16; 32],
+            };
+            // SAFETY: `info.cb_size` 准确等于结构体字节大小。
+            if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+                let bounds = ScreenRect::new(
+                    info.rc_monitor.left,
+                    info.rc_monitor.top,
+                    info.rc_monitor.right,
+                    info.rc_monitor.bottom,
+                );
+                let work_area = ScreenRect::new(
+                    info.rc_work.left,
+                    info.rc_work.top,
+                    info.rc_work.right,
+                    info.rc_work.bottom,
+                );
+                let is_primary = (info.dw_flags & MONITORINFOF_PRIMARY) != 0;
+                let idx = list.len();
+                let tag = if is_primary {
+                    "主显示器"
+                } else {
+                    "扩展显示器"
+                };
+                let name = format!(
+                    "显示器 {} · {} ({}x{})",
+                    idx + 1,
+                    tag,
+                    bounds.width(),
+                    bounds.height()
+                );
+                list.push(DisplayMonitorInfo {
+                    index: idx,
+                    name,
+                    bounds,
+                    work_area,
+                    is_primary,
+                });
+            }
+            1
+        }
+
+        let mut monitors: Vec<DisplayMonitorInfo> = Vec::new();
+        // SAFETY: `monitors` 在 `EnumDisplayMonitors` 同步返回前始终有效。
+        unsafe {
+            let _ = EnumDisplayMonitors(0, null(), enum_proc, (&raw mut monitors) as isize);
+        }
+        monitors
+    }
+
+    /// 估算标准 Win32 顶层窗口非客户区宽高（用于二分法宽高比平铺）。
+    #[must_use]
+    pub fn standard_non_client_size() -> (i32, i32) {
+        // SAFETY: 只读查询系统窗口装饰尺寸。
+        unsafe {
+            let fx = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            let fy = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            let cap = GetSystemMetrics(SM_CYCAPTION);
+            ((fx * 2).max(16), (fy * 2 + cap).max(38))
+        }
+    }
+
+    fn monitor_bounds_for_window(hwnd: isize) -> (WinRect, WinRect) {
+        // SAFETY: 标准显示器查询。
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MonitorInfoExW {
+            cb_size: size_of::<MonitorInfoExW>() as u32,
+            rc_monitor: WinRect::default(),
+            rc_work: WinRect::default(),
+            dw_flags: 0,
+            sz_device: [0u16; 32],
+        };
+        if hmon != 0 && unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+            return (info.rc_monitor, info.rc_work);
+        }
+        let fallback = WinRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        (fallback, fallback)
+    }
+
+    // ------------------------------------------------------------------------
+    // STA 线程命令协议
+    // ------------------------------------------------------------------------
+
+    pub enum UiCommand {
+        OpenAndConnect {
+            config: Box<RdpSessionConfig>,
+            connect_host: String,
+            connect_port: u16,
+            password: SecretString,
+            dark_titlebar: bool,
+            tunnel: Option<LoopbackTunnel>,
+            shared: Arc<MstscaxSessionShared>,
+            reply: oneshot::Sender<Result<isize, RdpError>>,
+        },
+        CloseSession {
+            session_id: Uuid,
+            reply: Option<oneshot::Sender<()>>,
+        },
+        FocusSession {
+            session_id: Uuid,
+        },
+        SetFullscreen {
+            session_id: Uuid,
+            fullscreen: bool,
+        },
+        SetSmartSizing {
+            session_id: Uuid,
+            enabled: bool,
+        },
+        SetZoom {
+            session_id: Uuid,
+            zoom_percent: u16,
+        },
+        SetTopmost {
+            session_id: Uuid,
+            topmost: bool,
+        },
+        ShowConnectionBar {
+            session_id: Uuid,
+            visible: bool,
+        },
+        ResizeDisplay {
+            session_id: Uuid,
+            width: u16,
+            height: u16,
+            scale_factor: Option<u16>,
+        },
+        SetDarkTitlebarAll {
+            dark: bool,
+        },
+        ArrangeWindows {
+            rects: Vec<(Uuid, ScreenRect)>,
+        },
+        ShowWindowsCmd {
+            session_ids: Vec<Uuid>,
+            minimize: bool,
+        },
+        Shutdown,
+    }
+
+    // ------------------------------------------------------------------------
+    // 单会话原生窗口状态（仅在 STA 线程内访问）
+    // ------------------------------------------------------------------------
+
+    struct SessionWindowState {
+        session_id: Uuid,
+        hwnd: isize,
+        bar_hwnd: isize,
+        host: Option<MsRdpClientHost>,
+        tunnel: Option<LoopbackTunnel>,
+        shared: Arc<MstscaxSessionShared>,
+        display_name: String,
+        target_host: String,
+        target_port: u16,
+        dark_titlebar: bool,
+        fullscreen: bool,
+        restore_rect: WinRect,
+        topmost: bool,
+        dynamic_resolution: bool,
+        max_reconnect_attempts: u8,
+        bar_visible: bool,
+        bar_pinned: bool,
+        bar_x: i32,
+        bar_dragging: bool,
+        bar_drag_offset_x: i32,
+        bar_leave_since: Option<Instant>,
+        bar_hover_btn: i32,
+        disconnected_overlay: bool,
+        status_text: String,
+        reconnect_btn_rect: WinRect,
+        close_btn_rect: WinRect,
+        font_regular: isize,
+        font_bold: isize,
+        font_title: isize,
+        intentional_close: bool,
+    }
+
+    impl SessionWindowState {
+        fn dpi(&self) -> i32 {
+            // SAFETY: `self.hwnd` 为有效窗口。
+            let d = unsafe { GetDpiForWindow(self.hwnd) } as i32;
+            if d == 0 { 96 } else { d }
+        }
+
+        fn px(&self, logical: i32) -> i32 {
+            (logical * self.dpi() + 48) / 96
+        }
+
+        fn rebuild_fonts(&mut self) {
+            let old = [self.font_regular, self.font_bold, self.font_title];
+            let face = to_wide_null("Microsoft YaHei UI");
+            let dpi = self.dpi();
+            let make = |pt: i32, weight: i32| -> isize {
+                let height = -((pt * dpi + 48) / 96);
+                // SAFETY: 创建标准 GDI 字体，后续在 rebuild/Drop 销毁。
+                unsafe {
+                    CreateFontW(
+                        height,
+                        0,
+                        0,
+                        0,
+                        weight,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        5,
+                        0,
+                        face.as_ptr(),
+                    )
+                }
+            };
+            self.font_regular = make(13, 400);
+            self.font_bold = make(13, 600);
+            self.font_title = make(20, 600);
+            for h in old {
+                if h != 0 {
+                    // SAFETY: 释放旧 GDI 字体句柄。
+                    unsafe {
+                        let _ = DeleteObject(h);
+                    }
+                }
+            }
+        }
+
+        fn destroy_fonts(&mut self) {
+            for h in [
+                &mut self.font_regular,
+                &mut self.font_bold,
+                &mut self.font_title,
+            ] {
+                if *h != 0 {
+                    // SAFETY: 释放 GDI 字体句柄。
+                    unsafe {
+                        let _ = DeleteObject(*h);
+                    }
+                    *h = 0;
+                }
+            }
+        }
+
+        fn window_title(&self, role_suffix: &str) -> String {
+            format!(
+                "OwnCore.RDP - {} ({}:{}){role_suffix}",
+                self.display_name, self.target_host, self.target_port
+            )
+        }
+
+        fn apply_window_title(&self, role_suffix: &str) {
+            if self.hwnd != 0 {
+                let wide = to_wide_null(&self.window_title(role_suffix));
+                // SAFETY: `wide` 为 NUL 结尾 UTF-16 字符串。
+                unsafe {
+                    let _ = SetWindowTextW(self.hwnd, wide.as_ptr());
+                }
+            }
+        }
+
+        fn bar_dimensions(&self, client_w: i32) -> (i32, i32) {
+            let bar_w = self.px(520).min((client_w - self.px(16)).max(self.px(260)));
+            let bar_h = self.px(34);
+            (bar_w, bar_h)
+        }
+
+        fn bar_button_rects(&self, bar_w: i32, bar_h: i32) -> [(i32, WinRect, &'static str); 5] {
+            let pad = self.px(4);
+            let gap = self.px(4);
+            let h_top = pad;
+            let h_bot = (bar_h - pad).max(h_top + 12);
+
+            let w_disc = self.px(48);
+            let w_min = self.px(48);
+            let w_full = self.px(58);
+            let w_zoom = self.px(54);
+            let w_pin = self.px(44);
+
+            let r_disc = WinRect {
+                left: bar_w - pad - w_disc,
+                top: h_top,
+                right: bar_w - pad,
+                bottom: h_bot,
+            };
+            let r_min = WinRect {
+                left: r_disc.left - gap - w_min,
+                top: h_top,
+                right: r_disc.left - gap,
+                bottom: h_bot,
+            };
+            let r_full = WinRect {
+                left: r_min.left - gap - w_full,
+                top: h_top,
+                right: r_min.left - gap,
+                bottom: h_bot,
+            };
+            let r_zoom = WinRect {
+                left: r_full.left - gap - w_zoom,
+                top: h_top,
+                right: r_full.left - gap,
+                bottom: h_bot,
+            };
+            let r_pin = WinRect {
+                left: r_zoom.left - gap - w_pin,
+                top: h_top,
+                right: r_zoom.left - gap,
+                bottom: h_bot,
+            };
+
+            let pin_label = if self.bar_pinned {
+                "已固定"
+            } else {
+                "固定"
+            };
+            let zoom_label = match self.shared.zoom_percent.load(Ordering::Acquire) {
+                0 => "适应",
+                50 => "50%",
+                75 => "75%",
+                100 => "100%",
+                125 => "125%",
+                150 => "150%",
+                200 => "200%",
+                _ => "适应",
+            };
+            let full_label = if self.fullscreen { "还原" } else { "全屏" };
+
+            [
+                (BAR_BTN_PIN, r_pin, pin_label),
+                (BAR_BTN_ZOOM, r_zoom, zoom_label),
+                (BAR_BTN_FULLSCREEN, r_full, full_label),
+                (BAR_BTN_MINIMIZE, r_min, "最小化"),
+                (BAR_BTN_DISCONNECT, r_disc, "断开"),
+            ]
+        }
+
+        fn hit_test_bar(&self, x: i32, y: i32) -> i32 {
+            let mut r = WinRect::default();
+            // SAFETY: 读取悬浮条客户区尺寸。
+            unsafe {
+                let _ = GetClientRect(self.bar_hwnd, &mut r);
+            }
+            for (id, rect, _) in self.bar_button_rects(r.right - r.left, r.bottom - r.top) {
+                if x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom {
+                    return id;
+                }
+            }
+            BAR_BTN_NONE
+        }
+
+        fn layout_bar(&mut self) {
+            if self.bar_hwnd == 0 {
+                return;
+            }
+            let mut client = WinRect::default();
+            // SAFETY: 读取宿主窗口客户区。
+            unsafe {
+                let _ = GetClientRect(self.hwnd, &mut client);
+            }
+            let cw = (client.right - client.left).max(1);
+            let (bw, bh) = self.bar_dimensions(cw);
+            if self.bar_x < 0 || self.bar_x + bw > cw {
+                self.bar_x = ((cw - bw) / 2).max(0);
+            }
+            let x = self.bar_x.clamp(0, (cw - bw).max(0));
+            self.bar_x = x;
+            // SAFETY: 调整子窗口位置与 Z-order。
+            unsafe {
+                let _ = SetWindowPos(self.bar_hwnd, HWND_TOP, x, 0, bw, bh, SWP_NOACTIVATE);
+                let _ = InvalidateRect(self.bar_hwnd, null(), 0);
+            }
+        }
+
+        fn set_bar_visible(&mut self, visible: bool) {
+            if self.bar_hwnd == 0 {
+                return;
+            }
+            self.bar_visible = visible;
+            self.bar_leave_since = None;
+            if visible {
+                self.layout_bar();
+                // SAFETY: 显示并置顶悬浮工具栏。
+                unsafe {
+                    let _ = ShowWindow(self.bar_hwnd, SW_SHOW);
+                    let _ = SetWindowPos(
+                        self.bar_hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            } else {
+                // SAFETY: 隐藏悬浮工具栏并将焦点交还给 RDP 控件。
+                unsafe {
+                    let _ = ShowWindow(self.bar_hwnd, SW_HIDE);
+                }
+                if let Some(ref host) = self.host {
+                    host.focus_inner_window();
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // STA 线程全局状态（thread_local 独占，无锁安全）
+    // ------------------------------------------------------------------------
+
+    struct StaState {
+        ctrl_hwnd: isize,
+        broadcast: Arc<BroadcastController>,
+        cmd_queue: Arc<Mutex<VecDeque<UiCommand>>>,
+        rdp_events: RefCell<VecDeque<(Uuid, MstscaxEvent)>>,
+        sessions: HashMap<Uuid, Rc<RefCell<SessionWindowState>>>,
+        hwnd_to_session: HashMap<isize, Uuid>,
+        bar_to_session: HashMap<isize, Uuid>,
+    }
+
+    thread_local! {
+        static STA_STATE: RefCell<Option<StaState>> = const { RefCell::new(None) };
+    }
+
+    fn with_sta<R>(f: impl FnOnce(&mut StaState) -> R) -> Option<R> {
+        STA_STATE.with(|cell| {
+            let Ok(mut opt) = cell.try_borrow_mut() else {
+                return None;
+            };
+            opt.as_mut().map(f)
+        })
+    }
+
+    fn lookup_session_by_hwnd(hwnd: isize) -> Option<Rc<RefCell<SessionWindowState>>> {
+        with_sta(|sta| {
+            let id = *sta.hwnd_to_session.get(&hwnd)?;
+            sta.sessions.get(&id).cloned()
+        })
+        .flatten()
+    }
+
+    fn lookup_session_by_bar(bar_hwnd: isize) -> Option<Rc<RefCell<SessionWindowState>>> {
+        with_sta(|sta| {
+            let id = *sta.bar_to_session.get(&bar_hwnd)?;
+            sta.sessions.get(&id).cloned()
+        })
+        .flatten()
+    }
+
+    fn lookup_session_by_id(id: Uuid) -> Option<Rc<RefCell<SessionWindowState>>> {
+        with_sta(|sta| sta.sessions.get(&id).cloned()).flatten()
+    }
+
+    fn enqueue_rdp_event(session_id: Uuid, ev: MstscaxEvent) {
+        let ctrl = with_sta(|sta| {
+            sta.rdp_events.borrow_mut().push_back((session_id, ev));
+            sta.ctrl_hwnd
+        });
+        if let Some(ctrl_hwnd) = ctrl
+            && ctrl_hwnd != 0
+        {
+            // SAFETY: 异步投递至同线程控制器窗口，彻底避免 COM 同步回调重入。
+            unsafe {
+                let _ = PostMessageW(ctrl_hwnd, WM_APP_RDP_EVENT, 0, 0);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 命令执行逻辑（在 STA 线程运行）
+    // ------------------------------------------------------------------------
+
+    fn drain_commands() {
+        let queue = with_sta(|sta| Arc::clone(&sta.cmd_queue));
+        let Some(queue) = queue else {
+            return;
+        };
+        loop {
+            let next = queue.lock().pop_front();
+            let Some(cmd) = next else {
+                break;
+            };
+            handle_ui_command(cmd);
+        }
+    }
+
+    fn drain_rdp_events() {
+        loop {
+            let next = with_sta(|sta| sta.rdp_events.borrow_mut().pop_front()).flatten();
+            let Some((session_id, ev)) = next else {
+                break;
+            };
+            handle_rdp_event(session_id, ev);
+        }
+    }
+
+    fn handle_ui_command(cmd: UiCommand) {
+        match cmd {
+            UiCommand::OpenAndConnect {
+                config,
+                connect_host,
+                connect_port,
+                password,
+                dark_titlebar,
+                tunnel,
+                shared,
+                reply,
+            } => {
+                let res = open_and_connect_window(
+                    *config,
+                    &connect_host,
+                    connect_port,
+                    &password,
+                    dark_titlebar,
+                    tunnel,
+                    shared,
+                );
+                let _ = reply.send(res);
+            }
+            UiCommand::CloseSession { session_id, reply } => {
+                close_session_window(session_id);
+                if let Some(tx) = reply {
+                    let _ = tx.send(());
+                }
+            }
+            UiCommand::FocusSession { session_id } => {
+                if let Some(rc) = lookup_session_by_id(session_id) {
+                    let hwnd = rc.borrow().hwnd;
+                    if hwnd != 0 {
+                        // SAFETY: 恢复并置前原生 RDP 窗口。
+                        unsafe {
+                            if IsIconic(hwnd) != 0 {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                            } else {
+                                let _ = ShowWindow(hwnd, SW_SHOW);
+                            }
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                        if let Ok(st) = rc.try_borrow()
+                            && let Some(ref host) = st.host
+                        {
+                            host.focus_inner_window();
+                        }
+                    }
+                }
+            }
+            UiCommand::SetFullscreen {
+                session_id,
+                fullscreen,
+            } => {
+                if let Some(rc) = lookup_session_by_id(session_id) {
+                    toggle_fullscreen_rc(&rc, fullscreen);
+                }
+            }
+            UiCommand::SetSmartSizing {
+                session_id,
+                enabled,
+            } => {
+                if let Some(rc) = lookup_session_by_id(session_id) {
+                    set_smart_sizing_rc(&rc, enabled);
+                }
+            }
+            UiCommand::SetZoom {
+                session_id,
+                zoom_percent,
+            } => {
+                if let Some(rc) = lookup_session_by_id(session_id) {
+                    set_zoom_rc(&rc, zoom_percent);
+                }
+            }
+            UiCommand::SetTopmost {
+                session_id,
+                topmost,
+            } => {
+                if let Some(rc) = lookup_session_by_id(session_id) {
+                    set_topmost_rc(&rc, topmost);
+                }
+            }
+            UiCommand::ShowConnectionBar {
+                session_id,
+                visible,
+            } => {
+                if let Some(rc) = lookup_session_by_id(session_id)
+                    && let Ok(mut st) = rc.try_borrow_mut()
+                {
+                    st.set_bar_visible(visible);
+                }
+            }
+            UiCommand::ResizeDisplay {
+                session_id,
+                width,
+                height,
+                scale_factor,
+            } => {
+                if let Some(rc) = lookup_session_by_id(session_id)
+                    && let Ok(mut st) = rc.try_borrow_mut()
+                    && let Some(ref mut host) = st.host
+                    && let Ok((nw, nh)) = host.update_session_display_settings(
+                        u32::from(width),
+                        u32::from(height),
+                        scale_factor,
+                    )
+                {
+                    *st.shared.desktop_dims.write() = (nw, nh);
+                    let _ = st.shared.event_tx.send(crate::RdpEvent::Resized {
+                        width: nw,
+                        height: nh,
+                    });
+                }
+            }
+            UiCommand::SetDarkTitlebarAll { dark } => {
+                let all: Vec<Rc<RefCell<SessionWindowState>>> =
+                    with_sta(|sta| sta.sessions.values().cloned().collect()).unwrap_or_default();
+                for rc in all {
+                    if let Ok(mut st) = rc.try_borrow_mut() {
+                        st.dark_titlebar = dark;
+                        let hwnd = st.hwnd;
+                        let bar = st.bar_hwnd;
+                        drop(st);
+                        apply_dark_titlebar(hwnd, dark);
+                        if bar != 0 {
+                            // SAFETY: 重绘悬浮工具栏同步明暗外观。
+                            unsafe {
+                                let _ = InvalidateRect(bar, null(), 0);
+                            }
+                        }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, null(), 0);
+                            }
+                        }
+                    }
+                }
+            }
+            UiCommand::ArrangeWindows { rects } => {
+                for (session_id, rect) in rects {
+                    let Some(rc) = lookup_session_by_id(session_id) else {
+                        continue;
+                    };
+                    let was_full = rc.borrow().fullscreen;
+                    if was_full {
+                        toggle_fullscreen_rc(&rc, false);
+                    }
+                    let hwnd = rc.borrow().hwnd;
+                    if hwnd != 0 {
+                        // SAFETY: 恢复并定位窗口至目标屏幕工作区矩形。
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                0,
+                                rect.left,
+                                rect.top,
+                                rect.width(),
+                                rect.height(),
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                        }
+                    }
+                }
+            }
+            UiCommand::ShowWindowsCmd {
+                session_ids,
+                minimize,
+            } => {
+                let cmd = if minimize { SW_MINIMIZE } else { SW_RESTORE };
+                for session_id in session_ids {
+                    if let Some(rc) = lookup_session_by_id(session_id) {
+                        let hwnd = rc.borrow().hwnd;
+                        if hwnd != 0 {
+                            // SAFETY: 批量最小化或还原原生 RDP 窗口。
+                            unsafe {
+                                let _ = ShowWindow(hwnd, cmd);
+                            }
+                        }
+                    }
+                }
+            }
+            UiCommand::Shutdown => {
+                let ids: Vec<Uuid> =
+                    with_sta(|sta| sta.sessions.keys().copied().collect()).unwrap_or_default();
+                for id in ids {
+                    close_session_window(id);
+                }
+                // SAFETY: 退出专用 STA 消息循环。
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+        }
+    }
+
+    fn open_and_connect_window(
+        config: RdpSessionConfig,
+        connect_host: &str,
+        connect_port: u16,
+        password: &SecretString,
+        dark_titlebar: bool,
+        mut tunnel: Option<LoopbackTunnel>,
+        shared: Arc<MstscaxSessionShared>,
+    ) -> Result<isize, RdpError> {
+        let session_id = config.session_id;
+        // 若同 ID 已有旧窗先清理
+        close_session_window(session_id);
+
+        // SAFETY: 获取模块句柄用于窗口创建与资源加载。
+        let hinst = unsafe { GetModuleHandleW(null()) };
+        let (big_icon, small_icon) = load_app_icons(hinst);
+        let class_name = to_wide_null("OwnCore.RdpHost");
+        let bar_class = to_wide_null("OwnCore.RdpConnBar");
+
+        let title = format!(
+            "OwnCore.RDP - {} ({}:{})",
+            config.display_name, config.host, config.port
+        );
+        let title_w = to_wide_null(&title);
+
+        // 确定初始窗口尺寸与位置（居中于主显示器工作区或采用显式 initial_window_pos）
+        let monitors = enumerate_monitors();
+        let work = monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .or_else(|| monitors.first())
+            .map_or(ScreenRect::new(0, 0, 1920, 1080), |m| m.work_area);
+        let (nc_w, nc_h) = standard_non_client_size();
+        let init_w = if config.options.width == 0 {
+            1280
+        } else {
+            i32::from(config.options.width)
+        };
+        let init_h = if config.options.height == 0 {
+            720
+        } else {
+            i32::from(config.options.height)
+        };
+        let win_w = (init_w + nc_w).clamp(480, work.width().max(480));
+        let win_h = (init_h + nc_h).clamp(320, work.height().max(320));
+        let (win_x, win_y) = if let Some(pos) = config.options.initial_window_pos {
+            (pos.x, pos.y)
+        } else {
+            (
+                work.left + (work.width() - win_w) / 2,
+                work.top + (work.height() - win_h) / 2,
+            )
+        };
+
+        // SAFETY: 创建顶层原生 RDP 宿主窗口。
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title_w.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                win_x,
+                win_y,
+                win_w,
+                win_h,
+                0,
+                0,
+                hinst,
+                null_mut(),
+            )
+        };
+        if hwnd == 0 {
+            if let Some(t) = tunnel.take() {
+                t.close();
+            }
+            return Err(RdpError::Window("创建原生 RDP 顶层宿主窗口失败".to_owned()));
+        }
+
+        // 挂载任务栏与标题栏图标 + Win11 暗黑标题栏 + 系统菜单项
+        if big_icon != 0 {
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, big_icon);
+            }
+        }
+        if small_icon != 0 {
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small_icon);
+            }
+        }
+        apply_dark_titlebar(hwnd, dark_titlebar);
+        install_system_menu_items(hwnd);
+
+        // 创建悬浮可水平拖拽 ConnectionBar 子窗口（初始隐藏）
+        let bar_title = to_wide_null("OwnCore ConnectionBar");
+        // SAFETY: 创建悬浮工具栏子窗口。
+        let bar_hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                bar_class.as_ptr(),
+                bar_title.as_ptr(),
+                WS_CHILD | WS_CLIPSIBLINGS,
+                0,
+                0,
+                480,
+                34,
+                hwnd,
+                0,
+                hinst,
+                null_mut(),
+            )
+        };
+
+        let mut client_rect = WinRect::default();
+        // SAFETY: 读取初始客户区尺寸。
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client_rect);
+        }
+
+        // 构造并配置纯 Rust mstscax ActiveX 宿主
+        let mut host = match MsRdpClientHost::new(hwnd, client_rect) {
+            Ok(h) => h,
+            Err(err) => {
+                if let Some(t) = tunnel.take() {
+                    t.close();
+                }
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(err);
+            }
+        };
+
+        let (eff_w, eff_h) =
+            match host.configure(&config, connect_host, connect_port, password, None) {
+                Ok(dims) => dims,
+                Err(err) => {
+                    host.close();
+                    if let Some(t) = tunnel.take() {
+                        t.close();
+                    }
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return Err(err);
+                }
+            };
+
+        host.set_event_handler(move |ev| {
+            enqueue_rdp_event(session_id, ev);
+        });
+
+        // 发起连接（若 Connect 立即失败则立即清理句柄与隧道）
+        if let Err(err) = host.connect() {
+            host.close();
+            if let Some(t) = tunnel.take() {
+                t.close();
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(err);
+        }
+
+        shared.hwnd.store(hwnd, Ordering::Release);
+        *shared.desktop_dims.write() = (eff_w, eff_h);
+        shared.set_state(RdpSessionState::Connecting);
+
+        let mut win_state = SessionWindowState {
+            session_id,
+            hwnd,
+            bar_hwnd,
+            host: Some(host),
+            tunnel,
+            shared: Arc::clone(&shared),
+            display_name: config.display_name.clone(),
+            target_host: config.host.clone(),
+            target_port: config.port,
+            dark_titlebar,
+            fullscreen: false,
+            restore_rect: WinRect {
+                left: win_x,
+                top: win_y,
+                right: win_x + win_w,
+                bottom: win_y + win_h,
+            },
+            topmost: config.options.window_topmost,
+            dynamic_resolution: config.options.dynamic_resolution,
+            max_reconnect_attempts: config.options.max_reconnect_attempts,
+            bar_visible: false,
+            bar_pinned: false,
+            bar_x: -1,
+            bar_dragging: false,
+            bar_drag_offset_x: 0,
+            bar_leave_since: None,
+            bar_hover_btn: BAR_BTN_NONE,
+            disconnected_overlay: false,
+            status_text: "正在建立安全远程桌面连接...".to_owned(),
+            reconnect_btn_rect: WinRect::default(),
+            close_btn_rect: WinRect::default(),
+            font_regular: 0,
+            font_bold: 0,
+            font_title: 0,
+            intentional_close: false,
+        };
+        win_state.rebuild_fonts();
+        win_state.apply_window_title("");
+
+        let rc = Rc::new(RefCell::new(win_state));
+        with_sta(|sta| {
+            sta.sessions.insert(session_id, Rc::clone(&rc));
+            sta.hwnd_to_session.insert(hwnd, session_id);
+            if bar_hwnd != 0 {
+                sta.bar_to_session.insert(bar_hwnd, session_id);
+            }
+        });
+
+        // 展示窗口并启动工具栏自动跟踪定时器（100ms）
+        // SAFETY: 窗口创建完毕，显示并激活。
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetTimer(hwnd, TIMER_TRACK_BAR, 100, 0);
+        }
+
+        if config.options.window_topmost {
+            set_topmost_rc(&rc, true);
+        }
+        if config.options.fullscreen {
+            toggle_fullscreen_rc(&rc, true);
+        }
+
+        // 尝试缓存一次 IHWindowClass 句柄（连接完成后会再次刷新）
+        if let Some(ih) = find_mstscax_input_hwnd(hwnd) {
+            shared.ih_hwnd.store(ih, Ordering::Release);
+        }
+
+        Ok(hwnd)
+    }
+
+    fn install_system_menu_items(hwnd: isize) {
+        // SAFETY: 为顶层窗口系统菜单插入常用快捷控制项。
+        unsafe {
+            let menu = GetSystemMenu(hwnd, 0);
+            if menu == 0 {
+                return;
+            }
+            let sep = to_wide_null("");
+            let lbl_full = to_wide_null("切换全屏 (&F)");
+            let lbl_bar = to_wide_null("悬浮工具栏 (Ctrl+Alt+Home)");
+            let lbl_smart = to_wide_null("智能缩放 (&Z)");
+            let lbl_top = to_wide_null("窗口置顶 (&T)");
+            let _ = InsertMenuW(menu, 0, MF_SEPARATOR, 0, sep.as_ptr());
+            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_TOGGLE_BAR, lbl_bar.as_ptr());
+            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_TOPMOST, lbl_top.as_ptr());
+            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_SMARTSIZING, lbl_smart.as_ptr());
+            let _ = InsertMenuW(menu, 0, MF_STRING, SYSMENU_FULLSCREEN, lbl_full.as_ptr());
+        }
+    }
+
+    fn close_session_window(session_id: Uuid) {
+        let removed = with_sta(|sta| {
+            let rc = sta.sessions.remove(&session_id)?;
+            let (hwnd, bar) = {
+                let st = rc.borrow();
+                (st.hwnd, st.bar_hwnd)
+            };
+            sta.hwnd_to_session.remove(&hwnd);
+            if bar != 0 {
+                sta.bar_to_session.remove(&bar);
+            }
+            Some((rc, hwnd, Arc::clone(&sta.broadcast)))
+        })
+        .flatten();
+
+        let Some((rc, hwnd, broadcast)) = removed else {
+            return;
+        };
+
+        // 同步注销群控注册态（若当前关闭的是主控窗口则自动停止群控，防止状态悬挂）
+        broadcast.unregister_session(session_id);
+
+        {
+            let mut st = rc.borrow_mut();
+            st.intentional_close = true;
+            if let Some(mut host) = st.host.take() {
+                host.close();
+            }
+            if let Some(tunnel) = st.tunnel.take() {
+                tunnel.close();
+            }
+            st.shared.hwnd.store(0, Ordering::Release);
+            st.shared.ih_hwnd.store(0, Ordering::Release);
+            st.destroy_fonts();
+            if st.shared.state.read().is_active() {
+                st.shared.set_state(RdpSessionState::Disconnected);
+                let _ = st.shared.event_tx.send(crate::RdpEvent::Disconnected {
+                    reason: "用户已关闭原生远程桌面窗口".to_owned(),
+                });
+            }
+        }
+
+        if hwnd != 0 && unsafe { IsWindow(hwnd) } != 0 {
+            // SAFETY: 销毁宿主顶层窗口。
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_TRACK_BAR);
+                let _ = KillTimer(hwnd, TIMER_DYNAMIC_RESIZE);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+
+    fn toggle_fullscreen_rc(rc: &Rc<RefCell<SessionWindowState>>, enable: bool) {
+        let (hwnd, currently_full, restore_rect, topmost, connected) = {
+            let st = rc.borrow();
+            (
+                st.hwnd,
+                st.fullscreen,
+                st.restore_rect,
+                st.topmost,
+                st.host.as_ref().is_some_and(MsRdpClientHost::is_connected),
+            )
+        };
+        if hwnd == 0 || currently_full == enable {
+            return;
+        }
+
+        // 全屏固定切换为 SmartSizing 适应窗口（mstscax ZoomLevel 在全屏下无效）
+        if enable && connected {
+            set_zoom_rc(rc, 0);
+        }
+
+        if enable {
+            let mut cur_rect = WinRect::default();
+            // SAFETY: 保存退出全屏时的还原坐标。
+            unsafe {
+                let _ = GetWindowRect(hwnd, &mut cur_rect);
+            }
+            let (mon, _) = monitor_bounds_for_window(hwnd);
+            {
+                let mut st = rc.borrow_mut();
+                st.restore_rect = cur_rect;
+                st.fullscreen = true;
+                st.shared.fullscreen.store(true, Ordering::Release);
+                let _ = st
+                    .shared
+                    .event_tx
+                    .send(crate::RdpEvent::FullscreenChanged(true));
+            }
+            set_window_style(hwnd, WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN);
+            // SAFETY: 切换无边框全屏并置顶。
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    mon.left,
+                    mon.top,
+                    mon.right - mon.left,
+                    mon.bottom - mon.top,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.bar_x = -1;
+                st.set_bar_visible(true);
+            }
+        } else {
+            {
+                let mut st = rc.borrow_mut();
+                st.fullscreen = false;
+                st.shared.fullscreen.store(false, Ordering::Release);
+                let _ = st
+                    .shared
+                    .event_tx
+                    .send(crate::RdpEvent::FullscreenChanged(false));
+            }
+            set_window_style(hwnd, WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN);
+            let z = if topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            // SAFETY: 恢复标准窗口边框与还原位置。
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    z,
+                    restore_rect.left,
+                    restore_rect.top,
+                    (restore_rect.right - restore_rect.left).max(480),
+                    (restore_rect.bottom - restore_rect.top).max(320),
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                if !st.bar_pinned {
+                    st.set_bar_visible(false);
+                } else {
+                    st.layout_bar();
+                }
+            }
+        }
+
+        sync_activex_rect_and_schedule_resize(rc);
+    }
+
+    fn set_smart_sizing_rc(rc: &Rc<RefCell<SessionWindowState>>, enabled: bool) {
+        if let Ok(mut st) = rc.try_borrow_mut() {
+            if let Some(ref mut host) = st.host
+                && let Err(err) = host.set_smart_sizing(enabled)
+            {
+                warn!(session_id = %st.session_id, error = %err, "切换 SmartSizing 失败");
+                return;
+            }
+            let zoom = if enabled { 0 } else { 100 };
+            st.shared.smart_sizing.store(enabled, Ordering::Release);
+            st.shared.zoom_percent.store(zoom, Ordering::Release);
+            let _ = st.shared.event_tx.send(crate::RdpEvent::ZoomChanged {
+                smart_sizing: enabled,
+                zoom_percent: zoom,
+            });
+            if st.bar_hwnd != 0 {
+                // SAFETY: 刷新工具栏倍率按钮标签。
+                unsafe {
+                    let _ = InvalidateRect(st.bar_hwnd, null(), 0);
+                }
+            }
+        }
+    }
+
+    fn set_zoom_rc(rc: &Rc<RefCell<SessionWindowState>>, zoom_percent: u16) {
+        if !super::is_valid_zoom_level(zoom_percent) {
+            return;
+        }
+        // 选择固定倍率时先退出全屏
+        if zoom_percent != 0 && rc.borrow().fullscreen {
+            toggle_fullscreen_rc(rc, false);
+        }
+        if let Ok(mut st) = rc.try_borrow_mut() {
+            if let Some(ref mut host) = st.host
+                && let Err(err) = host.set_zoom(zoom_percent)
+            {
+                warn!(session_id = %st.session_id, error = %err, "设置画布缩放倍率失败");
+                return;
+            }
+            let smart = zoom_percent == 0;
+            st.shared.smart_sizing.store(smart, Ordering::Release);
+            st.shared
+                .zoom_percent
+                .store(zoom_percent, Ordering::Release);
+            let _ = st.shared.event_tx.send(crate::RdpEvent::ZoomChanged {
+                smart_sizing: smart,
+                zoom_percent,
+            });
+            if st.bar_hwnd != 0 {
+                unsafe {
+                    let _ = InvalidateRect(st.bar_hwnd, null(), 0);
+                }
+            }
+        }
+    }
+
+    fn set_topmost_rc(rc: &Rc<RefCell<SessionWindowState>>, topmost: bool) {
+        let hwnd = {
+            let mut st = rc.borrow_mut();
+            st.topmost = topmost;
+            st.shared.topmost.store(topmost, Ordering::Release);
+            st.hwnd
+        };
+        if hwnd != 0 {
+            let z = if topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            // SAFETY: 更新窗口置顶 Z-order。
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    z,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    fn sync_activex_rect_and_schedule_resize(rc: &Rc<RefCell<SessionWindowState>>) {
+        let (hwnd, dynamic, connected) = {
+            let st = rc.borrow();
+            (
+                st.hwnd,
+                st.dynamic_resolution,
+                st.host.as_ref().is_some_and(MsRdpClientHost::is_connected),
+            )
+        };
+        if hwnd == 0 {
+            return;
+        }
+        let mut client = WinRect::default();
+        // SAFETY: 读取宿主客户区大小同步 ActiveX 控件。
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client);
+        }
+        if let Ok(mut st) = rc.try_borrow_mut() {
+            if let Some(ref mut host) = st.host {
+                host.resize_bounds(client);
+            }
+            if st.bar_visible {
+                st.layout_bar();
+            }
+        }
+        if dynamic && connected {
+            // 300ms 防抖动态分辨率定时器
+            // SAFETY: 重置同 ID 定时器实现防抖。
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_DYNAMIC_RESIZE, 300, 0);
+            }
+        }
+    }
+
+    fn handle_rdp_event(session_id: Uuid, ev: MstscaxEvent) {
+        let Some(rc) = lookup_session_by_id(session_id) else {
+            return;
+        };
+
+        match ev {
+            MstscaxEvent::Connecting => {
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    st.status_text = "正在连接远程桌面...".to_owned();
+                    st.shared.set_state(RdpSessionState::Connecting);
+                }
+            }
+            MstscaxEvent::Connected => {
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    st.status_text = "已建立加密通道，正在登录...".to_owned();
+                    let hwnd = st.hwnd;
+                    if let Some(ih) = find_mstscax_input_hwnd(hwnd) {
+                        st.shared.ih_hwnd.store(ih, Ordering::Release);
+                    }
+                }
+            }
+            MstscaxEvent::LoginComplete => {
+                let (hwnd, want_zoom, dynamic) = {
+                    let mut st = rc.borrow_mut();
+                    st.disconnected_overlay = false;
+                    st.status_text = "已连接".to_owned();
+                    if let Some(ref mut host) = st.host {
+                        host.set_connected(true);
+                        // 登录完成瞬间再次清空控件内残留密码
+                        host.clear_password();
+                    }
+                    let (w, h) = *st.shared.desktop_dims.read();
+                    st.shared.set_state(RdpSessionState::Connected {
+                        width: w,
+                        height: h,
+                    });
+                    if let Some(ih) = find_mstscax_input_hwnd(st.hwnd) {
+                        st.shared.ih_hwnd.store(ih, Ordering::Release);
+                    }
+                    let z = if st.fullscreen {
+                        0
+                    } else {
+                        st.shared.zoom_percent.load(Ordering::Acquire)
+                    };
+                    (st.hwnd, z, st.dynamic_resolution)
+                };
+                set_zoom_rc(&rc, want_zoom);
+                if dynamic && hwnd != 0 {
+                    // 登录后 300ms 防抖同步窗口实际像素分辨率
+                    unsafe {
+                        let _ = SetTimer(hwnd, TIMER_DYNAMIC_RESIZE, 300, 0);
+                    }
+                }
+            }
+            MstscaxEvent::RemoteDesktopSizeChange { width, height } => {
+                if width > 0
+                    && height > 0
+                    && let Ok(st) = rc.try_borrow()
+                {
+                    *st.shared.desktop_dims.write() = (width, height);
+                    st.shared
+                        .set_state(RdpSessionState::Connected { width, height });
+                    let _ = st
+                        .shared
+                        .event_tx
+                        .send(crate::RdpEvent::Resized { width, height });
+                }
+            }
+            MstscaxEvent::RequestGoFullScreen | MstscaxEvent::EnterFullScreenMode => {
+                toggle_fullscreen_rc(&rc, true);
+            }
+            MstscaxEvent::RequestLeaveFullScreen | MstscaxEvent::LeaveFullScreenMode => {
+                toggle_fullscreen_rc(&rc, false);
+            }
+            MstscaxEvent::RequestContainerMinimize => {
+                let hwnd = rc.borrow().hwnd;
+                if hwnd != 0 {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                }
+            }
+            MstscaxEvent::AutoReconnecting { attempt_count, .. } => {
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    let max_a = st.max_reconnect_attempts.max(1);
+                    let cur = attempt_count.clamp(1, i32::from(u8::MAX)) as u8;
+                    st.status_text = format!("连接中断，正在自动重连（第 {cur}/{max_a} 次）...");
+                    st.shared.set_state(RdpSessionState::Reconnecting {
+                        attempt: cur,
+                        max_attempts: max_a,
+                    });
+                }
+            }
+            MstscaxEvent::AutoReconnected => {
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    st.disconnected_overlay = false;
+                    st.status_text = "已自动重新连接".to_owned();
+                    let (w, h) = *st.shared.desktop_dims.read();
+                    st.shared.set_state(RdpSessionState::Connected {
+                        width: w,
+                        height: h,
+                    });
+                }
+            }
+            MstscaxEvent::Disconnected { reason_code } => {
+                stop_broadcast_if_master(session_id, "群控主控会话已断开，已自动停止群控");
+                let was_full = rc.borrow().fullscreen;
+                if was_full {
+                    toggle_fullscreen_rc(&rc, false);
+                }
+                let hwnd = {
+                    let mut st = rc.borrow_mut();
+                    let reason = st
+                        .host
+                        .as_ref()
+                        .and_then(|h| h.error_description(reason_code))
+                        .unwrap_or_else(|| disconnect_reason_message(reason_code));
+                    if let Some(mut host) = st.host.take() {
+                        host.close();
+                    }
+                    if let Some(tunnel) = st.tunnel.take() {
+                        tunnel.close();
+                    }
+                    st.shared.ih_hwnd.store(0, Ordering::Release);
+                    st.set_bar_visible(false);
+                    st.disconnected_overlay = true;
+                    st.status_text = reason.clone();
+                    st.shared.set_state(RdpSessionState::Disconnected);
+                    let _ = st
+                        .shared
+                        .event_tx
+                        .send(crate::RdpEvent::Disconnected { reason });
+                    st.hwnd
+                };
+                if hwnd != 0 {
+                    // SAFETY: 触发重绘显示断线重连提示卡片。
+                    unsafe {
+                        let _ = KillTimer(hwnd, TIMER_DYNAMIC_RESIZE);
+                        let _ = InvalidateRect(hwnd, null(), 1);
+                    }
+                }
+            }
+            MstscaxEvent::FatalError { error_code } => {
+                stop_broadcast_if_master(session_id, "群控主控会话发生致命错误，已自动停止群控");
+                let was_full = rc.borrow().fullscreen;
+                if was_full {
+                    toggle_fullscreen_rc(&rc, false);
+                }
+                let hwnd = {
+                    let mut st = rc.borrow_mut();
+                    let reason = format!("远程桌面发生致命错误（错误码 {error_code}）");
+                    if let Some(mut host) = st.host.take() {
+                        host.close();
+                    }
+                    if let Some(tunnel) = st.tunnel.take() {
+                        tunnel.close();
+                    }
+                    st.shared.ih_hwnd.store(0, Ordering::Release);
+                    st.set_bar_visible(false);
+                    st.disconnected_overlay = true;
+                    st.status_text = reason.clone();
+                    st.shared.set_state(RdpSessionState::Failed {
+                        code: owncore_protocol::ErrorCode::RdpProtocolError,
+                        message: reason.clone(),
+                    });
+                    let _ = st
+                        .shared
+                        .event_tx
+                        .send(crate::RdpEvent::Disconnected { reason });
+                    st.hwnd
+                };
+                if hwnd != 0 {
+                    unsafe {
+                        let _ = KillTimer(hwnd, TIMER_DYNAMIC_RESIZE);
+                        let _ = InvalidateRect(hwnd, null(), 1);
+                    }
+                }
+            }
+            MstscaxEvent::LogonError { error_code } => {
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    st.status_text = format!("远程登录提示（状态码 {error_code}）");
+                }
+            }
+            MstscaxEvent::Warning { .. } => {}
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // GDI 极简现代风格绘制助手（零 Emoji）
+    // ------------------------------------------------------------------------
+
+    fn gdi_fill_rect(hdc: isize, r: WinRect, bgr: u32) {
+        // SAFETY: 创建临时画刷并在 FillRect 后立即释放。
+        unsafe {
+            let brush = CreateSolidBrush(bgr);
+            if brush != 0 {
+                let _ = FillRect(hdc, &r, brush);
+                let _ = DeleteObject(brush);
+            }
+        }
+    }
+
+    fn gdi_round_rect(hdc: isize, r: WinRect, fill_bgr: u32, border_bgr: u32, radius: i32) {
+        // SAFETY: 标准 GDI 圆角矩形绘制，恢复旧对象并销毁临时句柄。
+        unsafe {
+            let brush = CreateSolidBrush(fill_bgr);
+            let pen = CreatePen(0, 1, border_bgr);
+            let old_b = SelectObject(hdc, brush);
+            let old_p = SelectObject(hdc, pen);
+            let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+            let _ = SelectObject(hdc, old_b);
+            let _ = SelectObject(hdc, old_p);
+            let _ = DeleteObject(brush);
+            let _ = DeleteObject(pen);
+        }
+    }
+
+    fn gdi_draw_text(hdc: isize, text: &str, mut r: WinRect, font: isize, bgr: u32, flags: u32) {
+        let wide = to_wide_null(text);
+        // SAFETY: 标准 GDI 文本绘制并还原字体。
+        unsafe {
+            let old_f = if font != 0 {
+                SelectObject(hdc, font)
+            } else {
+                0
+            };
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetTextColor(hdc, bgr);
+            let _ = DrawTextW(hdc, wide.as_ptr(), -1, &mut r, flags | DT_NOPREFIX);
+            if old_f != 0 {
+                let _ = SelectObject(hdc, old_f);
+            }
+        }
+    }
+
+    fn paint_host_window(rc: &Rc<RefCell<SessionWindowState>>, hwnd: isize) {
+        let mut ps = PaintStruct {
+            hdc: 0,
+            f_erase: 0,
+            rc_paint: WinRect::default(),
+            f_restore: 0,
+            f_inc_update: 0,
+            rgb_reserved: [0u8; 32],
+        };
+        // SAFETY: 配对调用 BeginPaint / EndPaint。
+        let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+        if hdc == 0 {
+            return;
+        }
+        let mut client = WinRect::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client);
+        }
+        let w = client.right - client.left;
+        let h = client.bottom - client.top;
+
+        if w > 0
+            && h > 0
+            && let Ok(mut st) = rc.try_borrow_mut()
+        {
+            let (bg, card_bg, border, text_primary, text_muted, accent, btn_bg) =
+                if st.dark_titlebar {
+                    (
+                        0x000B_0909, // #09090B (BGR)
+                        0x0018_1414, // #141418
+                        0x002E_2727, // #27272E
+                        0x00F5_F4F4, // #F4F4F5
+                        0x00AA_A1A1, // #A1A1AA
+                        0x00F6_823B, // #3B82F6 (Accent)
+                        0x0026_2020, // #202026
+                    )
+                } else {
+                    (
+                        0x00FD_FBFB, // #FBFBFD
+                        0x00FF_FFFF, // #FFFFFF
+                        0x00E7_E4E4, // #E4E4E7
+                        0x001B_1818, // #18181B
+                        0x007A_7171, // #71717A
+                        0x00EB_6325, // #2563EB
+                        0x00F6_F4F4, // #F4F4F6
+                    )
+                };
+
+            gdi_fill_rect(hdc, client, bg);
+
+            if st.disconnected_overlay || st.host.is_none() {
+                let card_w = st.px(440).min((w - st.px(32)).max(st.px(240)));
+                let card_h = st.px(210).min((h - st.px(32)).max(st.px(160)));
+                let card = WinRect {
+                    left: (w - card_w) / 2,
+                    top: (h - card_h) / 2,
+                    right: (w + card_w) / 2,
+                    bottom: (h + card_h) / 2,
+                };
+                gdi_round_rect(hdc, card, card_bg, border, st.px(12));
+
+                let title_r = WinRect {
+                    left: card.left + st.px(24),
+                    top: card.top + st.px(24),
+                    right: card.right - st.px(24),
+                    bottom: card.top + st.px(56),
+                };
+                gdi_draw_text(
+                    hdc,
+                    &st.display_name,
+                    title_r,
+                    st.font_title,
+                    text_primary,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+
+                let msg_r = WinRect {
+                    left: card.left + st.px(24),
+                    top: card.top + st.px(64),
+                    right: card.right - st.px(24),
+                    bottom: card.bottom - st.px(72),
+                };
+                gdi_draw_text(
+                    hdc,
+                    &st.status_text,
+                    msg_r,
+                    st.font_regular,
+                    text_muted,
+                    DT_WORDBREAK,
+                );
+
+                let btn_h = st.px(34);
+                let btn_w = st.px(116);
+                let btn_y = card.bottom - st.px(22) - btn_h;
+                let recon_r = WinRect {
+                    left: card.left + st.px(24),
+                    top: btn_y,
+                    right: card.left + st.px(24) + btn_w,
+                    bottom: btn_y + btn_h,
+                };
+                let close_r = WinRect {
+                    left: recon_r.right + st.px(12),
+                    top: btn_y,
+                    right: recon_r.right + st.px(12) + btn_w,
+                    bottom: btn_y + btn_h,
+                };
+                st.reconnect_btn_rect = recon_r;
+                st.close_btn_rect = close_r;
+
+                gdi_round_rect(hdc, recon_r, accent, accent, st.px(8));
+                gdi_draw_text(
+                    hdc,
+                    "重新连接",
+                    recon_r,
+                    st.font_bold,
+                    0x00FF_FFFF,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                );
+
+                gdi_round_rect(hdc, close_r, btn_bg, border, st.px(8));
+                gdi_draw_text(
+                    hdc,
+                    "关闭窗口",
+                    close_r,
+                    st.font_regular,
+                    text_primary,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                );
+            }
+        }
+
+        // SAFETY: 结束绘制。
+        unsafe {
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
+
+    fn paint_connection_bar(rc: &Rc<RefCell<SessionWindowState>>, bar_hwnd: isize) {
+        let mut ps = PaintStruct {
+            hdc: 0,
+            f_erase: 0,
+            rc_paint: WinRect::default(),
+            f_restore: 0,
+            f_inc_update: 0,
+            rgb_reserved: [0u8; 32],
+        };
+        let hdc = unsafe { BeginPaint(bar_hwnd, &mut ps) };
+        if hdc == 0 {
+            return;
+        }
+        let mut r = WinRect::default();
+        unsafe {
+            let _ = GetClientRect(bar_hwnd, &mut r);
+        }
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+
+        if w > 0
+            && h > 0
+            && let Ok(st) = rc.try_borrow()
+        {
+            // 双缓冲内存位图绘制，杜绝拖动闪烁；保存旧位图并在销毁前严格还原防 GDI 泄漏
+            let mem_dc = unsafe { CreateCompatibleDC(hdc) };
+            let bmp = if mem_dc != 0 {
+                unsafe { CreateCompatibleBitmap(hdc, w, h) }
+            } else {
+                0
+            };
+            let (target_dc, old_bmp) = if mem_dc != 0 && bmp != 0 {
+                let prev = unsafe { SelectObject(mem_dc, bmp) };
+                (mem_dc, prev)
+            } else {
+                if bmp != 0 {
+                    unsafe {
+                        let _ = DeleteObject(bmp);
+                    }
+                }
+                if mem_dc != 0 {
+                    unsafe {
+                        let _ = DeleteDC(mem_dc);
+                    }
+                }
+                (hdc, 0)
+            };
+
+            let (bg, border, text_primary, text_muted, btn_bg, btn_hover, danger_hover) =
+                if st.dark_titlebar {
+                    (
+                        0x001C_1818, // #18181C
+                        0x0036_2E2E, // #2E2E36
+                        0x00F5_F4F4, // #F4F4F5
+                        0x00AA_A1A1, // #A1A1AA
+                        0x0024_1F1F, // #1F1F24
+                        0x0033_2B2B, // #2B2B33
+                        0x0048_1DE1, // #E11D48
+                    )
+                } else {
+                    (
+                        0x00FF_FFFF, // #FFFFFF
+                        0x00E4_E0E0, // #E0E0E4
+                        0x001B_1818, // #18181B
+                        0x007A_7171, // #71717A
+                        0x00F6_F4F4, // #F4F4F6
+                        0x00EC_E8E8, // #E8E8EC
+                        0x0048_1DE1, // #E11D48
+                    )
+                };
+
+            gdi_fill_rect(target_dc, r, bg);
+            gdi_round_rect(target_dc, r, bg, border, st.px(8));
+
+            let btns = st.bar_button_rects(w, h);
+            let title_right = btns[0].1.left - st.px(6);
+            if title_right > st.px(24) {
+                let title_rect = WinRect {
+                    left: st.px(12),
+                    top: 0,
+                    right: title_right,
+                    bottom: h,
+                };
+                gdi_draw_text(
+                    target_dc,
+                    &st.display_name,
+                    title_rect,
+                    st.font_bold,
+                    text_primary,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+            }
+
+            for (btn_id, br, label) in btns {
+                let hovered = st.bar_hover_btn == btn_id;
+                let (fill_c, txt_c) = if btn_id == BAR_BTN_DISCONNECT && hovered {
+                    (danger_hover, 0x00FF_FFFF)
+                } else if hovered {
+                    (btn_hover, text_primary)
+                } else {
+                    (btn_bg, text_muted)
+                };
+                gdi_round_rect(target_dc, br, fill_c, border, st.px(6));
+                gdi_draw_text(
+                    target_dc,
+                    label,
+                    br,
+                    st.font_regular,
+                    txt_c,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                );
+            }
+
+            if target_dc == mem_dc && mem_dc != 0 && bmp != 0 {
+                unsafe {
+                    let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                    if old_bmp != 0 {
+                        let _ = SelectObject(mem_dc, old_bmp);
+                    }
+                    let _ = DeleteObject(bmp);
+                    let _ = DeleteDC(mem_dc);
+                }
+            }
+        }
+
+        unsafe {
+            let _ = EndPaint(bar_hwnd, &ps);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Win32 窗口过程（Ctrl / Host / ConnectionBar）
+    // ------------------------------------------------------------------------
+
+    unsafe extern "system" fn ctrl_wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
+            WM_APP_CMD => drain_commands(),
+            WM_APP_RDP_EVENT => drain_rdp_events(),
+            _ => {}
+        }));
+        // SAFETY: 默认消息处理。
+        unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+    }
+
+    unsafe extern "system" fn host_wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        let handled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<isize> {
+                let rc = lookup_session_by_hwnd(hwnd)?;
+                match msg {
+                    WM_SETFOCUS => {
+                        if let Ok(st) = rc.try_borrow()
+                            && let Some(ref host) = st.host
+                        {
+                            host.focus_inner_window();
+                        }
+                        Some(0)
+                    }
+                    WM_ACTIVATE => {
+                        let is_active = (w_param & 0xFFFF) != WA_INACTIVE;
+                        let is_full = rc.borrow().fullscreen;
+                        if is_full {
+                            let z = if is_active {
+                                HWND_TOPMOST
+                            } else {
+                                HWND_NOTOPMOST
+                            };
+                            unsafe {
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    z,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        None
+                    }
+                    WM_SIZE => {
+                        if w_param != SIZE_MINIMIZED {
+                            sync_activex_rect_and_schedule_resize(&rc);
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, null(), 0);
+                            }
+                        }
+                        Some(0)
+                    }
+                    WM_GETMINMAXINFO => {
+                        if l_param != 0
+                            && let Ok(st) = rc.try_borrow()
+                            && !st.fullscreen
+                        {
+                            // SAFETY: `l_param` 指向系统 `MINMAXINFO`。
+                            let info = unsafe { &mut *(l_param as *mut MinMaxInfo) };
+                            info.pt_min_track_size.x = st.px(160);
+                            info.pt_min_track_size.y = st.px(100);
+                        }
+                        Some(0)
+                    }
+                    WM_DPICHANGED => {
+                        if let Ok(mut st) = rc.try_borrow_mut() {
+                            st.rebuild_fonts();
+                        }
+                        if l_param != 0 {
+                            // SAFETY: `l_param` 指向建议新窗口矩形。
+                            let suggested = unsafe { *(l_param as *const WinRect) };
+                            unsafe {
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    0,
+                                    suggested.left,
+                                    suggested.top,
+                                    suggested.right - suggested.left,
+                                    suggested.bottom - suggested.top,
+                                    SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        sync_activex_rect_and_schedule_resize(&rc);
+                        Some(0)
+                    }
+                    WM_TIMER => {
+                        if w_param == TIMER_DYNAMIC_RESIZE {
+                            unsafe {
+                                let _ = KillTimer(hwnd, TIMER_DYNAMIC_RESIZE);
+                            }
+                            let mut client = WinRect::default();
+                            unsafe {
+                                let _ = GetClientRect(hwnd, &mut client);
+                            }
+                            let w = (client.right - client.left).max(0) as u32;
+                            let h = (client.bottom - client.top).max(0) as u32;
+                            if w >= 800
+                                && h >= 600
+                                && let Ok(mut st) = rc.try_borrow_mut()
+                                && st.dynamic_resolution
+                                && let Some(ref mut host) = st.host
+                                && host.is_connected()
+                                && let Ok((nw, nh)) =
+                                    host.update_session_display_settings(w, h, None)
+                            {
+                                *st.shared.desktop_dims.write() = (nw, nh);
+                                let _ = st.shared.event_tx.send(crate::RdpEvent::Resized {
+                                    width: nw,
+                                    height: nh,
+                                });
+                            }
+                        } else if w_param == TIMER_TRACK_BAR {
+                            track_connection_bar(&rc);
+                        }
+                        Some(0)
+                    }
+                    WM_SYSCOMMAND => {
+                        let cmd = w_param & 0xFFF0;
+                        match cmd {
+                            SYSMENU_FULLSCREEN => {
+                                let next = !rc.borrow().fullscreen;
+                                toggle_fullscreen_rc(&rc, next);
+                                Some(0)
+                            }
+                            SYSMENU_SMARTSIZING => {
+                                let next = !rc.borrow().shared.smart_sizing.load(Ordering::Acquire);
+                                set_smart_sizing_rc(&rc, next);
+                                Some(0)
+                            }
+                            SYSMENU_TOPMOST => {
+                                let next = !rc.borrow().topmost;
+                                set_topmost_rc(&rc, next);
+                                Some(0)
+                            }
+                            SYSMENU_TOGGLE_BAR => {
+                                if let Ok(mut st) = rc.try_borrow_mut() {
+                                    let next = !st.bar_visible;
+                                    st.set_bar_visible(next);
+                                }
+                                Some(0)
+                            }
+                            _ => None,
+                        }
+                    }
+                    WM_LBUTTONUP => {
+                        let (x, y) = unpack_point_lparam(l_param);
+                        let action = {
+                            let st = rc.borrow();
+                            if st.disconnected_overlay || st.host.is_none() {
+                                let r1 = st.reconnect_btn_rect;
+                                let r2 = st.close_btn_rect;
+                                if x >= r1.left && x < r1.right && y >= r1.top && y < r1.bottom {
+                                    1
+                                } else if x >= r2.left
+                                    && x < r2.right
+                                    && y >= r2.top
+                                    && y < r2.bottom
+                                {
+                                    2
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            }
+                        };
+                        if action == 1 {
+                            let st = rc.borrow();
+                            let _ = st.shared.event_tx.send(crate::RdpEvent::ReconnectRequested);
+                        } else if action == 2 {
+                            let id = rc.borrow().session_id;
+                            close_session_window(id);
+                        }
+                        Some(0)
+                    }
+                    WM_ERASEBKGND => Some(1),
+                    WM_PAINT => {
+                        paint_host_window(&rc, hwnd);
+                        Some(0)
+                    }
+                    WM_CLOSE => {
+                        let id = rc.borrow().session_id;
+                        close_session_window(id);
+                        Some(0)
+                    }
+                    WM_DESTROY => {
+                        if let Ok(mut st) = rc.try_borrow_mut() {
+                            if let Some(mut host) = st.host.take() {
+                                host.close();
+                            }
+                            if let Some(tunnel) = st.tunnel.take() {
+                                tunnel.close();
+                            }
+                            st.shared.hwnd.store(0, Ordering::Release);
+                            st.shared.ih_hwnd.store(0, Ordering::Release);
+                            st.destroy_fonts();
+                        }
+                        Some(0)
+                    }
+                    _ => None,
+                }
+            }))
+            .ok()
+            .flatten();
+
+        if let Some(res) = handled {
+            res
+        } else {
+            // SAFETY: 未拦截消息交给系统默认窗口过程。
+            unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+        }
+    }
+
+    unsafe extern "system" fn bar_wnd_proc(
+        bar_hwnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        let handled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<isize> {
+                let rc = lookup_session_by_bar(bar_hwnd)?;
+                match msg {
+                    WM_ERASEBKGND => Some(1),
+                    WM_PAINT => {
+                        paint_connection_bar(&rc, bar_hwnd);
+                        Some(0)
+                    }
+                    WM_LBUTTONDOWN => {
+                        let (x, y) = unpack_point_lparam(l_param);
+                        let btn = rc.borrow().hit_test_bar(x, y);
+                        if btn == BAR_BTN_NONE {
+                            let mut pt = WinPoint::default();
+                            unsafe {
+                                let _ = GetCursorPos(&mut pt);
+                                let _ = SetCapture(bar_hwnd);
+                            }
+                            if let Ok(mut st) = rc.try_borrow_mut() {
+                                st.bar_dragging = true;
+                                st.bar_drag_offset_x = st.bar_x - pt.x;
+                            }
+                        }
+                        Some(0)
+                    }
+                    WM_MOUSEMOVE => {
+                        let (x, y) = unpack_point_lparam(l_param);
+                        let dragging = rc.borrow().bar_dragging;
+                        if dragging {
+                            let mut pt = WinPoint::default();
+                            unsafe {
+                                let _ = GetCursorPos(&mut pt);
+                            }
+                            if let Ok(mut st) = rc.try_borrow_mut() {
+                                st.bar_x = st.bar_drag_offset_x + pt.x;
+                                st.layout_bar();
+                            }
+                        } else {
+                            let btn = rc.borrow().hit_test_bar(x, y);
+                            if let Ok(mut st) = rc.try_borrow_mut()
+                                && st.bar_hover_btn != btn
+                            {
+                                st.bar_hover_btn = btn;
+                                unsafe {
+                                    let _ = InvalidateRect(bar_hwnd, null(), 0);
+                                }
+                            }
+                        }
+                        Some(0)
+                    }
+                    WM_LBUTTONUP => {
+                        let was_dragging = {
+                            let mut st = rc.borrow_mut();
+                            let d = st.bar_dragging;
+                            st.bar_dragging = false;
+                            d
+                        };
+                        if was_dragging {
+                            unsafe {
+                                let _ = ReleaseCapture();
+                            }
+                            return Some(0);
+                        }
+                        let (x, y) = unpack_point_lparam(l_param);
+                        let btn = rc.borrow().hit_test_bar(x, y);
+                        match btn {
+                            BAR_BTN_PIN => {
+                                if let Ok(mut st) = rc.try_borrow_mut() {
+                                    st.bar_pinned = !st.bar_pinned;
+                                    st.bar_leave_since = None;
+                                    unsafe {
+                                        let _ = InvalidateRect(bar_hwnd, null(), 0);
+                                    }
+                                }
+                            }
+                            BAR_BTN_ZOOM => {
+                                let cur = rc.borrow().shared.zoom_percent.load(Ordering::Acquire);
+                                let pos = ALLOWED_ZOOM_LEVELS
+                                    .iter()
+                                    .position(|&z| z == cur)
+                                    .unwrap_or(0);
+                                let next =
+                                    ALLOWED_ZOOM_LEVELS[(pos + 1) % ALLOWED_ZOOM_LEVELS.len()];
+                                set_zoom_rc(&rc, next);
+                            }
+                            BAR_BTN_FULLSCREEN => {
+                                let next = !rc.borrow().fullscreen;
+                                toggle_fullscreen_rc(&rc, next);
+                            }
+                            BAR_BTN_MINIMIZE => {
+                                let hwnd = rc.borrow().hwnd;
+                                if hwnd != 0 {
+                                    unsafe {
+                                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                                    }
+                                }
+                            }
+                            BAR_BTN_DISCONNECT => {
+                                let id = rc.borrow().session_id;
+                                close_session_window(id);
+                            }
+                            _ => {}
+                        }
+                        Some(0)
+                    }
+                    WM_LBUTTONDBLCLK => {
+                        let (x, y) = unpack_point_lparam(l_param);
+                        if rc.borrow().hit_test_bar(x, y) == BAR_BTN_NONE {
+                            let next = !rc.borrow().fullscreen;
+                            toggle_fullscreen_rc(&rc, next);
+                        }
+                        Some(0)
+                    }
+                    _ => None,
+                }
+            }))
+            .ok()
+            .flatten();
+
+        if let Some(res) = handled {
+            res
+        } else {
+            unsafe { DefWindowProcW(bar_hwnd, msg, w_param, l_param) }
+        }
+    }
+
+    fn track_connection_bar(rc: &Rc<RefCell<SessionWindowState>>) {
+        let Ok(mut st) = rc.try_borrow_mut() else {
+            return;
+        };
+        if !st.fullscreen || st.host.is_none() || st.bar_dragging {
+            return;
+        }
+        let hwnd = st.hwnd;
+        if hwnd == 0 || unsafe { IsIconic(hwnd) } != 0 {
+            return;
+        }
+        if unsafe { GetForegroundWindow() } != hwnd {
+            if st.bar_visible && !st.bar_pinned {
+                st.set_bar_visible(false);
+            }
+            return;
+        }
+        let mut pt = WinPoint::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(hwnd, &mut pt);
+        }
+        let mut client = WinRect::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client);
+        }
+        if pt.x >= 0 && pt.x < client.right && pt.y >= 0 && pt.y <= st.px(5) {
+            st.set_bar_visible(true);
+            return;
+        }
+        if !st.bar_visible || st.bar_pinned {
+            return;
+        }
+        let mut bar_r = WinRect::default();
+        unsafe {
+            let _ = GetWindowRect(st.bar_hwnd, &mut bar_r);
+        }
+        let mut bar_tl = WinPoint {
+            x: bar_r.left,
+            y: bar_r.top,
+        };
+        unsafe {
+            let _ = ScreenToClient(hwnd, &mut bar_tl);
+        }
+        let bw = bar_r.right - bar_r.left;
+        let bh = bar_r.bottom - bar_r.top;
+        let over = pt.x >= bar_tl.x
+            && pt.x < bar_tl.x + bw
+            && pt.y >= 0
+            && pt.y < (bar_tl.y + bh + st.px(8));
+        if over {
+            st.bar_leave_since = None;
+            return;
+        }
+        let now = Instant::now();
+        match st.bar_leave_since {
+            None => st.bar_leave_since = Some(now),
+            Some(since) if now.duration_since(since) >= Duration::from_millis(900) => {
+                st.set_bar_visible(false);
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // STA 消息泵：Ctrl+Alt+Home 工具栏、Ctrl+Alt+Pause 急停、原生群控主->从转发
+    // ------------------------------------------------------------------------
+
+    fn stop_broadcast_if_master(session_id: Uuid, reason: &str) {
+        let Some(broadcast) = with_sta(|sta| Arc::clone(&sta.broadcast)) else {
+            return;
+        };
+        let bstate = broadcast.state();
+        if !bstate.active || bstate.master_session_id != Some(session_id) {
+            return;
+        }
+        let affected = broadcast.trigger_emergency_stop_sync(reason);
+        for id in affected {
+            if let Some(rc) = lookup_session_by_id(id) {
+                let (host_hwnd, dims) = {
+                    let st = rc.borrow();
+                    st.apply_window_title("");
+                    (st.hwnd, *st.shared.desktop_dims.read())
+                };
+                if id != session_id
+                    && host_hwnd != 0
+                    && let Some(ih) = find_mstscax_input_hwnd(host_hwnd)
+                {
+                    let _ = dispatch_input_to_hwnd(ih, &RdpInputEvent::ReleaseAllModifiers, dims);
+                }
+            }
+        }
+    }
+
+    fn key_down(vk: i32) -> bool {
+        // SAFETY: 读取当前线程同步键盘状态。
+        (unsafe { GetKeyState(vk) } as u16 & 0x8000) != 0
+    }
+
+    fn translate_win32_msg_to_rdp_input(msg: &WinMsg) -> Option<RdpInputEvent> {
+        match msg.message {
+            WM_MOUSEMOVE => {
+                let (x, y) = unpack_point_lparam(msg.l_param);
+                Some(RdpInputEvent::MouseMove {
+                    x: x.clamp(0, i32::from(u16::MAX)) as u16,
+                    y: y.clamp(0, i32::from(u16::MAX)) as u16,
+                })
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP => {
+                let (x, y) = unpack_point_lparam(msg.l_param);
+                Some(RdpInputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK),
+                    x: x.clamp(0, i32::from(u16::MAX)) as u16,
+                    y: y.clamp(0, i32::from(u16::MAX)) as u16,
+                })
+            }
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP => {
+                let (x, y) = unpack_point_lparam(msg.l_param);
+                Some(RdpInputEvent::MouseButton {
+                    button: MouseButton::Right,
+                    pressed: matches!(msg.message, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK),
+                    x: x.clamp(0, i32::from(u16::MAX)) as u16,
+                    y: y.clamp(0, i32::from(u16::MAX)) as u16,
+                })
+            }
+            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_MBUTTONUP => {
+                let (x, y) = unpack_point_lparam(msg.l_param);
+                Some(RdpInputEvent::MouseButton {
+                    button: MouseButton::Middle,
+                    pressed: matches!(msg.message, WM_MBUTTONDOWN | WM_MBUTTONDBLCLK),
+                    x: x.clamp(0, i32::from(u16::MAX)) as u16,
+                    y: y.clamp(0, i32::from(u16::MAX)) as u16,
+                })
+            }
+            WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP => {
+                let (x, y) = unpack_point_lparam(msg.l_param);
+                let xbtn = (msg.w_param >> 16) & 0xFFFF;
+                let button = if xbtn == 2 {
+                    MouseButton::X2
+                } else {
+                    MouseButton::X1
+                };
+                Some(RdpInputEvent::MouseButton {
+                    button,
+                    pressed: matches!(msg.message, WM_XBUTTONDOWN | WM_XBUTTONDBLCLK),
+                    x: x.clamp(0, i32::from(u16::MAX)) as u16,
+                    y: y.clamp(0, i32::from(u16::MAX)) as u16,
+                })
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let (sx, sy) = unpack_point_lparam(msg.l_param);
+                let mut pt = WinPoint { x: sx, y: sy };
+                // SAFETY: 将滚轮屏幕坐标转换为客户区坐标，便于异构分辨率比例映射。
+                unsafe {
+                    let _ = ScreenToClient(msg.hwnd, &mut pt);
+                }
+                let delta = ((msg.w_param >> 16) & 0xFFFF) as u16 as i16;
+                Some(RdpInputEvent::MouseWheel {
+                    horizontal: msg.message == WM_MOUSEHWHEEL,
+                    delta,
+                    x: pt.x.clamp(0, i32::from(u16::MAX)) as u16,
+                    y: pt.y.clamp(0, i32::from(u16::MAX)) as u16,
+                })
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                let (code, extended) = unpack_key_lparam(msg.l_param);
+                let pressed = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                Some(RdpInputEvent::KeyScancode {
+                    scancode: code,
+                    extended,
+                    pressed,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn maybe_forward_master_input(msg: &WinMsg) -> bool {
+        let broadcast = match with_sta(|sta| Arc::clone(&sta.broadcast)) {
+            Some(b) => b,
+            None => return false,
+        };
+        let bstate = broadcast.state();
+        if !bstate.active {
+            return false;
+        }
+
+        // 1. 最高优先级拦截 Ctrl+Alt+Pause 全局紧急熔断
+        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && is_vk_emergency_stop(msg.w_param as u32, key_down(VK_CONTROL), key_down(VK_MENU))
+        {
+            let affected =
+                broadcast.trigger_emergency_stop_sync("原生窗口检测到 Ctrl+Alt+Pause 全局紧急熔断");
+            for id in affected {
+                if let Some(rc) = lookup_session_by_id(id) {
+                    let host_hwnd = rc.borrow().hwnd;
+                    let dims = *rc.borrow().shared.desktop_dims.read();
+                    rc.borrow().apply_window_title("");
+                    if let Some(ih) = find_mstscax_input_hwnd(host_hwnd) {
+                        let _ =
+                            dispatch_input_to_hwnd(ih, &RdpInputEvent::ReleaseAllModifiers, dims);
+                    }
+                }
+            }
+            return true;
+        }
+
+        // 2. 判定消息是否投向主控会话的 IHWindowClass
+        let Some(master_id) = bstate.master_session_id else {
+            return false;
+        };
+        let Some(master_rc) = lookup_session_by_id(master_id) else {
+            return false;
+        };
+        let mut master_ih = master_rc.borrow().shared.ih_hwnd.load(Ordering::Acquire);
+        if master_ih == 0 || unsafe { IsWindow(master_ih) } == 0 {
+            let host_hwnd = master_rc.borrow().hwnd;
+            if let Some(found) = find_mstscax_input_hwnd(host_hwnd) {
+                master_rc
+                    .borrow()
+                    .shared
+                    .ih_hwnd
+                    .store(found, Ordering::Release);
+                master_ih = found;
+            }
+        }
+        if master_ih == 0 || msg.hwnd != master_ih {
+            return false;
+        }
+
+        // 3. 将主控原生键鼠消息映射并转发至所有未静默受控原生窗口（主控自身照常放行）
+        let Some(event) = translate_win32_msg_to_rdp_input(msg) else {
+            return false;
+        };
+        let master_dims = get_hwnd_client_dimensions(master_ih);
+        let planned = broadcast.plan_slave_events_sync(master_dims, &event);
+        for (slave_id, mapped_ev) in planned {
+            if let Some(slave_rc) = lookup_session_by_id(slave_id) {
+                let mut slave_ih = slave_rc.borrow().shared.ih_hwnd.load(Ordering::Acquire);
+                let host_hwnd = slave_rc.borrow().hwnd;
+                if (slave_ih == 0 || unsafe { IsWindow(slave_ih) } == 0)
+                    && let Some(found) = find_mstscax_input_hwnd(host_hwnd)
+                {
+                    slave_rc
+                        .borrow()
+                        .shared
+                        .ih_hwnd
+                        .store(found, Ordering::Release);
+                    slave_ih = found;
+                }
+                if slave_ih != 0 {
+                    let fallback = *slave_rc.borrow().shared.desktop_dims.read();
+                    let _ = dispatch_input_to_hwnd(slave_ih, &mapped_ev, fallback);
+                }
+            }
+        }
+        false
+    }
+
+    fn find_owner_session_for_msg_hwnd(hwnd: isize) -> Option<Rc<RefCell<SessionWindowState>>> {
+        if let Some(rc) = lookup_session_by_hwnd(hwnd) {
+            return Some(rc);
+        }
+        if let Some(rc) = lookup_session_by_bar(hwnd) {
+            return Some(rc);
+        }
+        // 检查是否为某宿主窗口的 ActiveX 子窗口（通过 GetForegroundWindow 匹配活跃宿主）
+        let fg = unsafe { GetForegroundWindow() };
+        lookup_session_by_hwnd(fg)
+    }
+
+    // ------------------------------------------------------------------------
+    // STA 运行时句柄（线程安全发送命令）
+    // ------------------------------------------------------------------------
+
+    pub struct UiThreadHandle {
+        ctrl_hwnd: Arc<AtomicIsize>,
+        cmd_queue: Arc<Mutex<VecDeque<UiCommand>>>,
+        join: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl UiThreadHandle {
+        pub fn start(broadcast: Arc<BroadcastController>) -> Result<Self, RdpError> {
+            let cmd_queue = Arc::new(Mutex::new(VecDeque::new()));
+            let ctrl_hwnd = Arc::new(AtomicIsize::new(0));
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<isize, String>>();
+
+            let q_bg = Arc::clone(&cmd_queue);
+            let ctrl_bg = Arc::clone(&ctrl_hwnd);
+
+            let join = std::thread::Builder::new()
+                .name("owncore-rdp-sta-ui".to_owned())
+                .spawn(move || {
+                    run_sta_thread(broadcast, q_bg, ctrl_bg, ready_tx);
+                })
+                .map_err(|e| RdpError::Window(format!("启动原生 RDP STA 线程失败: {e}")))?;
+
+            let hwnd = ready_rx
+                .recv()
+                .map_err(|_| {
+                    RdpError::Window("原生 RDP STA 线程在初始化完成前意外退出".to_owned())
+                })?
+                .map_err(RdpError::Window)?;
+
+            ctrl_hwnd.store(hwnd, Ordering::Release);
+
+            Ok(Self {
+                ctrl_hwnd,
+                cmd_queue,
+                join: Mutex::new(Some(join)),
+            })
+        }
+
+        pub fn post(&self, cmd: UiCommand) -> Result<(), RdpError> {
+            let ctrl = self.ctrl_hwnd.load(Ordering::Acquire);
+            if ctrl == 0 {
+                return Err(RdpError::Window(
+                    "原生 RDP STA 线程尚未就绪或已关闭".to_owned(),
+                ));
+            }
+            self.cmd_queue.lock().push_back(cmd);
+            // SAFETY: 异步唤醒 STA 线程命令循环。
+            let ok = unsafe { PostMessageW(ctrl, WM_APP_CMD, 0, 0) };
+            if ok == 0 {
+                return Err(RdpError::Window(
+                    "向原生 RDP STA 线程投递指令失败".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+
+        pub fn shutdown(&self) {
+            let _ = self.post(UiCommand::Shutdown);
+            if let Some(handle) = self.join.lock().take() {
+                let _ = handle.join();
+            }
+            self.ctrl_hwnd.store(0, Ordering::Release);
+        }
+    }
+
+    impl Drop for UiThreadHandle {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    fn run_sta_thread(
+        broadcast: Arc<BroadcastController>,
+        cmd_queue: Arc<Mutex<VecDeque<UiCommand>>>,
+        ctrl_hwnd_atomic: Arc<AtomicIsize>,
+        ready_tx: std::sync::mpsc::Sender<Result<isize, String>>,
+    ) {
+        // SAFETY: 专用 UI 线程初始化 STA OLE 公寓与 PerMonitorV2 DPI 感知。
+        let hr = unsafe { OleInitialize(null_mut()) };
+        if hr < 0 {
+            let _ = ready_tx.send(Err(format!(
+                "OleInitialize 失败（HRESULT 0x{:08X}）",
+                hr as u32
+            )));
+            return;
+        }
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+
+        struct OleDropGuard;
+        impl Drop for OleDropGuard {
+            fn drop(&mut self) {
+                unsafe { OleUninitialize() };
+            }
+        }
+        let _ole_guard = OleDropGuard;
+
+        let hinst = unsafe { GetModuleHandleW(null()) };
+        let (big_icon, small_icon) = load_app_icons(hinst);
+        let arrow = unsafe { LoadCursorW(0, IDC_ARROW as *const u16) };
+
+        for (name, style, proc_fn) in [
+            (
+                "OwnCore.RdpCtrl",
+                0u32,
+                ctrl_wnd_proc as unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+            ),
+            (
+                "OwnCore.RdpHost",
+                CS_DBLCLKS,
+                host_wnd_proc as unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+            ),
+            (
+                "OwnCore.RdpConnBar",
+                CS_DBLCLKS,
+                bar_wnd_proc as unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+            ),
+        ] {
+            let wide = to_wide_null(name);
+            let wc = WndClassExW {
+                cb_size: size_of::<WndClassExW>() as u32,
+                style,
+                lpfn_wnd_proc: proc_fn,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinst,
+                h_icon: big_icon,
+                h_cursor: arrow,
+                hbr_background: 0,
+                lpsz_menu_name: null(),
+                lpsz_class_name: wide.as_ptr(),
+                h_icon_sm: small_icon,
+            };
+            unsafe {
+                let _ = RegisterClassExW(&wc);
+            }
+        }
+
+        let ctrl_cls = to_wide_null("OwnCore.RdpCtrl");
+        let ctrl_title = to_wide_null("OwnCore RDP Controller");
+        let ctrl_hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                ctrl_cls.as_ptr(),
+                ctrl_title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                hinst,
+                null_mut(),
+            )
+        };
+        if ctrl_hwnd == 0 {
+            let _ = ready_tx.send(Err("创建 STA 控制器消息窗口失败".to_owned()));
+            return;
+        }
+
+        ctrl_hwnd_atomic.store(ctrl_hwnd, Ordering::Release);
+        STA_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(StaState {
+                ctrl_hwnd,
+                broadcast,
+                cmd_queue,
+                rdp_events: RefCell::new(VecDeque::new()),
+                sessions: HashMap::new(),
+                hwnd_to_session: HashMap::new(),
+                bar_to_session: HashMap::new(),
+            });
+        });
+
+        let _ = ready_tx.send(Ok(ctrl_hwnd));
+
+        // 专用 STA 消息泵
+        let mut msg = WinMsg::default();
+        loop {
+            // SAFETY: 标准 Win32 消息拉取循环。
+            let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+            if ret <= 0 {
+                break;
+            }
+
+            // 1. Ctrl+Alt+Home 唤出或隐藏当前活跃会话的悬浮 ConnectionBar
+            if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && msg.w_param == VK_HOME
+                && key_down(VK_CONTROL)
+                && key_down(VK_MENU)
+                && let Some(rc) = find_owner_session_for_msg_hwnd(msg.hwnd)
+                && let Ok(mut st) = rc.try_borrow_mut()
+            {
+                let next = !st.bar_visible;
+                st.set_bar_visible(next);
+                continue;
+            }
+
+            // 2. Ctrl+Alt+Pause 熔断 + 群控主控窗口原生输入实时广播
+            if maybe_forward_master_input(&msg) {
+                continue;
+            }
+
+            // 3. 非工具栏消息交由 ActiveX TranslateAccelerator 处理快捷键
+            let is_bar_msg = lookup_session_by_bar(msg.hwnd).is_some();
+            if !is_bar_msg
+                && let Some(rc) = find_owner_session_for_msg_hwnd(msg.hwnd)
+                && let Ok(st) = rc.try_borrow()
+                && let Some(ref host) = st.host
+                && host.translate_accelerator(&msg)
+            {
+                continue;
+            }
+
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+
+        // 退出清理
+        let remaining_ids: Vec<Uuid> =
+            with_sta(|sta| sta.sessions.keys().copied().collect()).unwrap_or_default();
+        for id in remaining_ids {
+            close_session_window(id);
+        }
+        unsafe {
+            let _ = DestroyWindow(ctrl_hwnd);
+        }
+        ctrl_hwnd_atomic.store(0, Ordering::Release);
+        STA_STATE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::input::pack_point_lparam;
+
+        #[test]
+        fn translate_win32_double_clicks_to_mouse_button_down_events() {
+            let lp = pack_point_lparam(320, 240);
+            let cases = [
+                (WM_LBUTTONDBLCLK, 0usize, MouseButton::Left),
+                (WM_RBUTTONDBLCLK, 0usize, MouseButton::Right),
+                (WM_MBUTTONDBLCLK, 0usize, MouseButton::Middle),
+                (WM_XBUTTONDBLCLK, 1usize << 16, MouseButton::X1),
+                (WM_XBUTTONDBLCLK, 2usize << 16, MouseButton::X2),
+            ];
+            for (msg_id, wp, expected_btn) in cases {
+                let msg = WinMsg {
+                    hwnd: 0,
+                    message: msg_id,
+                    w_param: wp,
+                    l_param: lp,
+                    time: 0,
+                    pt: WinPoint::default(),
+                };
+                assert_eq!(
+                    translate_win32_msg_to_rdp_input(&msg),
+                    Some(RdpInputEvent::MouseButton {
+                        button: expected_btn,
+                        pressed: true,
+                        x: 320,
+                        y: 240,
+                    })
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win32_host::enumerate_monitors;
+
+#[cfg(not(windows))]
+/// 非 Windows 平台占位显示器列举。
+#[must_use]
+pub fn enumerate_monitors() -> Vec<DisplayMonitorInfo> {
+    Vec::new()
+}
+
+// ============================================================================
+// MstscaxBackend（实现 RdpBackend Trait）与 NativeSessionManager
+// ============================================================================
+
+/// 单会话 Windows 原生 `mstscax.dll` 后端（实现 [`RdpBackend`] Trait，线程安全）。
+pub struct MstscaxBackend {
+    dialer: ProxyDialer,
+    #[cfg(windows)]
+    ui: Arc<win32_host::UiThreadHandle>,
+    shared: RwLock<Arc<MstscaxSessionShared>>,
+}
+
+impl std::fmt::Debug for MstscaxBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MstscaxBackend")
+            .field("backend_name", &"mstscax")
+            .field("state", &self.state())
+            .field("hwnd", &self.native_hwnd())
+            .finish()
+    }
+}
+
+impl MstscaxBackend {
+    #[cfg(windows)]
+    fn with_ui(
+        dialer: ProxyDialer,
+        ui: Arc<win32_host::UiThreadHandle>,
+        config: &RdpSessionConfig,
+    ) -> Self {
+        Self {
+            dialer,
+            ui,
+            shared: RwLock::new(MstscaxSessionShared::new(config)),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn with_config(dialer: ProxyDialer, config: &RdpSessionConfig) -> Self {
+        Self {
+            dialer,
+            shared: RwLock::new(MstscaxSessionShared::new(config)),
+        }
+    }
+
+    fn current_shared(&self) -> Arc<MstscaxSessionShared> {
+        Arc::clone(&self.shared.read())
+    }
+
+    /// 获取只读原生窗口会话快照。
+    #[must_use]
+    pub fn snapshot(&self) -> NativeSessionSnapshot {
+        self.current_shared().snapshot()
+    }
+}
+
+#[async_trait]
+impl RdpBackend for MstscaxBackend {
+    fn backend_name(&self) -> &'static str {
+        "mstscax"
+    }
+
+    async fn connect(&self, request: RdpConnectRequest) -> Result<(), RdpError> {
+        #[cfg(not(windows))]
+        {
+            let _ = (&self.dialer, request);
+            Err(RdpError::UnsupportedPlatform)
+        }
+
+        #[cfg(windows)]
+        {
+            let endpoint = crate::tunnel::resolve_endpoint(
+                &self.dialer,
+                request.config.proxy.as_ref(),
+                &request.config.host,
+                request.config.port,
+            )
+            .await?;
+
+            let connect_host = endpoint.connect_host().to_owned();
+            let connect_port = endpoint.connect_port();
+            let tunnel = endpoint.into_tunnel();
+
+            let shared = self.current_shared();
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            self.ui.post(win32_host::UiCommand::OpenAndConnect {
+                config: Box::new(request.config),
+                connect_host,
+                connect_port,
+                password: request.password,
+                dark_titlebar: request.dark_titlebar,
+                tunnel,
+                shared: Arc::clone(&shared),
+                reply: reply_tx,
+            })?;
+
+            let _hwnd = reply_rx.await.map_err(|_| {
+                RdpError::Window("等待原生 RDP 宿主窗口创建结果时通道中断".to_owned())
+            })??;
+            Ok(())
+        }
+    }
+
+    async fn disconnect(&self) -> Result<(), RdpError> {
+        #[cfg(not(windows))]
+        {
+            Ok(())
+        }
+
+        #[cfg(windows)]
+        {
+            let shared = self.current_shared();
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let _ = self.ui.post(win32_host::UiCommand::CloseSession {
+                session_id: shared.session_id,
+                reply: Some(reply_tx),
+            });
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), reply_rx).await;
+            if shared.state.read().is_active() {
+                shared.set_state(RdpSessionState::Disconnected);
+            }
+            Ok(())
+        }
+    }
+
+    async fn send_input(&self, event: RdpInputEvent) -> Result<(), RdpError> {
+        let shared = self.current_shared();
+        let host_hwnd = shared.hwnd.load(Ordering::Acquire);
+        if host_hwnd == 0 {
+            return Err(RdpError::NotConnected);
+        }
+        let ih_hwnd =
+            crate::broadcast::find_mstscax_input_hwnd(host_hwnd).ok_or(RdpError::NotConnected)?;
+        shared.ih_hwnd.store(ih_hwnd, Ordering::Release);
+        crate::broadcast::dispatch_input_to_hwnd(
+            ih_hwnd,
+            &event,
+            RdpBackend::desktop_dimensions(self),
+        )
+    }
+
+    async fn resize(
+        &self,
+        width: u16,
+        height: u16,
+        scale_factor: Option<u16>,
+    ) -> Result<(), RdpError> {
+        #[cfg(not(windows))]
+        {
+            let _ = (width, height, scale_factor);
+            Err(RdpError::UnsupportedPlatform)
+        }
+
+        #[cfg(windows)]
+        {
+            let shared = self.current_shared();
+            if shared.hwnd.load(Ordering::Acquire) == 0 {
+                return Err(RdpError::NotConnected);
+            }
+            self.ui.post(win32_host::UiCommand::ResizeDisplay {
+                session_id: shared.session_id,
+                width,
+                height,
+                scale_factor,
+            })
+        }
+    }
+
+    fn focus(&self) -> Result<(), RdpError> {
+        #[cfg(windows)]
+        {
+            let shared = self.current_shared();
+            if shared.hwnd.load(Ordering::Acquire) == 0 {
+                return Err(RdpError::NotConnected);
+            }
+            self.ui.post(win32_host::UiCommand::FocusSession {
+                session_id: shared.session_id,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Err(RdpError::UnsupportedPlatform)
+        }
+    }
+
+    fn set_fullscreen(&self, fullscreen: bool) -> Result<(), RdpError> {
+        #[cfg(windows)]
+        {
+            let shared = self.current_shared();
+            if shared.hwnd.load(Ordering::Acquire) == 0 {
+                return Err(RdpError::NotConnected);
+            }
+            self.ui.post(win32_host::UiCommand::SetFullscreen {
+                session_id: shared.session_id,
+                fullscreen,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fullscreen;
+            Err(RdpError::UnsupportedPlatform)
+        }
+    }
+
+    fn set_smart_sizing(&self, enabled: bool) -> Result<(), RdpError> {
+        #[cfg(windows)]
+        {
+            let shared = self.current_shared();
+            if shared.hwnd.load(Ordering::Acquire) == 0 {
+                return Err(RdpError::NotConnected);
+            }
+            self.ui.post(win32_host::UiCommand::SetSmartSizing {
+                session_id: shared.session_id,
+                enabled,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = enabled;
+            Err(RdpError::UnsupportedPlatform)
+        }
+    }
+
+    fn set_zoom(&self, zoom_percent: u16) -> Result<(), RdpError> {
+        if !is_valid_zoom_level(zoom_percent) {
+            return Err(RdpError::InvalidConfig(format!(
+                "不支持的画布显示倍率: {zoom_percent}%"
+            )));
+        }
+        #[cfg(windows)]
+        {
+            let shared = self.current_shared();
+            if shared.hwnd.load(Ordering::Acquire) == 0 {
+                return Err(RdpError::NotConnected);
+            }
+            self.ui.post(win32_host::UiCommand::SetZoom {
+                session_id: shared.session_id,
+                zoom_percent,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Err(RdpError::UnsupportedPlatform)
+        }
+    }
+
+    fn state(&self) -> RdpSessionState {
+        self.current_shared().state.read().clone()
+    }
+
+    fn desktop_dimensions(&self) -> (u16, u16) {
+        let shared = self.current_shared();
+        let host_hwnd = shared.hwnd.load(Ordering::Acquire);
+        if host_hwnd != 0
+            && let Some(ih) = crate::broadcast::find_mstscax_input_hwnd(host_hwnd)
+            && let Some(dims) = crate::broadcast::get_hwnd_client_dimensions(ih)
+        {
+            return dims;
+        }
+        *shared.desktop_dims.read()
+    }
+
+    fn native_hwnd(&self) -> Option<isize> {
+        let h = self.current_shared().hwnd.load(Ordering::Acquire);
+        (h != 0).then_some(h)
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<RdpEvent> {
+        self.current_shared().event_tx.subscribe()
+    }
+}
+
+struct BackendBroadcastAdapter(Arc<dyn RdpBackend>);
+
+#[async_trait]
+impl BroadcastTarget for BackendBroadcastAdapter {
+    async fn send_broadcast_input(&self, event: RdpInputEvent) -> Result<(), RdpError> {
+        self.0.send_input(event).await
+    }
+
+    fn desktop_dimensions(&self) -> (u16, u16) {
+        self.0.desktop_dimensions()
+    }
+}
+
+struct ManagedSessionEntry {
+    backend: Arc<dyn RdpBackend>,
+    native: Option<Arc<MstscaxBackend>>,
+}
+
+/// 线程安全的原生 RDP 多会话生命周期管理器（统一驱动 [`RdpBackend`]、STA 宿主窗口与 [`BroadcastController`]）。
+pub struct NativeSessionManager {
+    dialer: ProxyDialer,
+    broadcast: Arc<BroadcastController>,
+    sessions: RwLock<HashMap<Uuid, ManagedSessionEntry>>,
+    order: RwLock<Vec<Uuid>>,
+    #[cfg(windows)]
+    ui: Mutex<Option<Arc<win32_host::UiThreadHandle>>>,
+}
+
+impl Default for NativeSessionManager {
+    fn default() -> Self {
+        Self::new(ProxyDialer::new())
+    }
+}
+
+impl std::fmt::Debug for NativeSessionManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeSessionManager")
+            .field("session_count", &self.session_count())
+            .finish()
+    }
+}
+
+impl NativeSessionManager {
+    /// 创建原生 RDP 多会话管理器（绑定统一异步代理拨号器）。
+    #[must_use]
+    pub fn new(dialer: ProxyDialer) -> Self {
+        Self {
+            dialer,
+            broadcast: Arc::new(BroadcastController::new()),
+            sessions: RwLock::new(HashMap::new()),
+            order: RwLock::new(Vec::new()),
+            #[cfg(windows)]
+            ui: Mutex::new(None),
+        }
+    }
+
+    /// 返回当前绑定的代理拨号器引用。
+    #[must_use]
+    pub fn dialer(&self) -> &ProxyDialer {
+        &self.dialer
+    }
+
+    /// 获取内置群控广播控制器句柄。
+    #[must_use]
+    pub fn broadcast(&self) -> Arc<BroadcastController> {
+        Arc::clone(&self.broadcast)
+    }
+
+    #[cfg(windows)]
+    fn ensure_ui(&self) -> Result<Arc<win32_host::UiThreadHandle>, RdpError> {
+        let mut guard = self.ui.lock();
+        if let Some(ref handle) = *guard {
+            return Ok(Arc::clone(handle));
+        }
+        let handle = Arc::new(win32_host::UiThreadHandle::start(Arc::clone(
+            &self.broadcast,
+        ))?);
+        *guard = Some(Arc::clone(&handle));
+        Ok(handle)
+    }
+
+    /// 手动注册自定义或 Mock 的 [`RdpBackend`] 实例并接入群控控制器。
+    pub fn register_session(&self, session_id: Uuid, backend: Arc<dyn RdpBackend>) {
+        let adapter: Arc<dyn BroadcastTarget> =
+            Arc::new(BackendBroadcastAdapter(Arc::clone(&backend)));
+        self.sessions.write().insert(
+            session_id,
+            ManagedSessionEntry {
+                backend,
+                native: None,
+            },
+        );
+        let mut ord = self.order.write();
+        if !ord.contains(&session_id) {
+            ord.push(session_id);
+        }
+        self.broadcast.register_session(session_id, adapter, None);
+    }
+
+    /// 建立一个 Windows 原生 `mstscax.dll` 会话（直连或自动创建一次性回环代理隧道）并注册到管理器与群控控制器。
+    pub async fn connect_session(&self, request: RdpConnectRequest) -> Result<Uuid, RdpError> {
+        let session_id = request.config.session_id;
+        #[cfg(windows)]
+        let native = {
+            let ui = self.ensure_ui()?;
+            Arc::new(MstscaxBackend::with_ui(
+                self.dialer.clone(),
+                ui,
+                &request.config,
+            ))
+        };
+        #[cfg(not(windows))]
+        let native = Arc::new(MstscaxBackend::with_config(
+            self.dialer.clone(),
+            &request.config,
+        ));
+
+        native.connect(request).await?;
+
+        let backend: Arc<dyn RdpBackend> = Arc::clone(&native) as Arc<dyn RdpBackend>;
+        let adapter: Arc<dyn BroadcastTarget> =
+            Arc::new(BackendBroadcastAdapter(Arc::clone(&backend)));
+        self.sessions.write().insert(
+            session_id,
+            ManagedSessionEntry {
+                backend,
+                native: Some(native),
+            },
+        );
+        let mut ord = self.order.write();
+        if !ord.contains(&session_id) {
+            ord.push(session_id);
+        }
+        self.broadcast.register_session(session_id, adapter, None);
+        Ok(session_id)
+    }
+
+    /// 按会话 ID 获取后端句柄。
+    #[must_use]
+    pub fn get_session(&self, session_id: Uuid) -> Option<Arc<dyn RdpBackend>> {
+        self.sessions
+            .read()
+            .get(&session_id)
+            .map(|e| Arc::clone(&e.backend))
+    }
+
+    /// 列出全部已注册会话 ID（按打开先后顺序）。
+    #[must_use]
+    pub fn session_ids(&self) -> Vec<Uuid> {
+        self.order.read().clone()
+    }
+
+    /// 返回当前已注册会话数量。
+    #[must_use]
+    pub fn session_count(&self) -> usize {
+        self.sessions.read().len()
+    }
+
+    /// 导出全部活跃原生会话的只读快照列表（按打开顺序）。
+    #[must_use]
+    pub fn session_snapshots(&self) -> Vec<NativeSessionSnapshot> {
+        let order = self.order.read().clone();
+        let guard = self.sessions.read();
+        let mut out = Vec::with_capacity(order.len());
+        for id in order {
+            if let Some(entry) = guard.get(&id)
+                && let Some(ref native) = entry.native
+            {
+                out.push(native.snapshot());
+            }
+        }
+        out
+    }
+
+    /// 断开并移除单个会话，同时从群控控制器注销。
+    pub async fn disconnect_session(&self, session_id: Uuid) -> Result<(), RdpError> {
+        self.broadcast.unregister_session(session_id);
+        self.order.write().retain(|id| *id != session_id);
+        let removed = self.sessions.write().remove(&session_id);
+        if let Some(entry) = removed {
+            entry.backend.disconnect().await?;
+            Ok(())
+        } else {
+            Err(RdpError::SessionNotFound(session_id))
+        }
+    }
+
+    /// 断开并清理全部活跃会话，同时中止群控广播。
+    pub async fn disconnect_all(&self) {
+        self.broadcast.stop();
+        self.order.write().clear();
+        let all: Vec<(Uuid, ManagedSessionEntry)> = self.sessions.write().drain().collect();
+        for (id, entry) in all {
+            self.broadcast.unregister_session(id);
+            let _ = entry.backend.disconnect().await;
+        }
+    }
+
+    /// 聚焦并置前指定会话的原生 RDP 顶层窗口。
+    pub fn focus_session(&self, session_id: Uuid) -> Result<(), RdpError> {
+        let backend = self
+            .get_session(session_id)
+            .ok_or(RdpError::SessionNotFound(session_id))?;
+        backend.focus()
+    }
+
+    /// 设置指定会话的全屏状态。
+    pub fn set_fullscreen(&self, session_id: Uuid, fullscreen: bool) -> Result<(), RdpError> {
+        let backend = self
+            .get_session(session_id)
+            .ok_or(RdpError::SessionNotFound(session_id))?;
+        backend.set_fullscreen(fullscreen)
+    }
+
+    /// 切换指定会话的全屏状态并返回切换后的目标状态。
+    pub fn toggle_fullscreen(&self, session_id: Uuid) -> Result<bool, RdpError> {
+        let next = {
+            let guard = self.sessions.read();
+            let entry = guard
+                .get(&session_id)
+                .ok_or(RdpError::SessionNotFound(session_id))?;
+            if let Some(ref native) = entry.native {
+                !native.snapshot().fullscreen
+            } else {
+                true
+            }
+        };
+        self.set_fullscreen(session_id, next)?;
+        Ok(next)
+    }
+
+    /// 开关指定会话的智能缩放（SmartSizing）。
+    pub fn set_smart_sizing(&self, session_id: Uuid, enabled: bool) -> Result<(), RdpError> {
+        let backend = self
+            .get_session(session_id)
+            .ok_or(RdpError::SessionNotFound(session_id))?;
+        backend.set_smart_sizing(enabled)
+    }
+
+    /// 切换指定会话的智能缩放并返回新状态。
+    pub fn toggle_smart_sizing(&self, session_id: Uuid) -> Result<bool, RdpError> {
+        let next = {
+            let guard = self.sessions.read();
+            let entry = guard
+                .get(&session_id)
+                .ok_or(RdpError::SessionNotFound(session_id))?;
+            if let Some(ref native) = entry.native {
+                !native.snapshot().smart_sizing
+            } else {
+                true
+            }
+        };
+        self.set_smart_sizing(session_id, next)?;
+        Ok(next)
+    }
+
+    /// 设置指定会话的画布缩放比例（`0` = SmartSizing 适应窗口；`50 / 75 / 100 / 125 / 150 / 200`）。
+    pub fn set_zoom(&self, session_id: Uuid, zoom_percent: u16) -> Result<(), RdpError> {
+        let backend = self
+            .get_session(session_id)
+            .ok_or(RdpError::SessionNotFound(session_id))?;
+        backend.set_zoom(zoom_percent)
+    }
+
+    /// 设置指定原生会话窗口是否置顶。
+    pub fn set_topmost(&self, session_id: Uuid, topmost: bool) -> Result<(), RdpError> {
+        if !self.sessions.read().contains_key(&session_id) {
+            return Err(RdpError::SessionNotFound(session_id));
+        }
+        #[cfg(windows)]
+        {
+            let ui = self.ensure_ui()?;
+            ui.post(win32_host::UiCommand::SetTopmost {
+                session_id,
+                topmost,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = topmost;
+            Err(RdpError::UnsupportedPlatform)
+        }
+    }
+
+    /// 显式显示或隐藏指定会话的悬浮 `ConnectionBar`。
+    pub fn show_connection_bar(&self, session_id: Uuid, visible: bool) -> Result<(), RdpError> {
+        if !self.sessions.read().contains_key(&session_id) {
+            return Err(RdpError::SessionNotFound(session_id));
+        }
+        #[cfg(windows)]
+        {
+            let ui = self.ensure_ui()?;
+            ui.post(win32_host::UiCommand::ShowConnectionBar {
+                session_id,
+                visible,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = visible;
+            Err(RdpError::UnsupportedPlatform)
+        }
+    }
+
+    /// 将所有已打开原生 RDP 宿主窗口的标题栏与悬浮工具栏同步切换为暗色或浅色模式。
+    pub fn set_dark_titlebar_all(&self, dark: bool) {
+        #[cfg(windows)]
+        {
+            if let Some(ref ui) = *self.ui.lock() {
+                let _ = ui.post(win32_host::UiCommand::SetDarkTitlebarAll { dark });
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dark;
+        }
+    }
+
+    /// 列举当前系统全部物理显示器及其可用工作区。
+    #[must_use]
+    pub fn list_monitors(&self) -> Vec<DisplayMonitorInfo> {
+        enumerate_monitors()
+    }
+
+    /// 一键多屏排列活跃原生 RDP 窗口（支持 `Grid` 二分法自适应平铺 / `Horizontal` / `Vertical` / `Cascade`）。
+    ///
+    /// - `monitor_index`: 目标显示器索引（`None` 时自动选取主显示器）；
+    /// - `session_ids`: 指定参与排列的会话子集（`None` 时排列全部活跃原生窗口）；
+    /// - 返回实际排列的窗口数量。
+    pub fn arrange_windows(
+        &self,
+        mode: WindowArrangeMode,
+        monitor_index: Option<usize>,
+        session_ids: Option<&[Uuid]>,
+    ) -> Result<usize, RdpError> {
+        let targets: Vec<(Uuid, (u16, u16))> = {
+            let order = self.order.read();
+            let guard = self.sessions.read();
+            let ids: Vec<Uuid> = match session_ids {
+                Some(slice) => slice.to_vec(),
+                None => order.clone(),
+            };
+            ids.into_iter()
+                .filter_map(|id| {
+                    let entry = guard.get(&id)?;
+                    if entry.backend.native_hwnd().is_some() {
+                        Some((id, entry.backend.desktop_dimensions()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        if targets.is_empty() {
+            return Ok(0);
+        }
+
+        let monitors = self.list_monitors();
+        let work_area = monitor_index
+            .and_then(|idx| monitors.get(idx))
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .or_else(|| monitors.first())
+            .map_or(ScreenRect::new(0, 0, 1920, 1080), |m| m.work_area);
+
+        #[cfg(windows)]
+        let nc = win32_host::standard_non_client_size();
+        #[cfg(not(windows))]
+        let nc = (16, 39);
+
+        let desktop_sizes: Vec<(u16, u16)> = targets.iter().map(|(_, d)| *d).collect();
+        let rects = compute_arrange_rects(work_area, mode, &desktop_sizes, nc);
+        let arranged_count = rects.len();
+
+        #[cfg(windows)]
+        {
+            let pairs: Vec<(Uuid, ScreenRect)> =
+                targets.into_iter().map(|(id, _)| id).zip(rects).collect();
+            let ui = self.ensure_ui()?;
+            ui.post(win32_host::UiCommand::ArrangeWindows { rects: pairs })?;
+        }
+
+        Ok(arranged_count)
+    }
+
+    /// 一键最小化全部（或指定子集）原生 RDP 窗口，返回操作窗口数。
+    pub fn minimize_all(&self, session_ids: Option<&[Uuid]>) -> usize {
+        self.batch_show_windows(session_ids, true)
+    }
+
+    /// 一键还原全部（或指定子集）原生 RDP 窗口，返回操作窗口数。
+    pub fn restore_all(&self, session_ids: Option<&[Uuid]>) -> usize {
+        self.batch_show_windows(session_ids, false)
+    }
+
+    fn batch_show_windows(&self, session_ids: Option<&[Uuid]>, minimize: bool) -> usize {
+        let targets: Vec<Uuid> = {
+            let order = self.order.read();
+            let guard = self.sessions.read();
+            let ids: Vec<Uuid> = match session_ids {
+                Some(slice) => slice.to_vec(),
+                None => order.clone(),
+            };
+            ids.into_iter()
+                .filter(|id| {
+                    guard
+                        .get(id)
+                        .is_some_and(|e| e.backend.native_hwnd().is_some())
+                })
+                .collect()
+        };
+        let count = targets.len();
+        #[cfg(windows)]
+        if count > 0
+            && let Some(ref ui) = *self.ui.lock()
+        {
+            let _ = ui.post(win32_host::UiCommand::ShowWindowsCmd {
+                session_ids: targets,
+                minimize,
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = minimize;
+        count
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NativeSessionManager {
+    fn drop(&mut self) {
+        if let Some(ui) = self.ui.lock().take() {
+            ui.shutdown();
+        }
+    }
+}

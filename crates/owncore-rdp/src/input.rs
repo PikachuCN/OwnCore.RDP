@@ -1,15 +1,6 @@
-//! 协议层输入事件到 IronRDP `FastPathInputEvent` PDU 的精确映射与紧急熔断快捷键检测。
-//!
-//! - 鼠标：移动（绝对像素与归一化比例坐标）、左/中/右/X1/X2 按键、垂直/水平滚轮（自动按 9 位补码范围 `-256..=255` 拆分）；
-//! - 键盘：PS/2 Set 1 物理扫描码 + 扩展键标志；
-//! - Unicode 文本：按 UTF-16 码元拆解（原生支持简体中文 BMP 字符及非 BMP 代理对），逐码元发出按下+释放 `UnicodeKeyboardEvent`；
-//! - 系统组合键：`Ctrl+Alt+Del`、`Win+R`、`Win+L`、`Win+D`、`Win+E`、`Win+X`、`Alt+Tab`、`Alt+F4`、`Ctrl+Shift+Esc`、`PrintScreen`；
-//! - 全局紧急熔断检测：精确识别 `Ctrl+Alt+Pause`（含 Pause `0x45` 与 Ctrl+Break 扩展键 `0x46`）。
+//! 协议/窗口层输入映射辅助：PS/2 Set 1 扫描码、归一化坐标转换、Win32 键鼠消息打包与 `Ctrl+Alt+Pause` 紧急熔断检测。
 
-use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
-use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
-use ironrdp_pdu::input::mouse_x::{MouseXPdu, PointerXFlags};
-use owncore_protocol::{MouseButton, RdpInputEvent, RdpKeyCombo};
+use owncore_protocol::{RdpInputEvent, RdpKeyCombo};
 
 /// 常见 PS/2 Set 1 物理扫描码常量。
 pub mod scancode {
@@ -17,6 +8,7 @@ pub mod scancode {
     pub const TAB: u8 = 0x0F;
     pub const KEY_E: u8 = 0x12;
     pub const KEY_R: u8 = 0x13;
+    pub const RETURN: u8 = 0x1C;
     pub const L_CTRL: u8 = 0x1D;
     pub const R_CTRL: u8 = 0x1D; // extended = true
     pub const KEY_D: u8 = 0x20;
@@ -30,10 +22,24 @@ pub mod scancode {
     pub const F4: u8 = 0x3E;
     pub const PAUSE: u8 = 0x45;
     pub const CTRL_BREAK: u8 = 0x46; // extended = true (Ctrl + Pause 产生 Break 扫描码)
+    pub const HOME: u8 = 0x47; // extended = true
+    pub const END: u8 = 0x4F; // extended = true
     pub const DELETE: u8 = 0x53; // extended = true
     pub const L_WIN: u8 = 0x5B; // extended = true
     pub const R_WIN: u8 = 0x5C; // extended = true
 }
+
+/// 全部 8 个修饰键 `(scancode, extended)` 列表，用于紧急熔断或窗口失焦时彻底防卡键。
+pub const ALL_MODIFIER_SCANCODES: [(u8, bool); 8] = [
+    (scancode::L_CTRL, false),
+    (scancode::R_CTRL, true),
+    (scancode::L_SHIFT, false),
+    (scancode::R_SHIFT, false),
+    (scancode::L_ALT, false),
+    (scancode::R_ALT, true),
+    (scancode::L_WIN, true),
+    (scancode::R_WIN, true),
+];
 
 /// 将归一化比例坐标 `(rx, ry)`（自动钳制至 `0.0..=1.0`）映射到目标桌面像素坐标 `(x, y)`。
 #[must_use]
@@ -73,123 +79,10 @@ pub fn pixels_to_ratio(x: u16, y: u16, width: u16, height: u16) -> (f64, f64) {
     (rx, ry)
 }
 
-/// 将单条协议层 [`RdpInputEvent`] 转换为一条或多条 IronRDP [`FastPathInputEvent`] PDU。
+/// 将系统组合键展开为有序 `(scancode, extended)` 按键元组（下发时依次按下、逆序释放）。
 #[must_use]
-pub fn to_fast_path_events(
-    event: &RdpInputEvent,
-    desktop_width: u16,
-    desktop_height: u16,
-) -> Vec<FastPathInputEvent> {
-    match event {
-        RdpInputEvent::MouseMove { x, y } => vec![FastPathInputEvent::MouseEvent(MousePdu {
-            flags: PointerFlags::MOVE,
-            number_of_wheel_rotation_units: 0,
-            x_position: *x,
-            y_position: *y,
-        })],
-        RdpInputEvent::MouseMoveRatio { rx, ry } => {
-            let (x, y) = map_ratio_to_pixels(*rx, *ry, desktop_width, desktop_height);
-            vec![FastPathInputEvent::MouseEvent(MousePdu {
-                flags: PointerFlags::MOVE,
-                number_of_wheel_rotation_units: 0,
-                x_position: x,
-                y_position: y,
-            })]
-        }
-        RdpInputEvent::MouseButton {
-            button,
-            pressed,
-            x,
-            y,
-        } => match button {
-            MouseButton::Left | MouseButton::Right | MouseButton::Middle => {
-                let mut flags = match button {
-                    MouseButton::Left => PointerFlags::LEFT_BUTTON,
-                    MouseButton::Right => PointerFlags::RIGHT_BUTTON,
-                    MouseButton::Middle => PointerFlags::MIDDLE_BUTTON_OR_WHEEL,
-                    MouseButton::X1 | MouseButton::X2 => unreachable!(),
-                };
-                if *pressed {
-                    flags.insert(PointerFlags::DOWN);
-                }
-                vec![FastPathInputEvent::MouseEvent(MousePdu {
-                    flags,
-                    number_of_wheel_rotation_units: 0,
-                    x_position: *x,
-                    y_position: *y,
-                })]
-            }
-            MouseButton::X1 | MouseButton::X2 => {
-                let mut flags = match button {
-                    MouseButton::X1 => PointerXFlags::BUTTON1,
-                    MouseButton::X2 => PointerXFlags::BUTTON2,
-                    _ => unreachable!(),
-                };
-                if *pressed {
-                    flags.insert(PointerXFlags::DOWN);
-                }
-                vec![FastPathInputEvent::MouseEventEx(MouseXPdu {
-                    flags,
-                    x_position: *x,
-                    y_position: *y,
-                })]
-            }
-        },
-        RdpInputEvent::MouseWheel {
-            horizontal,
-            delta,
-            x,
-            y,
-        } => encode_mouse_wheel(*horizontal, *delta, *x, *y),
-        RdpInputEvent::KeyScancode {
-            scancode,
-            extended,
-            pressed,
-        } => vec![make_scancode_event(*scancode, *extended, *pressed)],
-        RdpInputEvent::UnicodeText { text } => encode_unicode_text(text),
-        RdpInputEvent::KeyCombo { combo } => encode_key_combo(*combo),
-        RdpInputEvent::ReleaseAllModifiers => encode_release_all_modifiers(),
-    }
-}
-
-/// 批量将多条 [`RdpInputEvent`] 展开为有序 [`FastPathInputEvent`] 序列。
-#[must_use]
-pub fn batch_to_fast_path_events(
-    events: &[RdpInputEvent],
-    desktop_width: u16,
-    desktop_height: u16,
-) -> Vec<FastPathInputEvent> {
-    let mut out = Vec::with_capacity(events.len());
-    for ev in events {
-        out.extend(to_fast_path_events(ev, desktop_width, desktop_height));
-    }
-    out
-}
-
-/// 将任意 UTF-8 字符串按 UTF-16 码元编码为 `UnicodeKeyboardEvent` 按下/释放事件对（完整支持中文与代理对）。
-#[must_use]
-pub fn encode_unicode_text(text: &str) -> Vec<FastPathInputEvent> {
-    let mut out = Vec::with_capacity(text.len() * 2);
-    let mut utf16_buf = [0u16; 2];
-    for ch in text.chars() {
-        for code_unit in ch.encode_utf16(&mut utf16_buf).iter().copied() {
-            out.push(FastPathInputEvent::UnicodeKeyboardEvent(
-                KeyboardFlags::empty(),
-                code_unit,
-            ));
-            out.push(FastPathInputEvent::UnicodeKeyboardEvent(
-                KeyboardFlags::RELEASE,
-                code_unit,
-            ));
-        }
-    }
-    out
-}
-
-/// 将系统组合键展开为「依次按下全部键 -> 逆序释放全部键」的物理扫描码序列。
-#[must_use]
-pub fn encode_key_combo(combo: RdpKeyCombo) -> Vec<FastPathInputEvent> {
-    let keys: &[(u8, bool)] = match combo {
+pub const fn key_combo_scancodes(combo: RdpKeyCombo) -> &'static [(u8, bool)] {
+    match combo {
         RdpKeyCombo::CtrlAltDel => &[
             (scancode::L_CTRL, false),
             (scancode::L_ALT, false),
@@ -208,76 +101,152 @@ pub fn encode_key_combo(combo: RdpKeyCombo) -> Vec<FastPathInputEvent> {
             (scancode::ESC, false),
         ],
         RdpKeyCombo::PrintScreen => &[(scancode::PRINT_SCREEN, true)],
-    };
-
-    let mut out = Vec::with_capacity(keys.len() * 2);
-    for &(code, ext) in keys {
-        out.push(make_scancode_event(code, ext, true));
     }
-    for &(code, ext) in keys.iter().rev() {
-        out.push(make_scancode_event(code, ext, false));
-    }
-    out
 }
 
-/// 生成释放左右 Ctrl / Shift / Alt / Win 全部修饰键的扫描码事件序列。
+/// 打包 Win32 `WM_KEYDOWN` / `WM_KEYUP` / `WM_SYSKEYDOWN` / `WM_SYSKEYUP` 的 `lParam` 位域。
+///
+/// - bits `0..=15`：重复计数 `1`；
+/// - bits `16..=23`：PS/2 Set 1 扫描码；
+/// - bit `24`：扩展键标志；
+/// - bit `30` / `31`：释放时置位（先前状态 + 转换状态）。
 #[must_use]
-pub fn encode_release_all_modifiers() -> Vec<FastPathInputEvent> {
-    const MODIFIERS: [(u8, bool); 8] = [
-        (scancode::L_CTRL, false),
-        (scancode::R_CTRL, true),
-        (scancode::L_SHIFT, false),
-        (scancode::R_SHIFT, false),
-        (scancode::L_ALT, false),
-        (scancode::R_ALT, true),
-        (scancode::L_WIN, true),
-        (scancode::R_WIN, true),
-    ];
-    MODIFIERS
-        .into_iter()
-        .map(|(code, ext)| make_scancode_event(code, ext, false))
-        .collect()
-}
-
-fn make_scancode_event(code: u8, extended: bool, pressed: bool) -> FastPathInputEvent {
-    let mut flags = KeyboardFlags::empty();
+pub const fn pack_key_lparam(scancode: u8, extended: bool, pressed: bool) -> isize {
+    let mut raw: u32 = 1u32 | ((scancode as u32) << 16);
     if extended {
-        flags.insert(KeyboardFlags::EXTENDED);
+        raw |= 1u32 << 24;
     }
     if !pressed {
-        flags.insert(KeyboardFlags::RELEASE);
+        raw |= (1u32 << 30) | (1u32 << 31);
     }
-    FastPathInputEvent::KeyboardEvent(flags, code)
+    raw as i32 as isize
 }
 
-fn encode_mouse_wheel(horizontal: bool, delta: i16, x: u16, y: u16) -> Vec<FastPathInputEvent> {
-    if delta == 0 {
-        return Vec::new();
-    }
-    let base_flag = if horizontal {
-        PointerFlags::HORIZONTAL_WHEEL
-    } else {
-        PointerFlags::VERTICAL_WHEEL
-    };
+/// 从 Win32 键盘消息 `lParam` 解包 `(scancode, extended)`。
+#[must_use]
+pub const fn unpack_key_lparam(l_param: isize) -> (u8, bool) {
+    let bits = l_param as usize;
+    let code = ((bits >> 16) & 0xFF) as u8;
+    let extended = ((bits >> 24) & 1) != 0;
+    (code, extended)
+}
 
-    // Per MS-RDPBCGR 2.2.8.1.1.3.1.1.3，滚轮增量线缆格式为 9 位补码 (-256..=255)，超界须拆包发送
-    let mut remaining = i32::from(delta);
-    let mut events = Vec::new();
-    while remaining != 0 {
-        let step = remaining.clamp(-256, 255) as i16;
-        remaining -= i32::from(step);
-        let mut flags = base_flag;
-        if step < 0 {
-            flags.insert(PointerFlags::WHEEL_NEGATIVE);
-        }
-        events.push(FastPathInputEvent::MouseEvent(MousePdu {
-            flags,
-            number_of_wheel_rotation_units: step,
-            x_position: x,
-            y_position: y,
-        }));
+/// 打包 Win32 鼠标消息的 `(x, y)` `lParam`（低 16 位为有符号 `x`，高 16 位为有符号 `y`）。
+#[must_use]
+pub const fn pack_point_lparam(x: i32, y: i32) -> isize {
+    let lx = (x as i16 as u16) as usize;
+    let ly = (y as i16 as u16) as usize;
+    (lx | (ly << 16)) as isize
+}
+
+/// 从 Win32 鼠标消息 `lParam` 解包有符号 `(x, y)` 客户区坐标。
+#[must_use]
+pub const fn unpack_point_lparam(l_param: isize) -> (i32, i32) {
+    let bits = l_param as usize;
+    let x = (bits & 0xFFFF) as u16 as i16 as i32;
+    let y = ((bits >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+/// 将 PS/2 Set 1 扫描码映射为 Win32 虚拟键码（`VK_*`）。
+#[must_use]
+pub fn scancode_to_vk(code: u8, extended: bool) -> u32 {
+    // 先处理特殊与扩展控制键，保证在任何键盘布局下行为一致
+    match (code, extended) {
+        (scancode::ESC, false) => return 0x1B,         // VK_ESCAPE
+        (scancode::TAB, false) => return 0x09,         // VK_TAB
+        (scancode::RETURN, _) => return 0x0D,          // VK_RETURN
+        (scancode::L_CTRL, false) => return 0xA2,      // VK_LCONTROL
+        (scancode::R_CTRL, true) => return 0xA3,       // VK_RCONTROL
+        (scancode::L_SHIFT, false) => return 0xA0,     // VK_LSHIFT
+        (scancode::R_SHIFT, false) => return 0xA1,     // VK_RSHIFT
+        (scancode::L_ALT, false) => return 0xA4,       // VK_LMENU
+        (scancode::R_ALT, true) => return 0xA5,        // VK_RMENU
+        (scancode::L_WIN, true) => return 0x5B,        // VK_LWIN
+        (scancode::R_WIN, true) => return 0x5C,        // VK_RWIN
+        (scancode::DELETE, true) => return 0x2E,       // VK_DELETE
+        (scancode::HOME, true) => return 0x24,         // VK_HOME
+        (scancode::END, true) => return 0x23,          // VK_END
+        (scancode::PRINT_SCREEN, true) => return 0x2C, // VK_SNAPSHOT
+        (scancode::PAUSE, false) => return 0x13,       // VK_PAUSE
+        (scancode::CTRL_BREAK, true) => return 0x03,   // VK_CANCEL
+        (scancode::F4, false) => return 0x73,          // VK_F4
+        (0x48, true) => return 0x26,                   // VK_UP
+        (0x50, true) => return 0x28,                   // VK_DOWN
+        (0x4B, true) => return 0x25,                   // VK_LEFT
+        (0x4D, true) => return 0x27,                   // VK_RIGHT
+        (0x49, true) => return 0x21,                   // VK_PRIOR (PageUp)
+        (0x51, true) => return 0x22,                   // VK_NEXT (PageDown)
+        (0x52, true) => return 0x2D,                   // VK_INSERT
+        _ => {}
     }
-    events
+
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+        }
+        const MAPVK_VSC_TO_VK: u32 = 1;
+        const MAPVK_VSC_TO_VK_EX: u32 = 3;
+
+        let combined = if extended {
+            0xE000u32 | u32::from(code)
+        } else {
+            u32::from(code)
+        };
+        // SAFETY: `MapVirtualKeyW` 为纯只读键盘布局查表 API。
+        let vk = unsafe { MapVirtualKeyW(combined, MAPVK_VSC_TO_VK_EX) };
+        if vk != 0 {
+            return vk;
+        }
+        // SAFETY: 回退至基础映射表。
+        let fallback = unsafe { MapVirtualKeyW(u32::from(code), MAPVK_VSC_TO_VK) };
+        if fallback != 0 {
+            return fallback;
+        }
+    }
+
+    // 非 Windows 或特殊键兜底 US-QWERTY 映射
+    match code {
+        0x02..=0x0A => u32::from(b'1' + (code - 0x02)),
+        0x0B => u32::from(b'0'),
+        0x10 => u32::from(b'Q'),
+        0x11 => u32::from(b'W'),
+        0x12 => u32::from(b'E'),
+        0x13 => u32::from(b'R'),
+        0x14 => u32::from(b'T'),
+        0x15 => u32::from(b'Y'),
+        0x16 => u32::from(b'U'),
+        0x17 => u32::from(b'I'),
+        0x18 => u32::from(b'O'),
+        0x19 => u32::from(b'P'),
+        0x1E => u32::from(b'A'),
+        0x1F => u32::from(b'S'),
+        0x20 => u32::from(b'D'),
+        0x21 => u32::from(b'F'),
+        0x22 => u32::from(b'G'),
+        0x23 => u32::from(b'H'),
+        0x24 => u32::from(b'J'),
+        0x25 => u32::from(b'K'),
+        0x26 => u32::from(b'L'),
+        0x2C => u32::from(b'Z'),
+        0x2D => u32::from(b'X'),
+        0x2E => u32::from(b'C'),
+        0x2F => u32::from(b'V'),
+        0x30 => u32::from(b'B'),
+        0x31 => u32::from(b'N'),
+        0x32 => u32::from(b'M'),
+        0x39 => 0x20, // VK_SPACE
+        0x0E => 0x08, // VK_BACK
+        _ => 0,
+    }
+}
+
+/// 检测 Win32 键盘消息虚键码是否命中 `Ctrl+Alt+Pause`（含 `VK_PAUSE=0x13` 与 `VK_CANCEL=0x03`）。
+#[must_use]
+pub const fn is_vk_emergency_stop(vk: u32, ctrl_held: bool, alt_held: bool) -> bool {
+    ctrl_held && alt_held && (vk == 0x13 || vk == 0x03)
 }
 
 /// 协议层群控 `Ctrl+Alt+Pause` 全局紧急熔断状态机检测器。

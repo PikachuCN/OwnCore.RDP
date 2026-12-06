@@ -99,16 +99,8 @@ rust-embed = { version = "8.14", default-features = false }
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage"] }
 qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
 
-# 网络代理与纯 Rust IronRDP 引擎
+# 网络代理与 SSH 跳板机
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
-ironrdp-pdu = { version = "0.11", default-features = false }
-ironrdp-connector = { version = "0.12", default-features = false }
-ironrdp-session = { version = "0.13", default-features = false }
-ironrdp-graphics = { version = "0.11", default-features = false }
-ironrdp-tokio = { version = "0.12", default-features = false }
-ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
-ironrdp-cliprdr = { version = "0.9", default-features = false }
-ironrdp-displaycontrol = { version = "0.10", default-features = false }
 
 # 桌面端保险库导入、皮肤与 GPUI 轻量化外壳
 csv = "1.3"

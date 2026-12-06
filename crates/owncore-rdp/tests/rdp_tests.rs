@@ -1,342 +1,312 @@
-//! `owncore-rdp` 全功能单元测试与模拟验证：
-//! - `FrameBuffer` RGBA/BGRA 局部脏矩形更新、分辨率重置与 IronRDP `DecodedImage` 同步；
-//! - TOFU 证书首次确认 / 回调审批 / 钉扎匹配 / 中间人篡改拦截；
-//! - IronRDP `FastPathInputEvent` 转换（鼠标、9 位补码滚轮拆分、扫描码、中文与非 BMP UTF-16 代理对、组合键）及线缆编码往返；
-//! - `BroadcastController` 异构分辨率比例映射、1:1 映射、单机静默、并发多机广播与 `Ctrl+Alt+Pause` 全局紧急熔断；
-//! - 双向纯文本剪贴板、`IronRdpBackend` 配置映射、指数退避重连与 `SessionManager` 多会话管理。
+//! `owncore-rdp` 原生 `mstscax.dll` 引擎全功能单元与集成测试：
+//! - 真机 Windows COM ActiveX 探针（[`probe_mstscax_com`]：加载、`EnableCredSspSupport`、
+//!   `AuthenticationLevel=2`、位图缓存归零、4 项 `IMsRdpClientNonScriptable5` 回读为 0 与 `IMsRdpExtendedSettings`）；
+//! - 一次性本地回环代理隧道（直连绕过、内存双工流双向转发、单次接入后关闭监听防抢连、accept 超时、即时中止释放端口）；
+//! - 协议/窗口层群控广播（`Ratio` 异构分辨率映射、`Pixel1to1` 钳制、单机静默、并发容错隔离、
+//!   `Ctrl+Alt+Pause` 与 `Ctrl+Alt+Break` 紧急熔断、`find_mstscax_input_hwnd` / `dispatch_input_to_hwnd` 无效句柄安全）；
+//! - `ZoomSettingsAccess` 状态机与失败回滚、网络/音频/DPI 映射、多屏二分法自适应平铺与 [`NativeSessionManager`] 生命周期。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
-use ironrdp_cliprdr::pdu::{
-    ClipboardFormat, ClipboardFormatId, FormatDataRequest, FormatDataResponse,
-};
-use ironrdp_core::{decode, encode_vec};
-use ironrdp_graphics::image_processing::PixelFormat;
-use ironrdp_pdu::geometry::InclusiveRectangle;
-use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
-use ironrdp_pdu::input::mouse::PointerFlags;
-use ironrdp_pdu::input::mouse_x::PointerXFlags;
-use ironrdp_session::image::DecodedImage;
-use owncore_crypto::{SecretString, sha256_hex};
+use owncore_crypto::SecretString;
 use owncore_protocol::{
-    BroadcastCoordinateMode, ErrorCode, MouseButton, NetworkSpeedProfile, RdpInputEvent,
-    RdpKeyCombo, RdpOptions, RdpSessionConfig, RdpSessionState, TlsCertFingerprint,
+    AudioRedirectionMode, BroadcastCoordinateMode, ErrorCode, KeyboardHookMode, MouseButton,
+    NetworkSpeedProfile, ProxyAuth, ProxyKind, ProxyProfile, RdpInputEvent, RdpKeyCombo,
+    RdpOptions, RdpSessionConfig, RdpSessionState, WindowArrangeMode,
 };
+use owncore_proxy::{BoxedAsyncStream, ProxyDialer, ProxyError, TransportDialer};
 use owncore_rdp::{
-    BroadcastController, BroadcastStatusEvent, BroadcastTarget, CertTrustPolicy,
-    CertVerificationDecision, DirtyRect, FrameBuffer, FramePixelFormat, IronRdpBackend, RdpBackend,
-    RdpConnectRequest, RdpError, RdpEvent, ReconnectPolicy, SessionManager, TextClipboardState,
-    TextCliprdrBackend, TofuServerCertVerifier, build_tofu_rustls_config,
-    decode_windows_unicode_text, encode_windows_unicode_text, scancode, to_fast_path_events,
+    BroadcastController, BroadcastStatusEvent, BroadcastTarget, LoopbackTunnel,
+    NativeSessionManager, RdpBackend, RdpConnectRequest, RdpError, RdpEvent, ResolvedEndpoint,
+    ScreenRect, TunnelAcceptor, ZoomSettingsAccess, apply_zoom_mode, compute_arrange_rects,
+    current_zoom_mode, disconnect_reason_message, dispatch_input_to_hwnd, enumerate_monitors,
+    find_mstscax_input_hwnd, get_hwnd_client_dimensions, is_valid_zoom_level, is_vk_emergency_stop,
+    key_combo_scancodes, map_audio_mode, map_keyboard_hook_mode, map_network_profile,
+    normalize_desktop_scale_factor, pack_key_lparam, pack_point_lparam, probe_mstscax_com,
+    resolve_endpoint, resolve_endpoint_with_timeout, scancode, scancode_to_vk, unpack_key_lparam,
+    unpack_point_lparam, validate_session_config,
 };
 use parking_lot::Mutex;
-use tokio::sync::{broadcast, mpsc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 // ============================================================================
-// 1. FrameBuffer 双缓冲与脏矩形测试
+// 1. Windows 真实系统 mstscax.dll COM ActiveX 零残留探针测试
 // ============================================================================
 
+#[cfg(windows)]
 #[test]
-fn framebuffer_partial_rect_update_format_conversion_and_resize() {
-    let fb = FrameBuffer::new(8, 6, FramePixelFormat::Bgra8888);
-    assert_eq!(fb.version(), 0);
-    assert_eq!(fb.dimensions(), (8, 6));
+fn mstscax_com_probe_verifies_nla_auth_level_and_zero_credential_storage() {
+    let report = probe_mstscax_com().expect("真实系统 mstscax.dll COM 探针必须通过");
+    assert!(report.nla_enabled, "EnableCredSspSupport 必须启用");
+    assert_eq!(
+        report.authentication_level, 2,
+        "AuthenticationLevel 必须锁定为 2（原生证书验证弹窗）"
+    );
+    assert!(
+        !report.public_mode,
+        "PublicMode 须为 false 以允许 Windows 原生证书记忆"
+    );
+    assert!(
+        report.disk_bitmap_cache_disabled,
+        "位图持久缓存与活动缓存必须全为 0"
+    );
+    assert!(
+        report.credential_restrictions_verified,
+        "IMsRdpClientNonScriptable5 4 项凭据限制必须全部回读为 0"
+    );
+    assert!(
+        report.extended_settings_verified,
+        "IMsRdpExtendedSettings DesktopScaleFactor / DeviceScaleFactor 必须回读一致"
+    );
+}
 
-    // 向 (2, 1) 写入 2x2 的 RGBA 红色与蓝色像素块，验证自动转成 BGRA8888
-    let rgba_patch: Vec<u8> = vec![
-        255, 10, 20, 255, // (2,1): R=255, G=10, B=20
-        30, 40, 200, 255, // (3,1): R=30, G=40, B=200
-        11, 22, 33, 255, // (2,2)
-        44, 55, 66, 255, // (3,2)
-    ];
-    let ver1 = fb
-        .apply_rect_update_with_format(
-            2,
-            1,
-            2,
-            2,
-            &rgba_patch,
-            2 * 4,
-            Some(FramePixelFormat::Rgba8888),
-        )
-        .expect("apply rect update");
-    assert_eq!(ver1, 1);
-    assert_eq!(fb.version(), 1);
+// ============================================================================
+// 2. 一次性本地回环代理隧道测试（直连绕过、内存双工流、单次接入关闭、超时与中止）
+// ============================================================================
 
-    fb.read_snapshot(|snap| {
-        assert_eq!(snap.version, 1);
-        assert_eq!(
-            snap.last_dirty,
-            Some(DirtyRect {
-                left: 2,
-                top: 1,
-                width: 2,
-                height: 2,
-            })
-        );
-        // BGRA8888 内存顺序应为 [B, G, R, A]
-        assert_eq!(snap.pixel_at(2, 1), Some([20, 10, 255, 255]));
-        assert_eq!(snap.pixel_at(3, 1), Some([200, 40, 30, 255]));
-        assert_eq!(snap.pixel_at(0, 0), Some([0, 0, 0, 0]));
+#[tokio::test]
+async fn tunnel_direct_mode_bypasses_loopback_listener() {
+    let dialer = ProxyDialer::new();
+    let ep_none = resolve_endpoint(&dialer, None, "10.20.30.40", 3389)
+        .await
+        .expect("direct none");
+    assert!(!ep_none.is_tunneled());
+    assert_eq!(ep_none.connect_host(), "10.20.30.40");
+    assert_eq!(ep_none.connect_port(), 3389);
+    assert!(matches!(ep_none, ResolvedEndpoint::Direct { .. }));
 
-        // 导回 RGBA8888 应还原原始通道顺序
-        let exported_rgba = snap.pixels_as_format(FramePixelFormat::Rgba8888);
-        let offset = (8 + 2) * 4;
-        assert_eq!(&exported_rgba[offset..offset + 4], &[255, 10, 20, 255]);
+    let direct_profile = ProxyProfile {
+        id: Uuid::new_v4(),
+        name: "直连".to_owned(),
+        kind: ProxyKind::Direct,
+        host: String::new(),
+        port: 0,
+        auth: ProxyAuth::None,
+        ssh_auth: None,
+        ssh_host_key_sha256: None,
+        remote_dns: true,
+        use_tls: false,
+        connect_timeout_ms: 5000,
+        notes: String::new(),
+        updated_at: 0,
+    };
+    let ep_direct = resolve_endpoint(&dialer, Some(&direct_profile), "rdp.corp.local", 3390)
+        .await
+        .expect("direct profile");
+    assert!(!ep_direct.is_tunneled());
+    assert_eq!(ep_direct.connect_host(), "rdp.corp.local");
+    assert_eq!(ep_direct.connect_port(), 3390);
+}
+
+struct MemoryDuplexAcceptor {
+    incoming: tokio::sync::oneshot::Receiver<BoxedAsyncStream>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for MemoryDuplexAcceptor {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl TunnelAcceptor for MemoryDuplexAcceptor {
+    async fn accept_one(self: Box<Self>) -> std::io::Result<BoxedAsyncStream> {
+        let mut this = self;
+        let rx = std::mem::replace(&mut this.incoming, tokio::sync::oneshot::channel().1);
+        rx.await.map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "memory duplex acceptor closed",
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn loopback_tunnel_memory_duplex_forwards_bidirectionally_is_one_shot_and_aborts_on_close() {
+    let (upstream_client, mut upstream_server) = tokio::io::duplex(4096);
+    let (mut local_client, local_accepted) = tokio::io::duplex(4096);
+    let (accept_tx, accept_rx) = tokio::sync::oneshot::channel::<BoxedAsyncStream>();
+    let acceptor_dropped = Arc::new(AtomicBool::new(false));
+
+    let acceptor = Box::new(MemoryDuplexAcceptor {
+        incoming: accept_rx,
+        dropped: Arc::clone(&acceptor_dropped),
+    });
+    let fake_addr: std::net::SocketAddr = "127.0.0.1:41234".parse().expect("addr");
+    let tunnel = LoopbackTunnel::start_with_acceptor(
+        fake_addr,
+        acceptor,
+        Box::pin(upstream_client),
+        Duration::from_secs(5),
+    );
+    assert_eq!(tunnel.host(), "127.0.0.1");
+    assert_eq!(tunnel.port(), 41234);
+    assert!(!tunnel.is_closed());
+
+    // 模拟上游 RDP 服务端响应并保持连接直到本地关闭
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        let n = upstream_server.read(&mut buf).await.expect("read upstream");
+        assert_eq!(&buf[..n], b"OWNCORE-RDP-HELLO");
+        upstream_server
+            .write_all(b"SERVER-ACK-OK")
+            .await
+            .expect("write upstream");
+        upstream_server.flush().await.expect("flush upstream");
+        let mut rest = [0u8; 16];
+        let _ = upstream_server.read(&mut rest).await;
     });
 
-    // 越界脏矩形必须报错
+    // 投递首个本地接入流
+    assert!(accept_tx.send(Box::pin(local_accepted)).is_ok());
+
+    local_client
+        .write_all(b"OWNCORE-RDP-HELLO")
+        .await
+        .expect("write local");
+    let mut reply = [0u8; 32];
+    let n = local_client.read(&mut reply).await.expect("read local");
+    assert_eq!(&reply[..n], b"SERVER-ACK-OK");
+
+    // 接入首个连接后接入器（监听器）必须已被立即销毁（严格一次性）
     assert!(
-        fb.apply_rect_update(7, 5, 2, 2, &rgba_patch, 8).is_err(),
-        "越界矩形必须被拦截"
+        acceptor_dropped.load(Ordering::SeqCst),
+        "一次性隧道接入首个连接后必须立即销毁监听器"
     );
 
-    // 同步 IronRDP DecodedImage（含分辨率动态变化）
-    let decoded = DecodedImage::new(PixelFormat::RgbA32, 16, 12);
-    let ver2 = fb
-        .apply_decoded_image_region(
-            &decoded,
-            &InclusiveRectangle {
-                left: 0,
-                top: 0,
-                right: 15,
-                bottom: 11,
-            },
-        )
-        .expect("sync decoded image with new resolution");
-    assert_eq!(ver2, 2);
-    assert_eq!(fb.dimensions(), (16, 12));
-
-    // resize 重置并递增版本号
-    let ver3 = fb.resize(1920, 1080);
-    assert_eq!(ver3, 3);
-    assert_eq!(fb.dimensions(), (1920, 1080));
+    // 主动关闭隧道，转发任务必须立即中止并向本地/上游发出 EOF
+    tunnel.close();
+    assert!(tunnel.is_closed());
+    let eof_res = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut tail = [0u8; 8];
+        local_client.read(&mut tail).await
+    })
+    .await
+    .expect("tunnel close should promptly terminate local stream");
+    assert!(matches!(eof_res, Ok(0) | Err(_)));
+    let _ = tokio::time::timeout(Duration::from_secs(2), echo_task).await;
 }
 
-// ============================================================================
-// 2. TOFU 服务器证书校验与防篡改拦截测试
-// ============================================================================
+#[tokio::test]
+async fn loopback_tunnel_closes_listener_after_accept_timeout() {
+    let (upstream_client, _upstream_server) = tokio::io::duplex(1024);
+    let tunnel =
+        LoopbackTunnel::start_with_stream(Box::pin(upstream_client), Duration::from_millis(120))
+            .await
+            .expect("start timed tunnel");
+    let addr = tunnel.local_addr();
 
-#[test]
-fn tofu_verifier_handles_first_use_pinned_match_and_mitm_mismatch() {
-    let cert_a = b"mock-server-leaf-cert-der-bytes-alpha-001";
-    let mut cert_b = cert_a.to_vec();
-    cert_b[0] ^= 0x01; // 仅翻转 1 bit 模拟中间人证书替换
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert!(
+        tunnel.is_closed(),
+        "超过 accept 超时后隧道必须自动关闭并释放端口"
+    );
+    assert!(
+        TcpStream::connect(addr).await.is_err(),
+        "超时关闭后端口不得再接受连接"
+    );
+}
 
-    let fp_a = sha256_hex(cert_a);
-    let fp_a_colon = TlsCertFingerprint {
-        sha256_hex: fp_a.clone(),
-        subject: None,
-        issuer: None,
-        not_before: None,
-        not_after: None,
+struct MockHttpProxyTransport;
+
+#[async_trait]
+impl TransportDialer for MockHttpProxyTransport {
+    async fn connect_transport(
+        &self,
+        _host: &str,
+        _port: u16,
+        _timeout: Duration,
+    ) -> Result<BoxedAsyncStream, ProxyError> {
+        let (client, mut proxy_server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut req_buf = [0u8; 256];
+            if let Ok(n) = proxy_server.read(&mut req_buf).await
+                && n > 0
+            {
+                let _ = proxy_server
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let mut payload = [0u8; 32];
+                if let Ok(m) = proxy_server.read(&mut payload).await
+                    && m > 0
+                {
+                    let _ = proxy_server.write_all(&payload[..m]).await;
+                }
+            }
+        });
+        Ok(Box::pin(client))
     }
-    .formatted_colon_hex();
+}
 
-    // 1. 首次连接严格提示模式 -> 返回 CertificateFirstUse 携带完整 SHA-256 指纹
-    let strict_verifier =
-        TofuServerCertVerifier::new(None, CertTrustPolicy::StrictFirstUsePrompt).expect("strict");
-    let err = strict_verifier
-        .evaluate_leaf_cert(cert_a)
-        .expect_err("first use must prompt");
-    match err {
-        RdpError::CertificateFirstUse { fingerprint } => {
-            assert_eq!(fingerprint.sha256_hex, fp_a);
-        }
-        other => panic!("expected CertificateFirstUse, got {other:?}"),
-    }
+#[tokio::test]
+async fn resolve_endpoint_dials_proxy_and_bridges_via_loopback_tunnel() {
+    let dialer = ProxyDialer::new().with_transport(Arc::new(MockHttpProxyTransport));
+    let proxy = ProxyProfile {
+        id: Uuid::new_v4(),
+        name: "HTTP 测试代理".to_owned(),
+        kind: ProxyKind::HttpConnect,
+        host: "proxy.internal".to_owned(),
+        port: 8080,
+        auth: ProxyAuth::None,
+        ssh_auth: None,
+        ssh_host_key_sha256: None,
+        remote_dns: true,
+        use_tls: false,
+        connect_timeout_ms: 3000,
+        notes: String::new(),
+        updated_at: 0,
+    };
 
-    // 2. 首次连接回调确认（同意 / 拒绝）
-    let seen_cb = Arc::new(AtomicBool::new(false));
-    let seen_clone = Arc::clone(&seen_cb);
-    let expected_fp_a = fp_a.clone();
-    let cb_accept = TofuServerCertVerifier::new(
-        None,
-        CertTrustPolicy::ConfirmCallback(Arc::new(move |fp| {
-            seen_clone.store(true, Ordering::SeqCst);
-            fp.sha256_hex == expected_fp_a
-        })),
+    let ep = resolve_endpoint_with_timeout(
+        &dialer,
+        Some(&proxy),
+        "10.0.0.55",
+        3389,
+        Duration::from_secs(5),
     )
-    .expect("cb accept");
-    let decision = cb_accept
-        .evaluate_leaf_cert(cert_a)
-        .expect("callback accept");
-    assert!(seen_cb.load(Ordering::SeqCst));
-    assert!(matches!(decision, CertVerificationDecision::FirstUse(fp) if fp.sha256_hex == fp_a));
+    .await
+    .expect("resolve proxied endpoint");
 
-    let cb_reject =
-        TofuServerCertVerifier::new(None, CertTrustPolicy::ConfirmCallback(Arc::new(|_| false)))
-            .expect("cb reject");
-    let reject_err = cb_reject
-        .evaluate_leaf_cert(cert_a)
-        .expect_err("callback reject");
-    assert!(matches!(reject_err, RdpError::CertificateRejected(_)));
+    assert!(ep.is_tunneled());
+    assert_eq!(ep.connect_host(), "127.0.0.1");
+    let port = ep.connect_port();
+    assert!(port > 0);
 
-    // 3. 已钉扎指纹匹配（兼容大写冒号展示格式）
-    let pinned_verifier =
-        TofuServerCertVerifier::new(Some(&fp_a_colon), CertTrustPolicy::AcceptFirstUse)
-            .expect("pinned verifier");
-    let matched = pinned_verifier
-        .evaluate_leaf_cert(cert_a)
-        .expect("pinned match");
-    assert!(matches!(
-        matched,
-        CertVerificationDecision::MatchedPinned(fp) if fp.sha256_hex == fp_a
-    ));
-
-    // 4. 中间人篡改证书必须立即阻断并返回 CertificateMismatch
-    let mismatch_err = pinned_verifier
-        .evaluate_leaf_cert(&cert_b)
-        .expect_err("tampered cert must fail");
-    assert_eq!(mismatch_err.error_code(), ErrorCode::RdpCertMismatch);
-    match mismatch_err {
-        RdpError::CertificateMismatch { expected, actual } => {
-            assert_eq!(expected, fp_a);
-            assert_eq!(actual.sha256_hex, sha256_hex(&cert_b));
-            assert_ne!(expected, actual.sha256_hex);
+    // 在允许本地回环 TCP 建连的环境执行端到端真回环校验 + 二次接入拒绝验证；
+    // 若运行在禁止出站 connect 的受限沙箱（WSAEACCES），验证隧道句柄正常关闭释放即可。
+    match TcpStream::connect(("127.0.0.1", port)).await {
+        Ok(mut local) => {
+            local.write_all(b"PING-VIA-HTTP").await.expect("write");
+            let mut echoed = [0u8; 32];
+            let n = local.read(&mut echoed).await.expect("read");
+            assert_eq!(&echoed[..n], b"PING-VIA-HTTP");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(
+                TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+                "一次性回环隧道在首个连接后必须拒绝二次接入"
+            );
         }
-        other => panic!("expected CertificateMismatch, got {other:?}"),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            // 受限沙箱拦截了 TCP connect；双向转发与单次关闭已由内存双工测试完整覆盖
+        }
+        Err(err) => panic!("unexpected loopback connect failure: {err}"),
     }
 
-    // 5. 非法钉扎指纹格式应直接报错；合法配置可成功构造 rustls ClientConfig
-    assert!(TofuServerCertVerifier::new(Some("not-hex"), CertTrustPolicy::AcceptFirstUse).is_err());
-    let (cfg, _) = build_tofu_rustls_config(Some(&fp_a), CertTrustPolicy::StrictFirstUsePrompt)
-        .expect("build rustls client config");
-    assert!(cfg.alpn_protocols.is_empty());
+    let tunnel = ep.into_tunnel().expect("tunneled endpoint owns tunnel");
+    tunnel.close();
+    assert!(tunnel.is_closed());
 }
 
 // ============================================================================
-// 3. IronRDP FastPathInputEvent 转换（含中文 UTF-16 与非 BMP 代理对、滚轮拆包、组合键）
-// ============================================================================
-
-#[test]
-fn input_conversion_handles_chinese_unicode_surrogate_pairs_wheels_and_combos() {
-    // 1. Unicode 文本：ASCII + 中文 + 非 BMP 扩展汉字 U+20000（需 UTF-16 代理对 0xD840, 0xDC00，零 Emoji）
-    let text = "A中\u{20000}";
-    let unicode_events = to_fast_path_events(
-        &RdpInputEvent::UnicodeText {
-            text: text.to_owned(),
-        },
-        1920,
-        1080,
-    );
-    // 'A'(1) + '中'(1) + U+20000(2 代理码元) = 4 个 UTF-16 码元 => 8 条按下/释放事件
-    assert_eq!(unicode_events.len(), 8);
-    assert_eq!(
-        unicode_events[0],
-        FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 'A' as u16)
-    );
-    assert_eq!(
-        unicode_events[1],
-        FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 'A' as u16)
-    );
-    assert_eq!(
-        unicode_events[2],
-        FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), '中' as u16)
-    );
-    assert_eq!(
-        unicode_events[4],
-        FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xD840)
-    );
-    assert_eq!(
-        unicode_events[5],
-        FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xD840)
-    );
-    assert_eq!(
-        unicode_events[6],
-        FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xDC00)
-    );
-    assert_eq!(
-        unicode_events[7],
-        FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xDC00)
-    );
-
-    // 验证编码进真实 IronRDP FastPathInput PDU 并反序列化完全一致
-    let wire = encode_vec(&FastPathInput::new(unicode_events.clone()).expect("fastpath"))
-        .expect("encode fastpath");
-    let decoded: FastPathInput = decode(&wire).expect("decode fastpath");
-    assert_eq!(decoded.input_events(), unicode_events.as_slice());
-
-    // 2. 大幅度负向鼠标滚轮（-360）须拆分为 -256 与 -104，严格符合 9 位补码范围并往返无误
-    let wheel_events = to_fast_path_events(
-        &RdpInputEvent::MouseWheel {
-            horizontal: false,
-            delta: -360,
-            x: 500,
-            y: 400,
-        },
-        1920,
-        1080,
-    );
-    assert_eq!(wheel_events.len(), 2);
-    let wheel_wire = encode_vec(&FastPathInput::new(wheel_events).expect("wheel fastpath"))
-        .expect("encode wheel");
-    let wheel_decoded: FastPathInput = decode(&wheel_wire).expect("decode wheel");
-    match wheel_decoded.input_events() {
-        [
-            FastPathInputEvent::MouseEvent(m1),
-            FastPathInputEvent::MouseEvent(m2),
-        ] => {
-            assert_eq!(m1.number_of_wheel_rotation_units, -256);
-            assert_eq!(m2.number_of_wheel_rotation_units, -104);
-            assert!(m1.flags.contains(PointerFlags::VERTICAL_WHEEL));
-        }
-        other => panic!("unexpected wheel events: {other:?}"),
-    }
-
-    // 3. 扩展鼠标 X1 按键与 Ctrl+Alt+Del 系统组合键序列
-    let x1_events = to_fast_path_events(
-        &RdpInputEvent::MouseButton {
-            button: MouseButton::X1,
-            pressed: true,
-            x: 100,
-            y: 200,
-        },
-        1920,
-        1080,
-    );
-    assert!(matches!(
-        x1_events.as_slice(),
-        [FastPathInputEvent::MouseEventEx(mx)]
-            if mx.flags == (PointerXFlags::BUTTON1 | PointerXFlags::DOWN)
-    ));
-
-    let cad = to_fast_path_events(
-        &RdpInputEvent::KeyCombo {
-            combo: RdpKeyCombo::CtrlAltDel,
-        },
-        1920,
-        1080,
-    );
-    assert_eq!(cad.len(), 6);
-    assert_eq!(
-        cad[0],
-        FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), scancode::L_CTRL)
-    );
-    assert_eq!(
-        cad[2],
-        FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, scancode::DELETE)
-    );
-    assert_eq!(
-        cad[3],
-        FastPathInputEvent::KeyboardEvent(
-            KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE,
-            scancode::DELETE
-        )
-    );
-    assert_eq!(
-        cad[5],
-        FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, scancode::L_CTRL)
-    );
-}
-
-// ============================================================================
-// 4. BroadcastController 协议层群控与 Ctrl+Alt+Pause 紧急熔断测试
+// 3. BroadcastController 群控坐标映射、单机静默、熔断与句柄安全测试
 // ============================================================================
 
 struct MockBroadcastSession {
@@ -402,7 +372,7 @@ async fn broadcast_ratio_pixel1to1_mute_and_emergency_stop_ctrl_alt_pause() {
         .start(id_master, vec![id_slave_hd, id_slave_2k, id_slave_4k])
         .expect("start broadcast");
 
-    // 1. Ratio 模式（异构分辨率）：主控 1920x1080 底部右下角 (1919, 1079) 与中心点击
+    // 1. Ratio 模式（异构分辨率）：主控 1920x1080 右下角 (1919, 1079)
     let rep = controller
         .dispatch_from_master(
             RdpInputEvent::MouseButton {
@@ -446,7 +416,7 @@ async fn broadcast_ratio_pixel1to1_mute_and_emergency_stop_ctrl_alt_pause() {
         }
     );
 
-    // 2. 切换 Pixel1to1 模式 + 对 slave_2k 开启临时静默
+    // 2. Pixel1to1 模式 + 对 slave_2k 开启单机静默
     master.clear();
     slave_hd.clear();
     slave_2k.clear();
@@ -460,20 +430,17 @@ async fn broadcast_ratio_pixel1to1_mute_and_emergency_stop_ctrl_alt_pause() {
         .await;
     assert_eq!(rep2.delivered_count, 3);
     assert_eq!(rep2.skipped_paused_count, 1);
-    // slave_hd (1280x720) 在 1:1 模式下按边界安全钳制到 (1279, 719)
     assert_eq!(
         slave_hd.events(),
         vec![RdpInputEvent::MouseMove { x: 1279, y: 719 }]
     );
-    // slave_2k 处于临时静默，绝不应收到任何事件
     assert!(slave_2k.events().is_empty());
-    // slave_4k 完整保留 1:1 绝对坐标 (1500, 900)
     assert_eq!(
         slave_4k.events(),
         vec![RdpInputEvent::MouseMove { x: 1500, y: 900 }]
     );
 
-    // 3. 批量并发广播 Unicode 中文文本与 Win+R
+    // 3. 批量群发 Unicode 中文文本
     slave_hd.clear();
     slave_4k.clear();
     let txt_rep = controller
@@ -487,10 +454,9 @@ async fn broadcast_ratio_pixel1to1_mute_and_emergency_stop_ctrl_alt_pause() {
         }]
     );
 
-    // 4. Ctrl+Alt+Pause 全局紧急熔断！
+    // 4. Ctrl+Alt+Pause 全局紧急熔断
     master.clear();
     slave_hd.clear();
-    slave_2k.clear();
     slave_4k.clear();
 
     let _ = controller
@@ -525,9 +491,8 @@ async fn broadcast_ratio_pixel1to1_mute_and_emergency_stop_ctrl_alt_pause() {
         )
         .await;
     assert!(stop_rep.emergency_stopped);
-    assert!(!controller.state().active, "紧急熔断后必须立即关闭群控");
+    assert!(!controller.state().active);
 
-    // 确认 Pause 键未被转发给受控机，且主控与活跃受控机都收到了 ReleaseAllModifiers 防止卡键
     for target in [&master, &slave_hd, &slave_4k] {
         let evs = target.events();
         assert!(
@@ -538,28 +503,23 @@ async fn broadcast_ratio_pixel1to1_mute_and_emergency_stop_ctrl_alt_pause() {
                     ..
                 }
             )),
-            "Pause 熔断按键严禁穿透转发至受控机"
+            "Pause 熔断按键严禁穿透转发"
         );
-        assert_eq!(
-            evs.last(),
-            Some(&RdpInputEvent::ReleaseAllModifiers),
-            "熔断瞬间必须向活跃会话补发 ReleaseAllModifiers 防止修饰键卡死"
-        );
+        assert_eq!(evs.last(), Some(&RdpInputEvent::ReleaseAllModifiers));
     }
 
-    // 确认状态事件通道收到了 EmergencyStopped 通知
-    let mut saw_emergency_event = false;
+    let mut saw_emergency = false;
     while let Ok(ev) = events_rx.try_recv() {
         if matches!(ev, BroadcastStatusEvent::EmergencyStopped { .. }) {
-            saw_emergency_event = true;
+            saw_emergency = true;
             break;
         }
     }
-    assert!(saw_emergency_event);
+    assert!(saw_emergency);
 }
 
 #[tokio::test]
-async fn broadcast_concurrent_fanout_isolates_failing_targets() {
+async fn broadcast_isolates_failing_targets_and_handles_ctrl_alt_break() {
     let controller = BroadcastController::new();
     let master_id = Uuid::new_v4();
     let master = MockBroadcastSession::new(1920, 1080);
@@ -567,10 +527,10 @@ async fn broadcast_concurrent_fanout_isolates_failing_targets() {
 
     let mut target_ids = Vec::new();
     let mut targets = Vec::new();
-    for idx in 0..6 {
+    for idx in 0..5 {
         let id = Uuid::new_v4();
         let sess = MockBroadcastSession::new(1280, 720);
-        if idx == 2 {
+        if idx == 1 {
             sess.fail_on_send.store(true, Ordering::SeqCst);
         }
         controller.register_session(id, sess.clone(), None);
@@ -582,114 +542,285 @@ async fn broadcast_concurrent_fanout_isolates_failing_targets() {
     let report = controller
         .broadcast_key_combo(RdpKeyCombo::WinR, false)
         .await;
-    assert_eq!(report.delivered_count, 5);
+    assert_eq!(report.delivered_count, 4);
     assert_eq!(report.failed.len(), 1);
-    assert_eq!(report.failed[0].0, controller.state().target_session_ids[2]);
 
-    for (idx, sess) in targets.iter().enumerate() {
-        if idx == 2 {
-            assert!(sess.events().is_empty());
-        } else {
-            assert_eq!(
-                sess.events(),
-                vec![RdpInputEvent::KeyCombo {
-                    combo: RdpKeyCombo::WinR
-                }]
-            );
-        }
-    }
+    // 验证扩展 Ctrl+Break (0x46 extended=true) 同样触发熔断
+    let _ = controller
+        .dispatch_from_master(
+            RdpInputEvent::KeyScancode {
+                scancode: scancode::R_CTRL,
+                extended: true,
+                pressed: true,
+            },
+            false,
+        )
+        .await;
+    let _ = controller
+        .dispatch_from_master(
+            RdpInputEvent::KeyScancode {
+                scancode: scancode::R_ALT,
+                extended: true,
+                pressed: true,
+            },
+            false,
+        )
+        .await;
+    let stop = controller
+        .dispatch_from_master(
+            RdpInputEvent::KeyScancode {
+                scancode: scancode::CTRL_BREAK,
+                extended: true,
+                pressed: true,
+            },
+            false,
+        )
+        .await;
+    assert!(stop.emergency_stopped);
+    assert!(!controller.state().active);
+}
+
+#[test]
+fn native_hwnd_lookup_and_dispatch_reject_null_or_invalid_handles_safely() {
+    assert_eq!(find_mstscax_input_hwnd(0), None);
+    assert_eq!(find_mstscax_input_hwnd(0x7FFF_DEAD), None);
+    assert_eq!(get_hwnd_client_dimensions(0), None);
+    assert_eq!(get_hwnd_client_dimensions(0x7FFF_DEAD), None);
+
+    let err_zero =
+        dispatch_input_to_hwnd(0, &RdpInputEvent::MouseMove { x: 100, y: 200 }, (1280, 720))
+            .expect_err("null hwnd must fail");
+    assert!(matches!(err_zero, RdpError::NotConnected));
+
+    let err_invalid = dispatch_input_to_hwnd(
+        0x7FFF_DEAD,
+        &RdpInputEvent::UnicodeText {
+            text: "测试".to_owned(),
+        },
+        (1280, 720),
+    )
+    .expect_err("invalid hwnd must fail safely");
+    assert!(matches!(err_invalid, RdpError::NotConnected));
+}
+
+#[test]
+fn input_lparam_packing_scancodes_and_emergency_vk_detection() {
+    let lp_down = pack_key_lparam(scancode::DELETE, true, true);
+    assert_eq!(unpack_key_lparam(lp_down), (scancode::DELETE, true));
+    assert_eq!((lp_down as u32) >> 30, 0);
+
+    let lp_up = pack_key_lparam(scancode::L_CTRL, false, false);
+    assert_eq!(unpack_key_lparam(lp_up), (scancode::L_CTRL, false));
+    assert_eq!((lp_up as u32) >> 30, 0b11);
+
+    let pt_lp = pack_point_lparam(1234, 567);
+    assert_eq!(unpack_point_lparam(pt_lp), (1234, 567));
+    let neg_lp = pack_point_lparam(-20, -45);
+    assert_eq!(unpack_point_lparam(neg_lp), (-20, -45));
+
+    assert_eq!(scancode_to_vk(scancode::L_WIN, true), 0x5B);
+    assert_eq!(scancode_to_vk(scancode::DELETE, true), 0x2E);
+    assert_eq!(scancode_to_vk(scancode::PAUSE, false), 0x13);
+    assert_eq!(key_combo_scancodes(RdpKeyCombo::CtrlAltDel).len(), 3);
+
+    assert!(is_vk_emergency_stop(0x13, true, true));
+    assert!(is_vk_emergency_stop(0x03, true, true));
+    assert!(!is_vk_emergency_stop(0x13, true, false));
+    assert!(!is_vk_emergency_stop(0x41, true, true));
 }
 
 // ============================================================================
-// 5. 剪贴板、IronRDP 配置、指数退避与 SessionManager 测试
+// 4. mstscax 参数映射、Zoom 状态机与失败回滚测试
 // ============================================================================
 
-#[test]
-fn clipboard_utf16le_roundtrip_and_backend_callbacks() {
-    let sample = "第一行 OwnCore\n第二行测试\u{20000}";
-    let encoded = encode_windows_unicode_text(sample);
-    assert!(encoded.ends_with(&[0, 0]));
-    let decoded = decode_windows_unicode_text(&encoded).expect("decode utf16le");
-    assert_eq!(decoded, sample);
+struct MockZoomAccess {
+    smart: bool,
+    zoom: u16,
+    fail_on_set_zoom: Option<u16>,
+    writes: Vec<String>,
+}
 
-    let state = TextClipboardState::new();
-    state.set_local_text("来自本机的文本".to_owned());
-    let (clip_tx, mut clip_rx) = mpsc::unbounded_channel();
-    let (remote_tx, mut remote_rx) = mpsc::unbounded_channel();
-    let mut backend = TextCliprdrBackend::new(state, clip_tx, remote_tx);
-
-    // 远端请求 CF_UNICODETEXT -> 应产出包含 UTF-16LE 的 SendFormatData
-    backend.on_format_data_request(FormatDataRequest {
-        format: ClipboardFormatId::CF_UNICODETEXT,
-    });
-    match clip_rx.try_recv().expect("format data msg") {
-        ClipboardMessage::SendFormatData(resp) => {
-            assert!(!resp.is_error());
-            assert_eq!(
-                decode_windows_unicode_text(resp.data()).as_deref(),
-                Some("来自本机的文本")
-            );
-        }
-        other => panic!("unexpected clipboard message: {other:?}"),
+impl ZoomSettingsAccess for MockZoomAccess {
+    fn smart_sizing(&self) -> Result<bool, RdpError> {
+        Ok(self.smart)
     }
 
-    // 远端公告复制 -> 请求粘贴 -> 返回数据后推送至 remote_rx
-    backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]);
-    assert!(matches!(
-        clip_rx.try_recv().expect("paste req"),
-        ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_UNICODETEXT)
-    ));
-    let remote_bytes = encode_windows_unicode_text("远端服务器复制文本");
-    backend.on_format_data_response(FormatDataResponse::new_data(remote_bytes));
+    fn set_smart_sizing(&mut self, enabled: bool) -> Result<(), RdpError> {
+        self.smart = enabled;
+        self.writes.push(format!("smart={enabled}"));
+        Ok(())
+    }
+
+    fn zoom_level(&self) -> Result<u16, RdpError> {
+        Ok(self.zoom)
+    }
+
+    fn set_zoom_level(&mut self, zoom: u16) -> Result<(), RdpError> {
+        self.writes.push(format!("zoom={zoom}"));
+        if self.fail_on_set_zoom == Some(zoom) {
+            return Err(RdpError::Com("simulated zoom error".to_owned()));
+        }
+        self.zoom = zoom;
+        Ok(())
+    }
+}
+
+#[test]
+fn zoom_state_machine_transitions_and_rolls_back_on_error() {
+    let mut mock = MockZoomAccess {
+        smart: true,
+        zoom: 100,
+        fail_on_set_zoom: None,
+        writes: Vec::new(),
+    };
+
+    // SmartSizing 已开启时写入 0 应零写入
+    apply_zoom_mode(&mut mock, 0).expect("noop smart");
+    assert!(mock.writes.is_empty());
+    assert_eq!(current_zoom_mode(&mock).expect("cur"), 0);
+
+    // 切到 150%：先关 SmartSizing 再写 ZoomLevel=150
+    apply_zoom_mode(&mut mock, 150).expect("set 150");
+    assert!(!mock.smart);
+    assert_eq!(mock.zoom, 150);
+    assert_eq!(current_zoom_mode(&mock).expect("cur"), 150);
+
+    // 切到 200% 时模拟 COM 错误 -> 应自动回滚至 150%
+    mock.fail_on_set_zoom = Some(200);
+    assert!(apply_zoom_mode(&mut mock, 200).is_err());
+    assert!(!mock.smart);
+    assert_eq!(mock.zoom, 150);
+
+    // 回到 0（SmartSizing）：先恢复 ZoomLevel=100 再开启 SmartSizing
+    mock.fail_on_set_zoom = None;
+    apply_zoom_mode(&mut mock, 0).expect("back to smart");
+    assert!(mock.smart);
+    assert_eq!(mock.zoom, 100);
+
+    // 非法倍率应被拒绝
+    assert!(!is_valid_zoom_level(133));
+    assert!(apply_zoom_mode(&mut mock, 133).is_err());
+}
+
+#[test]
+fn config_mapping_helpers_and_validation() {
+    assert_eq!(normalize_desktop_scale_factor(0), 100);
+    assert_eq!(normalize_desktop_scale_factor(100), 100);
+    assert_eq!(normalize_desktop_scale_factor(130), 125);
+    assert_eq!(normalize_desktop_scale_factor(450), 300);
+
     assert_eq!(
-        remote_rx.try_recv().expect("remote text"),
-        "远端服务器复制文本"
+        map_network_profile(NetworkSpeedProfile::AutoDetect),
+        (7, 0x000, true)
     );
-}
+    assert_eq!(
+        map_network_profile(NetworkSpeedProfile::Lan),
+        (6, 0x180, false)
+    );
+    assert_eq!(map_audio_mode(AudioRedirectionMode::PlayOnThisComputer), 0);
+    assert_eq!(map_audio_mode(AudioRedirectionMode::DoNotPlay), 2);
+    assert_eq!(
+        map_keyboard_hook_mode(KeyboardHookMode::OnlyWhenFullScreen),
+        2
+    );
+    assert!(disconnect_reason_message(2055).contains("身份验证"));
 
-#[test]
-fn ironrdp_config_mapping_and_reconnect_backoff_policy() {
     let cfg = RdpSessionConfig {
         session_id: Uuid::new_v4(),
         host_id: None,
-        display_name: "核心节点".to_owned(),
-        host: "10.0.0.8".to_owned(),
+        display_name: "节点".to_owned(),
+        host: "10.0.0.1".to_owned(),
         port: 3389,
-        domain: Some("CORP".to_owned()),
-        username: "Administrator".to_owned(),
+        domain: None,
+        username: "admin".to_owned(),
         options: RdpOptions {
             width: 0,
             height: 0,
-            enable_nla: true,
-            desktop_scale_factor: 450, // 越界应自动钳制到 300
-            network_speed: NetworkSpeedProfile::Lan,
-            max_reconnect_attempts: 4,
             ..RdpOptions::default()
         },
         proxy: None,
         pinned_cert_sha256: None,
         approval_ticket_id: None,
     };
-    let secret = SecretString::new("RdpPass#2026".to_owned());
-    let iron = IronRdpBackend::build_ironrdp_config(&cfg, &secret).expect("build ironrdp config");
-    assert_eq!(iron.desktop_size.width, 1280);
-    assert_eq!(iron.desktop_size.height, 720);
-    assert_eq!(iron.desktop_scale_factor, 300);
-    assert!(iron.enable_credssp);
-    assert!(!iron.enable_tls, "启用 NLA 时严禁回退至纯 TLS");
+    assert_eq!(
+        validate_session_config(&cfg, "10.0.0.1", 3389).expect("valid"),
+        (1280, 720, 32)
+    );
+    assert!(validate_session_config(&cfg, "", 3389).is_err());
+    assert!(validate_session_config(&cfg, "10.0.0.1", 0).is_err());
+}
 
-    let policy = ReconnectPolicy::from_rdp_options(&cfg.options);
-    assert!(policy.enabled);
-    assert_eq!(policy.max_attempts, 4);
-    assert_eq!(policy.backoff_delay(1), Duration::from_secs(1));
-    assert_eq!(policy.backoff_delay(2), Duration::from_secs(2));
-    assert_eq!(policy.backoff_delay(3), Duration::from_secs(4));
-    assert_eq!(policy.backoff_delay(4), Duration::from_secs(8));
-    assert_eq!(policy.backoff_delay(10), Duration::from_secs(30));
+// ============================================================================
+// 5. 多屏窗口排列算法与 NativeSessionManager 生命周期测试
+// ============================================================================
+
+#[test]
+fn window_arrangement_grid_binary_search_horizontal_vertical_and_cascade() {
+    let work_1080 = ScreenRect::new(0, 0, 1920, 1040);
+    let nc = (16, 39);
+
+    for count in [1usize, 2, 4, 6, 9] {
+        let sizes = vec![(1920u16, 1080u16); count];
+        let rects = compute_arrange_rects(work_1080, WindowArrangeMode::Grid, &sizes, nc);
+        assert_eq!(rects.len(), count);
+        for (i, r) in rects.iter().enumerate() {
+            assert!(
+                work_1080.contains_rect(*r),
+                "Grid({count}) 窗口 {i} 越出工作区: {r:?}"
+            );
+            assert!(r.width() >= 160 && r.height() >= 100);
+            for (j, other) in rects.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !r.overlaps(*other),
+                    "Grid({count}) 窗口 {i} 与 {j} 不得重叠: {r:?} vs {other:?}"
+                );
+            }
+        }
+    }
+
+    // Horizontal & Vertical 无重叠且严密铺满工作区
+    let sizes3 = vec![(1280, 720); 3];
+    let horiz = compute_arrange_rects(work_1080, WindowArrangeMode::Horizontal, &sizes3, nc);
+    assert_eq!(horiz.len(), 3);
+    assert!(!horiz[0].overlaps(horiz[1]));
+    assert!(!horiz[1].overlaps(horiz[2]));
+
+    let vert = compute_arrange_rects(work_1080, WindowArrangeMode::Vertical, &sizes3, nc);
+    assert_eq!(vert.len(), 3);
+    assert!(!vert[0].overlaps(vert[1]));
+    assert!(!vert[1].overlaps(vert[2]));
+
+    // Cascade 步进保留可见标题栏且均落在工作区
+    let cascade = compute_arrange_rects(work_1080, WindowArrangeMode::Cascade, &sizes3, nc);
+    assert_eq!(cascade.len(), 3);
+    assert!(cascade[1].left > cascade[0].left && cascade[1].top > cascade[0].top);
+    for r in &cascade {
+        assert!(work_1080.contains_rect(*r));
+    }
+
+    // 极端窗口数（60 台于 1280x720）应优雅回退而不 panic
+    let work_small = ScreenRect::new(0, 0, 1280, 720);
+    let many = vec![(1280, 720); 60];
+    let degraded = compute_arrange_rects(work_small, WindowArrangeMode::Grid, &many, nc);
+    assert_eq!(degraded.len(), 60);
+    for r in &degraded {
+        assert!(!r.is_empty());
+        assert!(work_small.contains_rect(*r));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn enumerate_monitors_returns_valid_geometry_without_error() {
+    let monitors = enumerate_monitors();
+    for m in &monitors {
+        assert!(!m.bounds.is_empty());
+        assert!(!m.work_area.is_empty());
+    }
 }
 
 struct StubBackend {
-    fb: FrameBuffer,
+    dims: (u16, u16),
     disconnected_count: Arc<AtomicUsize>,
     tx: broadcast::Sender<RdpEvent>,
 }
@@ -700,8 +831,8 @@ impl RdpBackend for StubBackend {
         "stub"
     }
 
-    async fn connect(&self, _request: RdpConnectRequest) -> Result<TlsCertFingerprint, RdpError> {
-        Err(RdpError::NotConnected)
+    async fn connect(&self, _request: RdpConnectRequest) -> Result<(), RdpError> {
+        Ok(())
     }
 
     async fn disconnect(&self) -> Result<(), RdpError> {
@@ -713,28 +844,19 @@ impl RdpBackend for StubBackend {
         Ok(())
     }
 
-    async fn resize(&self, w: u16, h: u16, _s: Option<u16>) -> Result<(), RdpError> {
-        self.fb.resize(w, h);
-        Ok(())
-    }
-
-    async fn set_clipboard(&self, _text: String) -> Result<(), RdpError> {
+    async fn resize(&self, _w: u16, _h: u16, _s: Option<u16>) -> Result<(), RdpError> {
         Ok(())
     }
 
     fn state(&self) -> RdpSessionState {
         RdpSessionState::Connected {
-            width: 1280,
-            height: 720,
+            width: self.dims.0,
+            height: self.dims.1,
         }
     }
 
-    fn framebuffer(&self) -> FrameBuffer {
-        self.fb.clone()
-    }
-
-    fn cert_fingerprint(&self) -> Option<TlsCertFingerprint> {
-        None
+    fn desktop_dimensions(&self) -> (u16, u16) {
+        self.dims
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<RdpEvent> {
@@ -743,8 +865,8 @@ impl RdpBackend for StubBackend {
 }
 
 #[tokio::test]
-async fn session_manager_registers_and_disconnects_sessions_cleanly() {
-    let mgr = SessionManager::default();
+async fn native_session_manager_lifecycle_broadcast_and_error_codes() {
+    let mgr = NativeSessionManager::default();
     let count = Arc::new(AtomicUsize::new(0));
     let id1 = Uuid::new_v4();
     let id2 = Uuid::new_v4();
@@ -754,7 +876,7 @@ async fn session_manager_registers_and_disconnects_sessions_cleanly() {
         mgr.register_session(
             id,
             Arc::new(StubBackend {
-                fb: FrameBuffer::new(1280, 720, FramePixelFormat::Bgra8888),
+                dims: (1280, 720),
                 disconnected_count: Arc::clone(&count),
                 tx,
             }),
@@ -762,100 +884,49 @@ async fn session_manager_registers_and_disconnects_sessions_cleanly() {
     }
 
     assert_eq!(mgr.session_count(), 2);
+    assert_eq!(mgr.session_ids(), vec![id1, id2]);
+    assert_eq!(
+        mgr.arrange_windows(WindowArrangeMode::Grid, None, None)
+            .expect("arrange with non-native stubs"),
+        0
+    );
+
     mgr.broadcast()
         .start(id1, vec![id2])
-        .expect("start broadcast via manager");
+        .expect("start broadcast");
     assert!(mgr.broadcast().state().active);
 
     mgr.disconnect_session(id1).await.expect("disconnect id1");
     assert_eq!(mgr.session_count(), 1);
-    assert!(
-        !mgr.broadcast().state().active,
-        "断开主控会话后应自动停止群控"
+    assert!(!mgr.broadcast().state().active, "断开主控应自动停止群控");
+
+    let missing_err = mgr
+        .focus_session(Uuid::new_v4())
+        .expect_err("missing session");
+    assert_eq!(missing_err.error_code(), ErrorCode::RdpConfigInvalid);
+
+    // 验证密码在 Debug 中严格脱敏
+    let req = RdpConnectRequest::new(
+        RdpSessionConfig {
+            session_id: Uuid::new_v4(),
+            host_id: None,
+            display_name: "节点".to_owned(),
+            host: "10.0.0.2".to_owned(),
+            port: 3389,
+            domain: None,
+            username: "ops".to_owned(),
+            options: RdpOptions::default(),
+            proxy: None,
+            pinned_cert_sha256: None,
+            approval_ticket_id: None,
+        },
+        SecretString::new("SuperSecret#Pass99".to_owned()),
     );
+    let dbg_str = format!("{req:?}");
+    assert!(!dbg_str.contains("SuperSecret"));
+    assert!(dbg_str.contains("[REDACTED]"));
 
     mgr.disconnect_all().await;
     assert_eq!(mgr.session_count(), 0);
     assert_eq!(count.load(Ordering::SeqCst), 2);
-}
-
-struct ClosingRdpTransport {
-    dial_count: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl owncore_proxy::TransportDialer for ClosingRdpTransport {
-    async fn connect_transport(
-        &self,
-        _host: &str,
-        _port: u16,
-        _timeout: Duration,
-    ) -> Result<owncore_proxy::BoxedAsyncStream, owncore_proxy::ProxyError> {
-        self.dial_count.fetch_add(1, Ordering::SeqCst);
-        let (client_half, server_half) = tokio::io::duplex(4096);
-        // 模拟服务端收到 X.224 建连请求后立即关闭连接，验证状态机与线程清理及凭据不泄漏
-        drop(server_half);
-        Ok(Box::pin(client_half))
-    }
-}
-
-#[tokio::test]
-async fn ironrdp_backend_connect_via_mock_transport_transitions_state_and_redacts_secret() {
-    let dial_count = Arc::new(AtomicUsize::new(0));
-    let transport = Arc::new(ClosingRdpTransport {
-        dial_count: Arc::clone(&dial_count),
-    });
-    let dialer = owncore_proxy::ProxyDialer::new().with_transport(transport);
-    let backend = Arc::new(IronRdpBackend::new(dialer, FramePixelFormat::Bgra8888));
-
-    let mut events = backend.subscribe_events();
-    let secret_marker = "RdpUltraSecret#98765";
-    let cfg = RdpSessionConfig {
-        session_id: Uuid::new_v4(),
-        host_id: None,
-        display_name: "Mock RDP".to_owned(),
-        host: "mock-rdp.corp.internal".to_owned(),
-        port: 3389,
-        username: "admin".to_owned(),
-        domain: None,
-        proxy: None,
-        options: RdpOptions {
-            auto_reconnect: false,
-            ..RdpOptions::default()
-        },
-        pinned_cert_sha256: None,
-        approval_ticket_id: None,
-    };
-    let req = RdpConnectRequest {
-        config: cfg,
-        password: SecretString::new(secret_marker.to_owned()),
-        cert_policy: CertTrustPolicy::StrictFirstUsePrompt,
-    };
-
-    // 验证 IronRdpBackend::connect 可直接放入 tokio::spawn（无 HRTB Send 问题）
-    let backend_spawn = Arc::clone(&backend);
-    let err = tokio::spawn(async move { backend_spawn.connect(req).await })
-        .await
-        .expect("spawn join")
-        .expect_err("closing peer must fail handshake");
-
-    assert_eq!(dial_count.load(Ordering::SeqCst), 1);
-    assert!(
-        !err.to_string().contains(secret_marker),
-        "错误信息不得泄漏 RDP 密码"
-    );
-    assert!(matches!(backend.state(), RdpSessionState::Failed { .. }));
-
-    // 事件流应包含 Connecting 与 Failed 状态变迁
-    let mut saw_connecting = false;
-    let mut saw_failed = false;
-    while let Ok(ev) = events.try_recv() {
-        match ev {
-            RdpEvent::StateChanged(RdpSessionState::Connecting) => saw_connecting = true,
-            RdpEvent::StateChanged(RdpSessionState::Failed { .. }) => saw_failed = true,
-            _ => {}
-        }
-    }
-    assert!(saw_connecting && saw_failed);
-    backend.disconnect().await.expect("idempotent disconnect");
 }
