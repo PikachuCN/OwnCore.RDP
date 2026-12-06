@@ -1,0 +1,24 @@
+[package]
+name = "owncore-server-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "owncore-server"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+owncore-crypto.workspace = true
+owncore-protocol.workspace = true
+owncore-server-core.workspace = true
+owncore-storage.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

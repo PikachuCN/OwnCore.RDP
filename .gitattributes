@@ -1,0 +1,33 @@
+# 全局默认统一使用 LF，保障 Windows / Linux / Vercel 构建一致性
+* text=auto eol=lf
+
+# Windows 脚本使用 CRLF，兼容 PowerShell 5.1 与 cmd.exe
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 显式标记文本源码
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.sql text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.svg text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# 二进制资源
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.zip binary
+*.ocdb binary
+*.ocbackup binary
+*.ocvault binary

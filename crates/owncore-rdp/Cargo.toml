@@ -1,0 +1,27 @@
+[package]
+name = "owncore-rdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ironrdp-cliprdr.workspace = true
+ironrdp-connector.workspace = true
+ironrdp-displaycontrol.workspace = true
+ironrdp-graphics.workspace = true
+ironrdp-pdu.workspace = true
+ironrdp-session.workspace = true
+ironrdp-tls.workspace = true
+ironrdp-tokio.workspace = true
+owncore-crypto.workspace = true
+owncore-protocol.workspace = true
+owncore-proxy.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

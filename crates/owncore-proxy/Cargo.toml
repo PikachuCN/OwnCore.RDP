@@ -1,0 +1,22 @@
+[package]
+name = "owncore-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+owncore-crypto.workspace = true
+owncore-protocol.workspace = true
+reqwest.workspace = true
+russh.workspace = true
+rustls.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true

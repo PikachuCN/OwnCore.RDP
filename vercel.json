@@ -1,0 +1,31 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "outputDirectory": "web",
+  "functions": {
+    "server-vercel/api/index.rs": {
+      "maxDuration": 30
+    }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/server-vercel/api/index" },
+    { "source": "/auth/(.*)", "destination": "/server-vercel/api/index" },
+    { "source": "/pair", "destination": "/server-vercel/api/index" },
+    { "source": "/pair/(.*)", "destination": "/server-vercel/api/index" },
+    { "source": "/admin/(.*)", "destination": "/server-vercel/api/index" },
+    { "source": "/healthz", "destination": "/server-vercel/api/index" },
+    { "source": "/vault", "destination": "/index.html" },
+    { "source": "/account", "destination": "/index.html" },
+    { "source": "/admin", "destination": "/index.html" }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Referrer-Policy", "value": "no-referrer" },
+        { "key": "Cache-Control", "value": "no-store" }
+      ]
+    }
+  ]
+}
