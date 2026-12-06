@@ -6,7 +6,7 @@
 use gpui::{Global, Hsla, Rgba, SharedString, rgba};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{DEFAULT_SKIN_ID, MAX_CARD_RADIUS_PX, MIN_CARD_RADIUS_PX, SkinThemeTokens};
+use crate::manifest::{MAX_CARD_RADIUS_PX, MIN_CARD_RADIUS_PX, SkinThemeTokens};
 
 /// 壁纸模糊半径上限（像素）。
 pub const MAX_WALLPAPER_BLUR_PX: u8 = 24;
@@ -15,7 +15,9 @@ pub const MAX_SCRIM_OPACITY: u8 = 85;
 /// 玻璃通透度上限（百分比）。
 pub const MAX_GLASS_TRANSPARENCY: u8 = 100;
 /// 默认无边框自绘标题栏高度（像素）。
-pub const DEFAULT_TITLEBAR_HEIGHT_PX: f32 = 38.0;
+pub const DEFAULT_TITLEBAR_HEIGHT_PX: f32 = 40.0;
+/// 首次启动默认激活的液态玻璃光学皮肤 ID（确保在 Win10/11 首帧即呈现柔光折射质感）。
+pub const DEFAULT_ACTIVE_SKIN_ID: &str = "aurora-glass";
 /// 默认卡片圆角半径（像素）。
 pub const DEFAULT_CARD_RADIUS_PX: f32 = 14.0;
 /// 默认控件圆角半径（像素）。
@@ -317,7 +319,7 @@ pub struct AppearanceSettings {
 }
 
 fn default_skin_id_string() -> String {
-    DEFAULT_SKIN_ID.to_string()
+    DEFAULT_ACTIVE_SKIN_ID.to_string()
 }
 
 impl Default for AppearanceSettings {
@@ -325,7 +327,7 @@ impl Default for AppearanceSettings {
         Self {
             theme_mode: ThemeMode::System,
             window_material: WindowMaterial::Glass,
-            active_skin_id: DEFAULT_SKIN_ID.to_string(),
+            active_skin_id: DEFAULT_ACTIVE_SKIN_ID.to_string(),
             custom_wallpaper: CustomWallpaperConfig::default(),
             use_custom_wallpaper: false,
             glass: GlassTuning::default(),
@@ -339,7 +341,7 @@ impl AppearanceSettings {
     pub fn normalize(&mut self) {
         self.active_skin_id = self.active_skin_id.trim().to_ascii_lowercase();
         if self.active_skin_id.is_empty() {
-            self.active_skin_id = DEFAULT_SKIN_ID.to_string();
+            self.active_skin_id = DEFAULT_ACTIVE_SKIN_ID.to_string();
         }
         self.custom_wallpaper.normalize();
         if !self.custom_wallpaper.has_any() {
@@ -460,28 +462,30 @@ impl GlassOptics {
             specular_alpha,
             specular_alpha_unfocused,
         ) = if is_dark {
-            let spec = (0.09 + t * 0.10).clamp(0.08, 0.20);
+            // 深邃通透暗琉璃：卡片 0.62..0.78，顶边高光 ~0.14，悬浮菜单/弹窗强制 >= 0.97 杜绝透字
+            let spec = (0.11 + t * 0.07).clamp(0.11, 0.18);
             (
-                (0.82 - t * 0.46 + mica_boost).clamp(0.34, 0.92),
-                (0.74 - t * 0.42 + mica_boost).clamp(0.28, 0.88),
-                (0.78 - t * 0.46 + mica_boost).clamp(0.30, 0.90),
-                (0.80 - t * 0.42 + mica_boost).clamp(0.34, 0.90),
-                (0.88 - t * 0.20 + mica_boost * 0.5).clamp(0.66, 0.95),
-                (0.11 - t * 0.04).clamp(0.05, 0.14),
+                (0.78 - t * 0.16 + mica_boost * 0.45).clamp(0.62, 0.86),
+                (0.70 - t * 0.16 + mica_boost * 0.45).clamp(0.54, 0.80),
+                (0.74 - t * 0.16 + mica_boost * 0.45).clamp(0.58, 0.84),
+                (0.76 - t * 0.16 + mica_boost * 0.45).clamp(0.60, 0.84),
+                0.97,
+                (0.09 - t * 0.03).clamp(0.055, 0.11),
                 spec,
-                (spec * 0.45).clamp(0.035, 0.10),
+                (spec * 0.42).clamp(0.045, 0.08),
             )
         } else {
-            let spec = (0.74 + t * 0.20).clamp(0.72, 0.95);
+            // 纯净亮白磨砂液态玻璃：卡片 0.78..0.88，顶栏 0.72..0.82，顶部纯白镜面高光 ~0.92，浮层强制 >= 0.97
+            let spec = (0.88 + t * 0.06).clamp(0.88, 0.94);
             (
-                (0.86 - t * 0.44 + mica_boost).clamp(0.40, 0.94),
-                (0.78 - t * 0.42 + mica_boost).clamp(0.34, 0.90),
-                (0.82 - t * 0.44 + mica_boost).clamp(0.36, 0.92),
-                (0.84 - t * 0.42 + mica_boost).clamp(0.38, 0.92),
-                (0.91 - t * 0.22 + mica_boost * 0.5).clamp(0.68, 0.96),
-                (0.74 - t * 0.28 + mica_boost * 0.5).clamp(0.44, 0.88),
+                (0.88 - t * 0.10 + mica_boost * 0.25).clamp(0.78, 0.91),
+                (0.80 - t * 0.12 + mica_boost * 0.25).clamp(0.68, 0.84),
+                (0.82 - t * 0.10 + mica_boost * 0.25).clamp(0.72, 0.86),
+                (0.82 - t * 0.10 + mica_boost * 0.25).clamp(0.72, 0.86),
+                0.97,
+                (0.76 - t * 0.14 + mica_boost * 0.25).clamp(0.62, 0.82),
                 spec,
-                (spec * 0.54).clamp(0.38, 0.56),
+                (spec * 0.54).clamp(0.46, 0.54),
             )
         };
 
@@ -656,92 +660,92 @@ impl ResolvedTheme {
                 rgba_u8(234, 234, 238, 1.0),
                 rgba_u8(255, 255, 255, 1.0),
             ),
-            // 活动壁纸或光学渐变网格（应用 computeGlassCSSVars 实时透明度曲线）
+            // 活动壁纸或光学渐变网格（真·液态玻璃：纯净亮白磨砂与深邃通透暗琉璃，悬浮层强制 >= 0.97 零透字）
             (_, true, true) => (
                 canvas_solid,
                 canvas_solid,
-                rgba_u8(16, 18, 26, optics.titlebar_alpha),
-                rgba_u8(14, 16, 23, optics.sidebar_alpha),
-                rgba_u8(18, 20, 28, optics.card_alpha),
-                rgba_u8(28, 30, 40, (optics.card_alpha + 0.08).min(0.95)),
-                rgba_u8(22, 24, 34, optics.card_subtle_alpha),
+                rgba_u8(16, 20, 32, optics.titlebar_alpha),
+                rgba_u8(14, 18, 28, optics.sidebar_alpha),
+                rgba_u8(18, 22, 34, optics.card_alpha),
+                rgba_u8(28, 34, 52, (optics.card_alpha + 0.08).min(0.90)),
+                rgba_u8(16, 20, 32, optics.card_subtle_alpha),
                 rgba_u8(255, 255, 255, optics.inset_alpha),
-                rgba_u8(255, 255, 255, (optics.inset_alpha + 0.04).min(0.22)),
-                rgba_u8(18, 20, 28, optics.modal_alpha),
+                rgba_u8(255, 255, 255, (optics.inset_alpha + 0.05).min(0.18)),
+                rgba_u8(20, 23, 32, optics.modal_alpha.max(0.97)),
             ),
             (_, true, false) => (
                 canvas_solid,
                 canvas_solid,
                 rgba_u8(255, 255, 255, optics.titlebar_alpha),
-                rgba_u8(252, 253, 255, optics.sidebar_alpha),
+                rgba_u8(255, 255, 255, optics.sidebar_alpha),
                 rgba_u8(255, 255, 255, optics.card_alpha),
-                rgba_u8(248, 250, 255, (optics.card_alpha + 0.10).min(0.96)),
-                rgba_u8(246, 248, 253, optics.card_subtle_alpha),
+                rgba_u8(255, 255, 255, (optics.card_alpha + 0.07).min(0.95)),
+                rgba_u8(255, 255, 255, optics.card_subtle_alpha),
                 rgba_u8(255, 255, 255, optics.inset_alpha),
-                rgba_u8(244, 246, 252, (optics.inset_alpha + 0.12).min(0.94)),
-                rgba_u8(255, 255, 255, optics.modal_alpha),
+                rgba_u8(244, 247, 254, (optics.inset_alpha + 0.16).min(0.94)),
+                rgba_u8(255, 255, 255, optics.modal_alpha.max(0.97)),
             ),
-            // Win11 原生 DWM Acrylic 无壁纸透出模式
+            // Win11 原生 DWM Acrylic 无壁纸透出模式（浅色叠加柔亮冷白底釉防预乘发灰，浮层强制 >= 0.97）
             (WindowMaterial::Glass, false, true) => (
                 rgba_u8(0, 0, 0, 0.0),
-                rgba_u8(11, 12, 17, 0.50),
-                rgba_u8(20, 22, 30, 0.56),
-                rgba_u8(15, 16, 22, 0.52),
-                rgba_u8(20, 21, 28, 0.58),
-                rgba_u8(28, 30, 38, 0.68),
-                rgba_u8(24, 25, 33, 0.50),
-                rgba_u8(255, 255, 255, 0.045),
-                rgba_u8(255, 255, 255, 0.08),
-                rgba_u8(20, 21, 28, 0.78),
+                rgba_u8(10, 13, 22, 0.56),
+                rgba_u8(16, 20, 32, 0.68),
+                rgba_u8(14, 18, 28, 0.66),
+                rgba_u8(18, 22, 34, 0.72),
+                rgba_u8(28, 34, 52, 0.80),
+                rgba_u8(16, 20, 32, 0.64),
+                rgba_u8(255, 255, 255, 0.065),
+                rgba_u8(255, 255, 255, 0.11),
+                rgba_u8(20, 23, 32, 0.97),
             ),
             (WindowMaterial::Glass, false, false) => (
                 rgba_u8(0, 0, 0, 0.0),
-                rgba_u8(246, 249, 255, 0.38),
-                rgba_u8(255, 255, 255, 0.58),
-                rgba_u8(252, 253, 255, 0.52),
-                rgba_u8(255, 255, 255, 0.68),
-                rgba_u8(248, 250, 255, 0.80),
-                rgba_u8(244, 246, 251, 0.60),
-                rgba_u8(255, 255, 255, 0.66),
-                rgba_u8(255, 255, 255, 0.86),
-                rgba_u8(255, 255, 255, 0.82),
+                rgba_u8(246, 249, 255, 0.68),
+                rgba_u8(255, 255, 255, 0.78),
+                rgba_u8(255, 255, 255, 0.78),
+                rgba_u8(255, 255, 255, 0.84),
+                rgba_u8(255, 255, 255, 0.92),
+                rgba_u8(248, 250, 255, 0.78),
+                rgba_u8(255, 255, 255, 0.76),
+                rgba_u8(242, 246, 254, 0.92),
+                rgba_u8(255, 255, 255, 0.97),
             ),
-            // Win11 原生 DWM Mica 无壁纸透出模式
+            // Win11 原生 DWM Mica 无壁纸透出模式（浅色叠加柔亮冷白底釉防发灰，浮层强制 >= 0.97）
             (WindowMaterial::Mica, false, true) => (
                 rgba_u8(0, 0, 0, 0.0),
-                rgba_u8(11, 12, 16, 0.62),
-                rgba_u8(16, 17, 23, 0.72),
-                rgba_u8(14, 15, 20, 0.70),
-                rgba_u8(20, 21, 27, 0.72),
-                rgba_u8(28, 29, 36, 0.80),
-                rgba_u8(24, 25, 31, 0.68),
-                rgba_u8(255, 255, 255, 0.06),
-                rgba_u8(255, 255, 255, 0.10),
-                rgba_u8(20, 21, 26, 0.86),
+                rgba_u8(10, 13, 22, 0.68),
+                rgba_u8(16, 20, 32, 0.76),
+                rgba_u8(14, 18, 28, 0.74),
+                rgba_u8(18, 22, 34, 0.78),
+                rgba_u8(28, 34, 52, 0.86),
+                rgba_u8(16, 20, 32, 0.72),
+                rgba_u8(255, 255, 255, 0.07),
+                rgba_u8(255, 255, 255, 0.12),
+                rgba_u8(20, 23, 32, 0.97),
             ),
             (WindowMaterial::Mica, false, false) => (
                 rgba_u8(0, 0, 0, 0.0),
-                rgba_u8(249, 250, 253, 0.58),
-                rgba_u8(250, 251, 254, 0.72),
-                rgba_u8(248, 249, 252, 0.72),
-                rgba_u8(255, 255, 255, 0.78),
-                rgba_u8(245, 247, 252, 0.88),
-                rgba_u8(244, 245, 249, 0.74),
-                rgba_u8(255, 255, 255, 0.72),
-                rgba_u8(244, 245, 249, 0.86),
+                rgba_u8(248, 250, 255, 0.76),
+                rgba_u8(255, 255, 255, 0.82),
+                rgba_u8(255, 255, 255, 0.82),
                 rgba_u8(255, 255, 255, 0.88),
+                rgba_u8(255, 255, 255, 0.94),
+                rgba_u8(248, 250, 255, 0.82),
+                rgba_u8(255, 255, 255, 0.80),
+                rgba_u8(242, 246, 254, 0.92),
+                rgba_u8(255, 255, 255, 0.97),
             ),
         };
 
-        // 1px Hairline 描边
+        // 1px Hairline 描边（浅色冷灰 rgba(15,23,42,0.08)，深色微白 rgba(255,255,255,0.10)）
         let border_hairline = if let Some(ov) = palette_ov
             .and_then(|p| p.border.as_deref())
             .and_then(parse_hex_color)
         {
             Hsla::from(ov)
         } else if is_dark {
-            let alpha = if has_backdrop && effective_material.is_translucent() {
-                0.11
+            let alpha = if effective_material.is_translucent() {
+                0.10
             } else {
                 0.08
             };
@@ -749,19 +753,19 @@ impl ResolvedTheme {
         } else if effective_material == WindowMaterial::Solid {
             rgba_u8(228, 228, 231, 0.90)
         } else {
-            rgba_u8(24, 24, 27, 0.09)
+            rgba_u8(15, 23, 42, 0.08)
         };
 
         let border_strong = if is_dark {
-            rgba_u8(255, 255, 255, 0.15)
+            rgba_u8(255, 255, 255, 0.16)
         } else {
-            rgba_u8(24, 24, 27, 0.15)
+            rgba_u8(15, 23, 42, 0.14)
         };
 
         let border_subtle = if is_dark {
             rgba_u8(255, 255, 255, 0.06)
         } else {
-            rgba_u8(24, 24, 27, 0.06)
+            rgba_u8(15, 23, 42, 0.055)
         };
 
         // 顶部 1px 镜面高光（窗口失焦时自动调暗，完全对齐 ClashTest）
@@ -773,12 +777,12 @@ impl ResolvedTheme {
             optics,
         );
 
-        // 护眼暗角/浅色遮罩（Layer 1）
+        // 护眼暗角/浅色遮罩（Layer 1：保持极光与壁纸柔润通透，避免过度冲白发平）
         let scrim_overlay = if has_backdrop {
             if is_dark {
-                rgba_u8(6, 7, 11, optics.scrim_alpha)
+                rgba_u8(6, 9, 18, (optics.scrim_alpha * 0.62).min(0.56))
             } else {
-                rgba_u8(248, 250, 253, (optics.scrim_alpha * 0.82).min(0.75))
+                rgba_u8(250, 252, 255, (optics.scrim_alpha * 0.42).min(0.38))
             }
         } else {
             rgba_u8(0, 0, 0, 0.0)
@@ -901,7 +905,7 @@ impl ResolvedTheme {
             has_backdrop,
             window_focused,
             active_skin_id: if settings.active_skin_id.trim().is_empty() {
-                DEFAULT_SKIN_ID.to_string()
+                DEFAULT_ACTIVE_SKIN_ID.to_string()
             } else {
                 settings.active_skin_id.clone()
             },
@@ -1023,9 +1027,9 @@ fn compute_specular_colors(
             optics.specular_alpha_unfocused
         }
     } else if is_dark {
-        if window_focused { 0.10 } else { 0.05 }
+        if window_focused { 0.14 } else { 0.06 }
     } else if window_focused {
-        0.88
+        0.92
     } else {
         0.50
     };
@@ -1037,11 +1041,11 @@ fn compute_specular_colors(
             (optics.specular_alpha_unfocused * 0.92).max(0.03)
         }
     } else if is_dark {
-        if window_focused { 0.11 } else { 0.045 }
+        if window_focused { 0.14 } else { 0.055 }
     } else if window_focused {
-        0.88
+        0.92
     } else {
-        0.45
+        0.48
     };
 
     (

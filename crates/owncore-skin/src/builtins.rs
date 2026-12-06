@@ -69,32 +69,34 @@ fn builtin_aurora_glass_skin() -> SkinPackage {
     let clear = GlassTuning::for_preset(GlassPreset::Clear);
 
     let dark_mesh = GradientMeshSpec {
-        angle_deg: 155.0,
+        angle_deg: 152.0,
         linear_stops: vec![
-            LinearStop::new(0.00, "#070b16"),
-            LinearStop::new(0.52, "#0b1122"),
-            LinearStop::new(1.00, "#090d1a"),
+            LinearStop::new(0.00, "#060a16"),
+            LinearStop::new(0.50, "#0b1328"),
+            LinearStop::new(1.00, "#070c1b"),
         ],
         radials: vec![
-            RadialOrb::new(0.14, 0.12, 0.68, 0.58, "#3b82f6", 0.44, 0.70),
-            RadialOrb::new(0.86, 0.18, 0.60, 0.52, "#38bdf8", 0.34, 0.68),
-            RadialOrb::new(0.52, 0.90, 0.64, 0.56, "#6366f1", 0.38, 0.72),
-            RadialOrb::new(0.88, 0.82, 0.46, 0.42, "#14b8a6", 0.24, 0.70),
+            RadialOrb::new(0.14, 0.12, 0.70, 0.60, "#3b82f6", 0.48, 0.72),
+            RadialOrb::new(0.86, 0.16, 0.62, 0.54, "#38bdf8", 0.38, 0.70),
+            RadialOrb::new(0.50, 0.90, 0.68, 0.58, "#6366f1", 0.44, 0.74),
+            RadialOrb::new(0.86, 0.82, 0.48, 0.44, "#2dd4bf", 0.28, 0.70),
+            RadialOrb::new(0.18, 0.80, 0.44, 0.40, "#818cf8", 0.24, 0.70),
         ],
     };
 
     let light_mesh = GradientMeshSpec {
-        angle_deg: 160.0,
+        angle_deg: 156.0,
         linear_stops: vec![
-            LinearStop::new(0.00, "#eef4ff"),
-            LinearStop::new(0.50, "#e6f0ff"),
-            LinearStop::new(1.00, "#edf4fb"),
+            LinearStop::new(0.00, "#e8f1ff"),
+            LinearStop::new(0.50, "#dfeaff"),
+            LinearStop::new(1.00, "#e9f3fb"),
         ],
         radials: vec![
-            RadialOrb::new(0.14, 0.12, 0.68, 0.58, "#60a5fa", 0.46, 0.70),
-            RadialOrb::new(0.86, 0.16, 0.58, 0.50, "#7dd3fc", 0.44, 0.68),
-            RadialOrb::new(0.54, 0.90, 0.62, 0.54, "#a5b4fc", 0.42, 0.72),
-            RadialOrb::new(0.16, 0.84, 0.46, 0.42, "#99f6e4", 0.32, 0.70),
+            RadialOrb::new(0.12, 0.12, 0.72, 0.62, "#60a5fa", 0.44, 0.72),
+            RadialOrb::new(0.88, 0.14, 0.62, 0.54, "#7dd3fc", 0.46, 0.70),
+            RadialOrb::new(0.52, 0.92, 0.68, 0.58, "#a5b4fc", 0.46, 0.74),
+            RadialOrb::new(0.14, 0.84, 0.50, 0.44, "#99f6e4", 0.36, 0.70),
+            RadialOrb::new(0.84, 0.78, 0.46, 0.42, "#c4b5fd", 0.30, 0.72),
         ],
     };
 
@@ -132,31 +134,32 @@ fn builtin_amber_mist_skin() -> SkinPackage {
     let balanced = GlassTuning::for_preset(GlassPreset::Balanced);
 
     let dark_mesh = GradientMeshSpec {
-        angle_deg: 160.0,
+        angle_deg: 158.0,
         linear_stops: vec![
-            LinearStop::new(0.00, "#120d0a"),
-            LinearStop::new(0.50, "#19120d"),
-            LinearStop::new(1.00, "#110c0b"),
+            LinearStop::new(0.00, "#130d09"),
+            LinearStop::new(0.50, "#1c130d"),
+            LinearStop::new(1.00, "#120c0c"),
         ],
         radials: vec![
-            RadialOrb::new(0.16, 0.14, 0.66, 0.56, "#f59e0b", 0.36, 0.70),
-            RadialOrb::new(0.86, 0.20, 0.58, 0.50, "#f97316", 0.28, 0.68),
-            RadialOrb::new(0.54, 0.88, 0.62, 0.54, "#e11d48", 0.22, 0.72),
-            RadialOrb::new(0.14, 0.84, 0.44, 0.40, "#d97706", 0.22, 0.70),
+            RadialOrb::new(0.15, 0.13, 0.68, 0.58, "#f59e0b", 0.40, 0.72),
+            RadialOrb::new(0.86, 0.18, 0.60, 0.52, "#fb923c", 0.32, 0.70),
+            RadialOrb::new(0.54, 0.90, 0.64, 0.56, "#f43f5e", 0.24, 0.72),
+            RadialOrb::new(0.14, 0.84, 0.46, 0.42, "#d97706", 0.26, 0.70),
         ],
     };
 
     let light_mesh = GradientMeshSpec {
-        angle_deg: 160.0,
+        angle_deg: 158.0,
         linear_stops: vec![
-            LinearStop::new(0.00, "#fdf8f1"),
-            LinearStop::new(0.52, "#faf1e4"),
-            LinearStop::new(1.00, "#f8f2ec"),
+            LinearStop::new(0.00, "#fcf5eb"),
+            LinearStop::new(0.52, "#f8ecdc"),
+            LinearStop::new(1.00, "#f7efe8"),
         ],
         radials: vec![
-            RadialOrb::new(0.16, 0.12, 0.66, 0.56, "#fbbf24", 0.38, 0.70),
-            RadialOrb::new(0.86, 0.18, 0.58, 0.50, "#fdba74", 0.42, 0.68),
-            RadialOrb::new(0.50, 0.90, 0.60, 0.54, "#fda4af", 0.30, 0.72),
+            RadialOrb::new(0.15, 0.12, 0.68, 0.58, "#fbbf24", 0.42, 0.72),
+            RadialOrb::new(0.86, 0.18, 0.60, 0.52, "#fdba74", 0.46, 0.70),
+            RadialOrb::new(0.50, 0.90, 0.64, 0.56, "#fda4af", 0.34, 0.72),
+            RadialOrb::new(0.16, 0.84, 0.46, 0.42, "#fde68a", 0.36, 0.70),
         ],
     };
 
@@ -194,30 +197,30 @@ fn builtin_emerald_depth_skin() -> SkinPackage {
     let frosted = GlassTuning::for_preset(GlassPreset::Frosted);
 
     let dark_mesh = GradientMeshSpec {
-        angle_deg: 160.0,
+        angle_deg: 158.0,
         linear_stops: vec![
-            LinearStop::new(0.00, "#061210"),
-            LinearStop::new(0.52, "#091819"),
-            LinearStop::new(1.00, "#071115"),
+            LinearStop::new(0.00, "#051311"),
+            LinearStop::new(0.52, "#081c1d"),
+            LinearStop::new(1.00, "#071318"),
         ],
         radials: vec![
-            RadialOrb::new(0.14, 0.14, 0.66, 0.56, "#10b981", 0.36, 0.70),
-            RadialOrb::new(0.86, 0.18, 0.60, 0.52, "#14b8a6", 0.30, 0.68),
-            RadialOrb::new(0.54, 0.90, 0.64, 0.56, "#0ea5e9", 0.28, 0.72),
+            RadialOrb::new(0.14, 0.14, 0.68, 0.58, "#10b981", 0.40, 0.72),
+            RadialOrb::new(0.86, 0.16, 0.62, 0.54, "#2dd4bf", 0.34, 0.70),
+            RadialOrb::new(0.52, 0.90, 0.66, 0.58, "#38bdf8", 0.32, 0.72),
         ],
     };
 
     let light_mesh = GradientMeshSpec {
-        angle_deg: 160.0,
+        angle_deg: 158.0,
         linear_stops: vec![
-            LinearStop::new(0.00, "#edfbf5"),
-            LinearStop::new(0.52, "#e8f8f5"),
-            LinearStop::new(1.00, "#edf6fa"),
+            LinearStop::new(0.00, "#e6f9f2"),
+            LinearStop::new(0.52, "#e1f6f3"),
+            LinearStop::new(1.00, "#e8f3fa"),
         ],
         radials: vec![
-            RadialOrb::new(0.14, 0.12, 0.66, 0.56, "#34d399", 0.36, 0.70),
-            RadialOrb::new(0.86, 0.18, 0.58, 0.50, "#2dd4bf", 0.34, 0.68),
-            RadialOrb::new(0.52, 0.90, 0.60, 0.54, "#7dd3fc", 0.34, 0.72),
+            RadialOrb::new(0.14, 0.12, 0.68, 0.58, "#34d399", 0.40, 0.72),
+            RadialOrb::new(0.86, 0.18, 0.60, 0.52, "#5eead4", 0.40, 0.70),
+            RadialOrb::new(0.52, 0.90, 0.64, 0.56, "#7dd3fc", 0.40, 0.72),
         ],
     };
 

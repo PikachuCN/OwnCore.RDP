@@ -199,6 +199,70 @@ fn resolved_theme_tokens_focus_dimming_and_fonts() {
     assert_eq!(focused.fonts.mono_family.as_ref(), "Cascadia Code");
     assert!(focused.fonts.mono_fallbacks.contains(&"Consolas"));
 
+    // 验证默认激活皮肤为 aurora-glass（首帧即呈现液态玻璃光学渐变），
+    // 且所有模式下 modal_surface 不透明度强制 >= 0.95 彻底杜绝底层透字叠影
+    let default_settings = AppearanceSettings::default();
+    assert_eq!(default_settings.active_skin_id, "aurora-glass");
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for mat in [
+            WindowMaterial::Glass,
+            WindowMaterial::Mica,
+            WindowMaterial::Solid,
+        ] {
+            for has_backdrop in [false, true] {
+                for trans in [0u8, 52, 100] {
+                    let s = AppearanceSettings {
+                        theme_mode: mode,
+                        window_material: mat,
+                        glass: GlassTuning {
+                            glass_transparency: trans,
+                            ..GlassTuning::default()
+                        },
+                        ..AppearanceSettings::default()
+                    };
+                    let t = ResolvedTheme::resolve(&s, None, false, has_backdrop, true);
+                    assert!(
+                        t.modal_surface.a >= 0.95,
+                        "modal_surface 必须 >= 0.95 防止浮层透字，实际 {} ({mode:?}, {mat:?}, backdrop={has_backdrop}, t={trans})",
+                        t.modal_surface.a
+                    );
+                }
+            }
+        }
+    }
+
+    // 验证浅色液态玻璃卡片亮白磨砂（alpha 0.78..0.91）且亮度高于背景绝不发灰
+    let light_glass = ResolvedTheme::resolve(
+        &AppearanceSettings {
+            theme_mode: ThemeMode::Light,
+            window_material: WindowMaterial::Glass,
+            ..AppearanceSettings::default()
+        },
+        None,
+        false,
+        true,
+        true,
+    );
+    assert!(light_glass.card_bg.a >= 0.78 && light_glass.card_bg.a <= 0.91);
+    assert!(light_glass.card_bg.l >= 0.95);
+    assert!(light_glass.titlebar_bg.a >= 0.72 && light_glass.titlebar_bg.a <= 0.86);
+    assert!(light_glass.specular_top.a >= 0.88);
+
+    // 验证深色液态玻璃卡片通透暗琉璃（alpha 0.62..0.86）
+    let dark_glass = ResolvedTheme::resolve(
+        &AppearanceSettings {
+            theme_mode: ThemeMode::Dark,
+            window_material: WindowMaterial::Glass,
+            ..AppearanceSettings::default()
+        },
+        None,
+        true,
+        true,
+        true,
+    );
+    assert!(dark_glass.card_bg.a >= 0.62 && dark_glass.card_bg.a <= 0.86);
+    assert!(dark_glass.specular_top.a >= 0.11);
+
     // 验证皮肤自定义圆角与 ThemeMode "auto" 兼容反序列化
     let custom_tokens = SkinThemeTokens {
         accent_color: Some("#f59e0b".to_string()),
