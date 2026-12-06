@@ -17,7 +17,7 @@ OwnCore.RDP 采用「**零知识云端控制面 + 手机本地高敏 Vault + 内
 1. **服务端盲态（Zero-Knowledge Control Plane）**：服务端仅托管身份认证元数据、短效配对状态、经客户端加密的云端密文库条目（`vault_items`）以及手机 Vault 非敏感主机索引（`phone_vault_refs`）。服务端从不接触用户的保险库主口令、`VaultMasterKey (VMK)` 或任意 RDP 明文密码。
 2. **手机本地隔离（Phone Vault）**：高敏主机凭据可完全留在手机浏览器本地 `IndexedDB` 中，永不入云；每次桌面连接时由手机通过 `P-256 ECDH` 端到端信封定向加密给当前桌面会话的临时公钥，桌面消费后服务端瞬时擦除密文。
 3. **客户端三运行态隔离**：桌面端支持**云端 2FA 内存会话（`CloudSession`，默认）**、**个人工作站本地离线加密库（`LocalOffline`，`.ocdb`）**与**公共电脑零落地访客模式（`GuestZeroDisk`）**，按终端信任级别精准控制磁盘持久化边界。
-4. **全链路单一纯 Rust 密码学栈**：桌面客户端网络与 TLS 路径统一锁定 `rustls 0.23` + `ring` 提供器（禁用 `openssl-sys`、`native-tls` 与 `aws-lc-rs`），密码学原语统一收敛于纯叶子包 `crates/owncore-crypto`（零网络、零磁盘 I/O、零数据库依赖）。
+4. **全链路单一纯 Rust 密码学栈与 Windows 原生 RDP 安全栈**：桌面客户端控制面与代理（HTTPS/SSH）路径统一锁定 `rustls 0.23` + `ring` 提供器（禁用 `openssl-sys`、`native-tls` 与 `aws-lc-rs`），密码学原语统一收敛于纯叶子包 `crates/owncore-crypto`（零网络、零磁盘 I/O、零数据库依赖）；RDP 远程桌面会话直接由 Windows 原生 `mstscax.dll` ActiveX 执行 CredSSP/NLA 与原生证书校验。
 
 ---
 
@@ -176,7 +176,7 @@ OwnCore.RDP 采用「**零知识云端控制面 + 手机本地高敏 Vault + 内
 - **会话与生命周期擦除**：
   - `VaultManager::lock()` 与 `Drop` 逐项清零 `secrets`、`proxies` 内联凭据、`session_token` 与 `vmk`，并清空全部内存资产表。
   - `ControlPlaneClient` 的 `HttpRequestData` 在 `Drop` 时原地清零全部请求头值（含 `Authorization`）与请求体字节，且 `Debug` 自动脱敏 `Authorization` 头；客户端直连默认禁用 Cookie、自动重定向与隐式系统代理劫持（`Policy::none()` + `.no_proxy()`）。
-  - `IronRdpBackend` 仅在启用自动重连时于后台任务内存持有 `SecretString` 密码（断连或退出自动清零）；未启用自动重连则在初始握手完成后立即 `drop` 销毁密码。
+  - Windows 原生 `mstscax.dll` COM 宿主（`crates/owncore-rdp/src/mstscax_com.rs`）通过 `IMsTscNonScriptable::put_ClearTextPassword` 注入临时 UTF-16 `BSTR` 密码后，**立即原地覆写清零 `BSTR` 原始字节再执行 `SysFreeString`**；并在连接点 `OnLoginComplete` 回调与会话关闭（`Close`）时再次写入空串实施二次擦除。
 - **零重分配序列化防旧堆块残留**：
   - `crates/owncore-vault/src/local_store.rs` 中的 `serialize_json_zeroizing` 与 `export.rs` 中的 `export_csv_bytes` 采用两遍写入：第一遍由 `CountingWriter` 零分配计算精确字节数 `n`，第二遍一次性分配容量为 `n` 的 `Zeroizing<Vec<u8>>` 并经 `NoReallocWriter` 写入，确保任意体积载荷（含超 1 KiB 保险库或 SSH 私钥）在序列化期间均不触发 `Vec` 扩容复制，杜绝旧堆块残留明文副本。
   - 快照内容摘要 `compute_snapshot_content_sha256` 使用 `Sha256StreamWriter` 流式直写哈希，不在堆上构造完整明文 JSON。
@@ -187,15 +187,30 @@ OwnCore.RDP 采用「**零知识云端控制面 + 手机本地高敏 Vault + 内
 - 所有本地磁盘持久化与导出入口（`LocalVaultStore`、`atomic_write_bytes`、`BackupManager`、`export_ocbackup_to_file`、`export_csv_to_file`、`VaultManager::persist_local`、`VaultManager::create_auto_backup`）在创建目录或触碰文件系统前均强制调用 `ensure_disk_write_allowed(mode)`，在 `GuestZeroDisk` 下恒定拦截并返回 `VaultError::DiskWriteForbiddenInGuestMode`。
 - 切换至 `GuestZeroDisk` 时立即断开 `local_store` 句柄、强制置 `auto_backup_enabled = false`，且 `VaultManager::maybe_persist_local()` 保证为零 I/O 空操作。
 
-### 5.3 RDP TOFU 证书钉扎、NLA 防降级与群控急停
+### 5.3 原生 `mstscax.dll` ActiveX 安全模型、零残留策略与群控急停
 
-核心实现位于 `crates/owncore-rdp/src/cert_store.rs`、`ironrdp_impl.rs` 与 `broadcast.rs`：
+核心实现位于 `crates/owncore-rdp/src/mstscax_com.rs`、`tunnel.rs`、`host_window.rs` 与 `broadcast.rs`：
 
-- **禁止旧版弱加密与 NLA 降级**：`IronRdpBackend::build_ironrdp_config` 永久禁用传统 RDP 安全层（`enable_standard_rdp_security = false`）；当开启 NLA 时强制 `enable_credssp = true` 且 `enable_tls = false`，防止中间人诱导静默降级跳过 CredSSP 认证。
-- **真实 TLS 1.2/1.3 验签与 TOFU 证书钉扎**：`TofuServerCertVerifier` 限定仅协商 TLS 1.3 / TLS 1.2 并禁用 TLS 会话恢复（确保 CredSSP 通道绑定获取完整服务器证书与 SPKI 公钥），通过 `rustls::crypto::ring` 的 `verify_tls12_signature` / `verify_tls13_signature` 执行真实密码学签名校验：
-  - 主机已配置 `pinned_cert_sha256` 时，以常量时间比对叶子证书 DER 的小写 64 位 SHA-256 指纹；发生任何变化立即中止握手返回 `RdpError::CertificateMismatch`，并强制停止自动重连。
-  - 未钉扎主机的默认策略为 `CertTrustPolicy::StrictFirstUsePrompt`（首次连接即中止握手并返回 `CertificateFirstUse` 交由上层展示证书主体、颁发者、有效期与指纹待用户确认）；首次连接通过后，后续自动重连一律强制锁定该证书指纹，阻断重连窗口期的中间人换证。
-- **协议层群控紧急熔断**：`BroadcastController` 内置 `Ctrl+Alt+Pause` 全局紧急熔断检测器，触发瞬间停止广播并向所有活跃会话并发发送 `RdpInputEvent::ReleaseAllModifiers`，避免修饰键卡死导致误操作。
+- **强制 NLA（CredSSP）与原生服务器证书校验提示**：
+  - 宿主初始化 `MsRdpClient10NotSafeForScripting`（按需回退至 `MsRdpClient9` / `MsRdpClient8`）时，强制写入 `EnableCredSspSupport = true` 启用网络级身份验证（NLA/CredSSP），并强制配置 `AuthenticationLevel = 2`（由 Windows 原生校验服务器证书并在不受信任或主机名失配时弹出安全提示供用户确认，严禁静默绕过证书验证）。
+- **`PublicMode = false` 与 `IMsRdpClientNonScriptable5` 四项凭据保存禁令强制回读校验**：
+  - 配置 `PublicMode = false` 以允许 Windows 原生证书记忆，同时严格阻断 ActiveX 控件向系统凭据管理器保存密码或绕过保险库弹窗索密；
+  - 建连前强制通过 `IMsRdpClientNonScriptable5`（`{4F6996D5-D7B1-412C-B0FF-063718566907}`）将以下 4 项安全开关全部写入 `0`（`VARIANT_FALSE`），并**逐项回读核验全为 `0`**（任一项回读非 `0` 立即中止建连，实现失败关闭）：
+    - `PromptForCredentials = 0`（禁止向用户弹窗提示输入凭据）
+    - `AllowCredentialSaving = 0`（禁止将 RDP 凭据保存至 Windows 凭据管理器）
+    - `PromptForCredsOnClient = 0`（禁止客户端侧凭据交互弹窗）
+    - `AllowPromptingForCredentials = 0`（禁止触发任何凭据输入提示流程）
+- **零磁盘位图缓存与最小重定向收敛**：
+  - 强制配置 `BitmapPeristence = 0` 与 `CachePersistenceActive = 0`，彻底关闭 `mstscax.dll` 本地持久化位图缓存文件（避免远程桌面敏感画面落盘，保障公共机零落地访客模式）。
+  - 默认关闭非必要外设重定向（`RedirectPrinters`、`RedirectPorts`、`RedirectSmartCards`、`RedirectDevices`、`RedirectPOSDevices`、`AudioCaptureRedirectionMode` 均置为 `false`）；剪贴板、本地驱动器映射与音频播放按主机 `RdpOptions` 显式授权控制。
+- **`BSTR` 凭据注入后原地清零与 `OnLoginComplete` 二次擦除**：
+  - 经 `IMsTscNonScriptable`（`{C1E6743A-41C1-4A74-832A-0DD06C1C7A0E}`）vtable 槽位 3（`put_ClearTextPassword`）传入临时分配的 UTF-16 `BSTR` 密码，**调用返回后立即原地覆写清零整个 `BSTR` 字节区间再调用 `SysFreeString`**；
+  - 收到 `IMsTscAxEvents::OnLoginComplete` 回调后，以及会话关闭/断开（`Close`）时，均立即再次写入空字符串执行二次擦除，将控件内部密码驻留窗口压缩至最低。
+- **代理模式一次性 `127.0.0.1:0` 本地回环隧道**：
+  - 主机解析为 `Direct` 时，完全不启动本地回环监听，直接将真实 `host:port` 交给 `mstscax.dll`（零本地端口暴露、零额外证书主机名告警）；
+  - 主机命中代理（`Socks5` / `HttpConnect` / `System` / `SshJump`）时，先通过 `owncore_proxy::ProxyDialer::dial` 建好上游隧道流，再在 `127.0.0.1:0` 上临时启动一次性 `TcpListener`：强制 **`30 秒` accept 超时**、**接入首个本地连接后立即关闭监听 Socket**（拒绝二次连接）并执行单连接双向转发；会话断开或取消时即刻中止任务并释放端口。
+- **窗口层群控紧急熔断**：
+  - `BroadcastController` 仅向经 `find_mstscax_input_hwnd` 精确定位的 ActiveX 内部输入句柄（`UIMainClass -> UIContainerClass -> IHWindowClass`）投递输入事件，并内置 `Ctrl+Alt+Pause` 全局紧急熔断检测器，触发瞬间停止广播并向所有受控会话释放修饰键，避免修饰键卡死导致误操作。
 
 ### 5.4 代理池与 SSH 跳板机失败关闭指纹校验
 
@@ -203,7 +218,7 @@ OwnCore.RDP 采用「**零知识云端控制面 + 手机本地高敏 Vault + 内
 
 - **SOCKS5**：默认启用 `remote_dns = true`（对域名严格使用 `ATYP = 0x03` 交由远端代理服务器解析），防止内网主机名在本地 DNS 泄露；RFC 1929 用户名/密码子协商包构造于 `Zeroizing` 缓冲并在发送后立即释放清零。
 - **HTTP / HTTPS CONNECT**：严格拦截目标主机与 Basic 凭据中的 `\r`、`\n`、`\0`（防范 CRLF 请求走私/头注入）；精确预分配 `Zeroizing` 缓冲构造 `Proxy-Authorization: Basic` 请求头避免重分配；响应头逐字节读取至 `\r\n\r\n` 且限制上限 `16 KiB`；HTTPS 代理强制 TLS 1.2+ 与 `rustls-platform-verifier` 操作系统信任库校验。
-- **SSH 跳板机失败关闭主机指纹校验**：基于 `russh 0.65`（`ring` 后端）直出异步 `direct-tcpip` 隧道流（无需本地 `127.0.0.1` 端口监听转发）。`ProxyDialer::new()` 默认锁定失败关闭策略 **`SshHostKeyPolicy::PinnedOnly`**：
+- **SSH 跳板机失败关闭主机指纹校验**：基于 `russh 0.65`（`ring` 后端）直出异步 `direct-tcpip` 隧道流（`owncore-proxy` 本身不常驻本地端口转发服务；仅在交由 `mstscax.dll` 建连时由 `owncore-rdp/src/tunnel.rs` 临时拉起一次性 `127.0.0.1:0` 接连即关回环桥接）。`ProxyDialer::new()` 默认锁定失败关闭策略 **`SshHostKeyPolicy::PinnedOnly`**：
   - 未配置 `ssh_host_key_sha256` 时默认直接拒绝连接（返回 `ProxyError::HostKeyUntrusted`），仅当调用方显式切换到 `TrustOnFirstUse` 回调模式确认指纹后才允许首次建连；
   - 只要配置了 `ssh_host_key_sha256`，在任何策略下均执行常量时间 SHA-256 指纹比对，不匹配即中止握手返回 `ProxyError::HostKeyMismatch`；
   - SSH 会话复用池键仅保存包含认证材料的 SHA-256 摘要（`pool_auth_digest`，中间缓冲由 `Zeroizing` 托管），避免明文密码或私钥滞留池键。
@@ -215,8 +230,12 @@ OwnCore.RDP 采用「**零知识云端控制面 + 手机本地高敏 Vault + 内
 为避免过度承诺，特此明确以下安全与测试边界：
 
 1. **不防御已被沦陷的终端内存读取**：本系统无法阻止已在用户电脑或手机上获得代码执行、恶意木马驻留、键盘记录或特权调试器权限的攻击者读取运行中进程的内存明文（包括已解锁的 VMK、活跃 RDP 会话凭据或浏览器内存态密钥）或截取屏幕画面。在不受信任的公共终端上，请仅使用「公共机零落地访客模式」并配合「手机逐次强审批 + 手机本地 Vault」。
-2. **运行时与反序列化清零边界**：
+2. **运行时、原生 COM 与反序列化清零边界**：
    - 在浏览器 JavaScript 环境中，字符串为不可变对象且生命周期由垃圾回收器管理，`web/js/crypto.js` 的 `zeroizeBytes` 仅能原地擦除 `Uint8Array` 原始字节缓冲，无法保证清除已分配的 JS 字符串副本。
    - 在 Rust 客户端调用 `serde_json::from_slice` 反序列化含转义字符的 JSON 字符串时，标准反序列化库内部可能短暂使用临时 scratch 缓冲，属于标准库层面的尽力而为清零边界。
-3. **非加密元数据可见性与口令强度**：`.ocdb`、`.ocbackup` 与 `.ocvault` 的外层清单头保留非敏感元数据（格式版本、时间戳、资产计数、KDF 参数及内容摘要）以便不解密预览与去重；若本地文件泄露，加密强度取决于主口令熵值，请避免使用弱口令。
-4. **当前测试与实机验收边界**：上述密码学原语、服务端原子事务、防重放、防伪造限流、代理/RDP 协议处理及 Rust 与 WebCrypto 跨语言互操作均已通过工作区自动化单元与集成测试验证；当前离线与 Windows 沙箱环境下尚未联网实测 `vercel build` 上云构建、真机手机浏览器 WebAuthn 生物识别与真实 Windows RDP 服务器连接。生产上线前请对照 [`docs/DEPLOYMENT_VERCEL.md`](DEPLOYMENT_VERCEL.md) 的首次部署核对清单完成真机端到端验收。
+   - Windows 原生 `mstscax.dll` 为操作系统闭源 COM 组件，其内部 CredSSP/SSPI 凭据缓存与堆回收策略由 Windows 掌控；OwnCore.RDP 通过 `BSTR` 原地清零、`OnLoginComplete`/`Close` 二次写入空串、`IMsRdpClientNonScriptable5` 四项禁令强制回读校验与禁用位图缓存落实客户端可控范围内的最大防护，但不能代替操作系统对进程内闭源 DLL 私有内存的回收语义。
+3. **代理模式本地一次性 `127.0.0.1:0` 回环监听窗口边界**：
+   - 遵循 `AGENTS.md` 第 6.4 节诚实汇报原则，明确声明：仅当主机经代理（SOCKS5 / HTTP CONNECT / 系统代理 / SSH 跳板机）建连时，`owncore-rdp/src/tunnel.rs` 会在本机 `127.0.0.1:<随机端口>` 短暂开启一次性监听窗口供 `mstscax.dll` 接入。尽管已施加**仅绑定 `127.0.0.1`、`30 秒` accept 超时、接入首个连接后立即关闭监听 Socket** 以及**会话退出即终止转发**等收口措施，但在监听开启到 `mstscax.dll` 完成本地接通的极短时间窗内，同一终端上的恶意本地进程理论上仍可能抢占该端口（从而劫持或打断本次代理隧道连接；不过 RDP 密码仅经进程内 COM 接口注入至 `mstscax.dll`，本地监听端口本身不会对外吐出凭据）。该机制不防御已被本地恶意软件沦陷的终端；直连主机不开启任何本地回环监听。
+   - 此外，代理模式下 `mstscax.dll` 见到的连接地址为 `127.0.0.1`，在 `AuthenticationLevel = 2` 下若远端服务器证书未签发给回环地址，Windows 原生校验将提示证书主机名不匹配，需由用户人工核对目标服务器证书主体与指纹后确认放行。
+4. **非加密元数据可见性与口令强度**：`.ocdb`、`.ocbackup` 与 `.ocvault` 的外层清单头保留非敏感元数据（格式版本、时间戳、资产计数、KDF 参数及内容摘要）以便不解密预览与去重；若本地文件泄露，加密强度取决于主口令熵值，请避免使用弱口令。
+5. **当前测试与实机验收边界**：上述密码学原语、服务端原子事务、防重放、防伪造限流、代理/一次性本地回环隧道、`mstscax.dll` COM 探针与属性回读校验、群控坐标与急停逻辑及 Rust 与 WebCrypto 跨语言互操作均已通过工作区自动化单元与集成测试验证；当前离线与 Windows 沙箱环境下尚未联网实测 `vercel build` 上云构建与真机手机浏览器 WebAuthn 生物识别（生产环境原生 `mstscax.dll` 与远端 Windows RDP 服务器的完整连接体验需在交互式桌面环境下逐项真机验收）。生产上线前请对照 [`docs/DEPLOYMENT_VERCEL.md`](DEPLOYMENT_VERCEL.md) 的首次部署核对清单完成真机端到端验收。

@@ -4,13 +4,13 @@
 
 # OwnCore.RDP
 
-**OwnCore.RDP** 是一款面向现代多主机运维与安全远程访问场景打造的**全栈 Rust** 远程桌面平台。项目融合零知识端到端加密（E2EE）、免 App 手机浏览器两步验证（WebAuthn Passkey + TOTP）、纯 Rust 原生 RDP 渲染引擎与协议层群控、多协议内网穿透代理池，以及克制通透的液态玻璃桌面美学，在坚持**客户端小巧紧凑、零 WebView/Electron 负担**的前提下，提供从免费 Serverless 云端控制面到 Windows 原生高帧率工作台的完整闭环。
+**OwnCore.RDP** 是一款面向现代多主机运维与安全远程访问场景打造的**全栈 Rust** 远程桌面平台。项目融合零知识端到端加密（E2EE）、免 App 手机浏览器两步验证（WebAuthn Passkey + TOTP）、**Windows 原生 `mstscax.dll` ActiveX 远程桌面引擎**（纯 Rust Win32 COM 零外部 Crate 接入，保留 `RdpBackend` 抽象）与窗口层实时群控、基于一次性本地回环隧道的多协议内网穿透代理池，以及克制通透的液态玻璃桌面美学，在实现**更小单文件体积、零 WebView/Electron 负担与 100% 微软原生无双光标体验**的前提下，提供从免费 Serverless 云端控制面到 Windows 原生多机工作台的完整闭环。
 
 ---
 
 ## 核心特性
 
-- **全栈 Rust 单一技术栈**：服务端、Serverless 入口、CLI 运维工具、密码学底座、代理拨号器、RDP 引擎、皮肤引擎与 Windows 桌面端均由 Rust 构建，统一 Cargo Workspace 管理，共享协议类型与安全原语。
+- **全栈 Rust 核心与原生 COM 协同**：服务端、Serverless 入口、CLI 运维工具、密码学底座、代理拨号器、RDP COM 宿主与隧道引擎、皮肤引擎与 Windows 桌面端均由 Rust 构建，统一 Cargo Workspace 管理，共享协议类型与安全原语。
 - **Vercel Serverless + Turso/SQLite 双部署**：服务端核心（`owncore-server-core`，基于 `axum 0.8`）保持完全无状态，可通过 `vercel_runtime 2.x` 原生部署至 **Vercel（Fluid Compute）** 免费 Serverless 平台并连接 **Turso (libSQL)**；同时提供 `owncore-server-cli` 单二进制自托管模式，本地默认零配置使用 SQLite WAL 模式。
 - **云端零知识 E2EE + 手机端本地 Vault 双模型**：
   - 云端密文库使用 `Argon2id`（桌面端）与 `PBKDF2-HMAC-SHA256`（浏览器端）共同封装随机 256-bit `Vault Master Key (VMK)`，条目以 `AES-256-GCM` 加密并严格绑定 AAD，服务端全程盲态，无法解密任何主机配置或凭据。
@@ -20,15 +20,44 @@
   - 2FA 解锁安全会话后，可高效管理全部主机并一键/批量直连；支持按单机或分组标记「高敏强审批」与「手机 Vault」模式。
   - 支持三种桌面运行态自由切换：**云端 2FA 内存会话模式（默认）**、**个人机离线加密库模式（`.ocdb`）**与**公共机零落地访客模式**（严禁任何磁盘写入）。
   - 支持个人优先与可选多用户隔离空间（管理员可生成邀请链接、禁用账号、查看审计日志，各用户 E2EE 密文空间完全隔离）。
-- **纯 Rust IronRDP 引擎与协议层群控**：
-  - 抽象 `RdpBackend` 接口，首期由纯 Rust `IronRDP` 原生内嵌 `gpui` GPU 渲染，强制 NLA/CredSSP 与 TOFU 证书指纹钉扎，支持动态分辨率（`DISPLAYCONTROL`）、双向剪贴板与指数退避重连。
-  - 多会话原生工作台支持**标签页视图**、**自适应实时网格监控墙**与**多显示器独立窗拆出**。
-  - 内置**协议层实时群控**：支持主控到多台受控会话的归一化比例坐标（打破异构分辨率限制）与 1:1 像素坐标映射、物理扫描码键盘广播、`UnicodeKeyboardEvent` 中英文文本与组合键直发，以及 `Ctrl+Alt+Pause` 全局紧急熔断。
-- **统一异步代理池与三级继承**：原生集成 `Direct`、`SOCKS5`（远端 DNS 解析）、`HTTP/HTTPS CONNECT`、Windows 系统代理与 `russh` **SSH 跳板机隧道**，统一输出异步双向字节流直喂 IronRDP（消除 `127.0.0.1` 回环转发告警）；支持 `主机 -> 分组 -> 全局默认 -> 直连` 三级继承与控制面 API 独立代理开关。
+- **Windows 原生 `mstscax.dll` ActiveX 引擎与多机群控**：
+  - 保留 `RdpBackend` 抽象接口，底层通过纯 Rust Win32 COM 零外部 Crate 宿主化 Windows 原生 `mstscax.dll` ActiveX（`MsRdpClient10NotSafeForScripting`，按需回退至 `MsRdpClient9` / `MsRdpClient8`），提供 **100% 微软原生 RDP 10+ 渲染、硬件光标同步（彻底消除双光标与光标错位）、动态分辨率更新与智能缩放**，同时大幅缩减客户端单文件体积。
+  - 强制启用 NLA/CredSSP（`EnableCredSspSupport=true`）与原生证书验证提示（`AuthenticationLevel=2`），严格执行 4 项 `IMsRdpClientNonScriptable5` 凭据保存禁令写入与回读校验，禁用磁盘位图缓存（`BitmapPeristence=0` / `CachePersistenceActive=0`），并在注入 `BSTR` 密码后立即原地清零、于 `OnLoginComplete` 与断开时二次擦除。
+  - 独立原生 Win32 会话窗口支持无边框全屏、可拖拽顶部悬浮连接栏（`Ctrl+Alt+Home` 唤出）、Win11 暗黑标题栏同步、`SmartSizing` 智能缩放（50%–200%）以及多显示器一键排列（自适应网格平铺 / 水平 / 垂直 / 层叠 / 批量最小化与还原）。
+  - 内置**窗口层实时多机群控**：定位 ActiveX 内部输入句柄（`UIMainClass -> UIContainerClass -> IHWindowClass`），支持主控到受控会话的归一化比例坐标（打破异构分辨率限制）与 1:1 像素坐标映射、物理扫描码/虚键键盘广播、中英文 Unicode 文本与组合键直发，以及 `Ctrl+Alt+Pause` 全局紧急熔断。
+- **统一异步代理池与一次性本地回环隧道**：原生集成 `Direct`、`SOCKS5`（远端 DNS 解析）、`HTTP/HTTPS CONNECT`、Windows 系统代理与 `russh` **SSH 跳板机隧道**，支持 `主机 -> 分组 -> 全局默认 -> 直连` 三级继承与控制面 API 独立代理开关。直连主机直接将真实 `host:port` 交给 `mstscax.dll`（不经回环、零额外证书主机名告警）；走代理主机自动拉起**一次性本地 `127.0.0.1:0` 回环隧道**（30 秒超时、接入首个连接后立即关闭监听端口）透明复用 `owncore-proxy` 异步双向流，会话关闭即释放端口。
 - **ClashTest 液态玻璃美学与皮肤兼容**：
   - 严格执行**全项目零 Emoji 规范**，统一使用内嵌精简 Lucide 线性 SVG 图标与 `tnum` 等宽数字，配备 38px 无边框标题栏、全局 `Ctrl+K` 命令面板与非阻塞式 416px 外观工坊抽屉。
   - 原生支持 Windows 11 22H2+ DWM `Acrylic` / `Mica` / `Solid` 窗体材质实时热切换，内置 4 套零位图光学皮肤（`default`、`aurora-glass`、`amber-mist`、`emerald-depth`）。
   - 采用声明式 `skin.json`（Schema v1），支持**直接兼容导入 ClashTest `.zip` 皮肤包**，内置 Zip-Slip 防护、解压体积/文件数上限与图片魔数校验。
+
+---
+
+## 系统架构与连接数据流
+
+```text
++-----------------------------------------------------------------------------+
+|  owncore-desktop (GPUI 液态玻璃管理工作台 / 皮肤工坊 / 2FA 与 E2EE Vault)   |
++--------------------------------------+--------------------------------------+
+                                       | RdpBackend Trait 抽象
+                                       v
++-----------------------------------------------------------------------------+
+|  owncore-rdp (纯 Rust Win32 COM 零外部 Crate 宿主)                          |
+|   - mstscax.dll ActiveX (MsRdpClient10NotSafeForScripting)                  |
+|   - 独立原生 Win32 会话窗 / 多屏平铺与层叠 / 悬浮连接栏 / 窗口层群控广播    |
++-------------------+--------------------------------------+------------------+
+                    | Direct 直连（零回环、零额外告警）    | 命中代理规则
+                    v                                      v
+             目标 RDP 主机                 一次性本地 127.0.0.1:0 回环隧道
+              (host:port)                  (30s 超时、接连即关监听 Socket)
+                                                           |
+                                                           v
+                                         owncore-proxy 统一异步代理池
+                                    (SOCKS5 / HTTP CONNECT / System / SSH)
+                                                           |
+                                                           v
+                                                     目标 RDP 主机
+```
 
 ---
 
@@ -67,7 +96,7 @@ OwnCore.RDP/
     ├── owncore-server-core/           # 无状态 Axum 0.8 路由、WebAuthn/TOTP/配对/Vault 同步与安全中间件
     ├── owncore-server-cli/            # 单二进制自托管服务端与 CLI 运维工具（serve / migrate 等）
     ├── owncore-proxy/                 # 统一异步代理拨号器（Direct / SOCKS5 / HTTP CONNECT / System / SSH）
-    ├── owncore-rdp/                   # RdpBackend Trait + 纯 Rust IronRDP 引擎 + 协议层群控广播器
+    ├── owncore-rdp/                   # RdpBackend Trait + 原生 mstscax.dll COM 宿主 + 一次性回环隧道 + 独立会话窗与群控广播
     ├── owncore-vault/                 # 桌面端双模式保险库、增量同步、正则/CSV/.rdp 导入与加密快照备份
     ├── owncore-skin/                  # GPUI 液态玻璃主题与声明式皮肤引擎（含 ClashTest .zip 兼容）
     └── owncore-desktop/               # Windows GPUI 桌面客户端主程序（DWM 材质、系统托盘与完整业务视图）
@@ -82,11 +111,12 @@ OwnCore.RDP/
 1. **极致 Release 体积编译参数**：工作区 `[profile.release]` 全局强制启用 `opt-level = "z"`、`lto = "fat"`、`codegen-units = 1`、`strip = "symbols"` 与 `panic = "abort"`。
 2. **纯原生 GPUI + 自建精简 UI 原语**：采用轻量原生 `gpui` 框架并自建 12 个 ClashTest 风格核心原语，**严禁引入 WebView2 运行时封装、Electron、WASM、tree-sitter、Markdown 渲染引擎或重型可视化图表库**。
 3. **零内嵌大字体与按需资源**：直接使用 Windows 系统原生字体（`Segoe UI Variable Text`、`Microsoft YaHei UI`、`Cascadia Code`、`Consolas`），不向二进制内嵌中文字体包；仅按需内嵌精简 Lucide SVG 图标子集；内置 4 套皮肤全部采用零位图纯光学渐变渲染。
-4. **严格依赖特性裁剪与单一 TLS 栈**：
+4. **零外部 Crate 接入 `mstscax.dll` 与严格依赖裁剪**：
+   - RDP 引擎通过纯 Rust `extern "system"` Win32 COM FFI 直接宿主化 Windows 系统内置 `mstscax.dll`，**零新增第三方 RDP 协议或编解码 Crate**，彻底移除外部协议栈与传递安全库体积开销，将客户端 Release 单文件目标基线进一步收紧至 `<= 12 MB`（硬警戒红线 `18 MB`）。
    - 全工作区依赖默认禁用冗余特性（`default-features = false`），按需显式声明最小特性集。
-   - 统一采用纯 Rust `rustls` + `ring` 加密与 TLS 后端（涵盖 `reqwest`、`tokio-rustls`、`ironrdp-tls`、`russh`），**禁止混入 `openssl`、`native-tls` 或重复引入 `aws-lc-rs` 双加密栈**。
+   - 客户端网络路径统一采用纯 Rust `rustls` + `ring` 加密与 TLS 后端（涵盖 `reqwest`、`tokio-rustls`、`russh`），**禁止混入 `openssl`、`native-tls` 或重复引入 `aws-lc-rs` 双加密栈**。
    - `image` 仅启用 `png`、`jpeg`、`webp` 解码（禁用 `rayon`、`avif`、`exr`、`tiff` 等重型编解码器）；`zip` 仅启用 `deflate`（禁用 `bzip2`/`lzma`/`zstd`/`xz`）；`qrcode` 仅启用 `svg`。
-5. **前后端依赖硬隔离**：桌面端 `owncore-desktop` 不依赖 `axum`、`libsql`、`vercel_runtime`、`webauthn-rs` 等任何服务端组件；服务端同样不依赖 `gpui`、`ironrdp`、`russh` 等桌面端组件。
+5. **前后端依赖硬隔离**：桌面端 `owncore-desktop` 不依赖 `axum`、`libsql`、`vercel_runtime`、`webauthn-rs` 等任何服务端组件；服务端同样不依赖 `gpui`、`owncore-rdp`、`russh` 等桌面端组件。
 
 ---
 
@@ -151,7 +181,7 @@ cargo build --release -p owncore-desktop
 .\scripts\release.ps1 -Bump minor
 
 # 4. 递进次版本号并附带中文发布说明、同步编译自托管服务端并直接推送
-.\scripts\release.ps1 -Bump minor -BuildServer -Message "优化液态玻璃外观与协议层群控响应" -Push
+.\scripts\release.ps1 -Bump minor -BuildServer -Message "优化液态玻璃外观与原生 RDP 群控响应" -Push
 
 # 5. 显式指定目标语义化版本（必要时通过 -Remote 配置或 -ForceRemote 更新 origin）
 .\scripts\release.ps1 -Version 1.0.0 -Push
@@ -161,7 +191,7 @@ cargo build --release -p owncore-desktop
 
 - **零配置环境自举**：自动探测并注入 VS 2022 BuildTools 与 Windows SDK（`link.exe` / `rc.exe`），同步驱动桌面端 `build.rs` 将最新版本号写入 `.exe` 文件属性 `VERSIONINFO`。
 - **精准同步工作区版本**：仅更新根 `Cargo.toml` 中 `[workspace.package]` 的 `version`，自动通过 `cargo metadata` 与 `cargo check --workspace` 同步 `Cargo.lock` 全部工作区包，提交时仅暂存 `Cargo.toml` 与 `Cargo.lock`（绝不误提交 `dist/` 二进制）。
-- **本地产物与体积监控**：Release 产物自动归档至 `dist/OwnCore.RDP-vX.Y.Z-windows-x64.exe` 并生成 `dist/SHA256SUMS.txt`，实时核对 `<= 18 MiB` 轻量化目标基线。
+- **本地产物与体积监控**：Release 产物自动归档至 `dist/OwnCore.RDP-vX.Y.Z-windows-x64.exe`，生成 `dist/SHA256SUMS.txt` 并实时输出体积监控结果（切换 `mstscax.dll` 后工程目标基线已收紧至 `<= 12 MB`、硬警戒红线 `18 MB`）。
 - **规范中文提交与防乱码**：通过 UTF-8 无 BOM 临时文件执行 `git commit -F` 与 `git tag -a -F` 并在结束后立即清理临时文件。
 
 ### GitHub Actions 持续集成与自动发布流水线

@@ -8,12 +8,12 @@
 
 以下架构决策已锁定，未经协调器与用户明确批准，严禁擅自变更：
 
-1. **RDP 引擎**：纯 Rust `IronRDP` 原生内嵌 `gpui` GPU 渲染，通过 `RdpBackend` Trait 抽象解耦（为未来按需扩展原生兜底后端预留接口）。
+1. **RDP 引擎**（已由用户明确批准架构变更）：采用 **Windows 原生 `mstscax.dll` ActiveX（`MsRdpClient10NotSafeForScripting`，按需回退至 `MsRdpClient9` / `MsRdpClient8`）**引擎，通过纯 Rust Win32 COM 零外部 Crate 宿主接入并继续保留 `RdpBackend` Trait 抽象解耦，提供 100% 微软原生 RDP 10+ 渲染、动态分辨率、智能缩放与无双光标/零光标错位体验，同时进一步压缩客户端单文件体积。
 2. **服务端持久化**：采用 **Turso (`libsql`) + 本地 SQLite** 共用一套 SQL Schema，通过 `StorageBackend` 异步 Trait 隔离存储层，同时兼容 Vercel Rust Serverless 与单二进制自托管。
 3. **双模式工作流与逐机分级安全**：2FA 解锁会话后支持快速管理与一键/批量连接；支持逐主机/逐分组标记「高敏强审批」与「手机 Vault」模式；支持**云端 2FA 内存会话（默认）**、**个人机本地离线加密库（`.ocdb`）**与**公共机零落地访客模式**自由切换。
 4. **加密与全栈 2FA**：云端零知识 E2EE 密文库 + 手机端本地 Vault（IndexedDB + P-256 ECDH 端到端信封）双模型；支持 WebAuthn Passkey 扫码 + RFC 6238 TOTP 动态码 + 延迟原子消费恢复码。
-5. **统一代理池**：内置 `Direct`、`SOCKS5`（远端 DNS 解析）、`HTTP/HTTPS CONNECT`、Windows 系统代理与 `russh` SSH 跳板机隧道，统一输出异步双向字节流直喂 IronRDP；遵循 `Host -> Group -> Global -> Direct` 三级继承，并为控制面 API 提供独立代理开关。
-6. **多机工作台与协议层群控**：原生支持标签页、自适应实时网格监控墙与多显示器独立窗拆出；协议层群控支持主控到受控会话的归一化比例坐标 / 1:1 像素坐标映射、物理扫描码键盘广播、Unicode 文本与组合键直发，以及 `Ctrl+Alt+Pause` 全局紧急熔断。
+5. **统一代理池**：内置 `Direct`、`SOCKS5`（远端 DNS 解析）、`HTTP/HTTPS CONNECT`、Windows 系统代理与 `russh` SSH 跳板机隧道，遵循 `Host -> Group -> Global -> Direct` 三级继承，并为控制面 API 提供独立代理开关；`Direct` 直连时直接将真实 `host:port` 交予 `mstscax.dll`（不经本地回环、零额外证书主机名告警），走代理时通过一次性本地 `127.0.0.1:0` 回环隧道透明桥接至 `owncore-proxy` 代理池（30 秒超时、接入首个连接后立即关闭监听端口）。
+6. **多机工作台与原生窗口群控**：GPUI 管理端与独立原生 Win32 会话窗协同，支持独立顶层会话窗（含无边框全屏悬浮连接栏、Win11 暗黑标题栏、动态分辨率与智能缩放）以及多显示器一键排列（自适应网格平铺 / 水平 / 垂直 / 层叠 / 批量最小化与还原）；群控广播定位 ActiveX 内部输入窗口（`UIMainClass -> UIContainerClass -> IHWindowClass`），支持主控到受控会话的归一化比例坐标 / 1:1 像素坐标映射、物理扫描码/虚键键盘广播、Unicode 文本与组合键直发，以及 `Ctrl+Alt+Pause` 全局紧急熔断。
 7. **账号模型**：个人使用优先，同时支持可选多用户隔离空间（管理员可生成邀请链接、禁用账号与检索审计日志，各用户 E2EE 密文空间严格按 `user_id` 隔离）。
 8. **桌面平台、本地化与皮肤**：Windows 10/11 x64 优先（抽象 `platform` 层便于扩展 macOS/Linux）、默认简体中文（预留 i18n 扩展点）、GPUI 声明式 `skin.json` 且兼容直接导入 `ClashTest` `.zip` 皮肤包。
 
@@ -40,13 +40,13 @@
 | --- | --- | --- | --- |
 | `crates/owncore-crypto` | 密码学原语、`SecretString`/`SecretBytes`（`Zeroizing`）、Argon2id/PBKDF2 封装 VMK、AES-256-GCM、P-256 ECDH+HKDF 信封 | 无（纯叶子包） | 网络、磁盘 I/O、UI、数据库 |
 | `crates/owncore-protocol` | API DTO、Vault 资产模型、Host/Group/Proxy/RDP/2FA 协议与统一错误码 | 无（纯契约包） | 密码学实现、I/O、数据库、UI |
-| `crates/owncore-storage` | `StorageBackend` 异步 Trait、`LibSqlStorage`（Turso / SQLite）与编号 SQL 迁移 | `owncore-protocol` | HTTP 路由、GPUI、IronRDP |
-| `crates/owncore-server-core` | 无状态 Axum 0.8 路由、WebAuthn/TOTP/恢复码、配对与审批、Vault 同步、管理与审计、安全中间件、内嵌 `web/` | `owncore-crypto`, `owncore-protocol`, `owncore-storage` | `gpui`, `ironrdp-*`, `russh`, `image`, `zip`, 桌面系统库 |
+| `crates/owncore-storage` | `StorageBackend` 异步 Trait、`LibSqlStorage`（Turso / SQLite）与编号 SQL 迁移 | `owncore-protocol` | HTTP 路由、GPUI、RDP 引擎 |
+| `crates/owncore-server-core` | 无状态 Axum 0.8 路由、WebAuthn/TOTP/恢复码、配对与审批、Vault 同步、管理与审计、安全中间件、内嵌 `web/` | `owncore-crypto`, `owncore-protocol`, `owncore-storage` | `gpui`, `owncore-rdp`, `russh`, `image`, `zip`, 桌面系统库 |
 | `crates/owncore-server-cli` | 单二进制自托管服务端入口与 CLI 运维命令（`serve` / `migrate` / `backup` / `recover-admin` / `cleanup`） | `owncore-server-core`, `owncore-storage`, `owncore-protocol`, `owncore-crypto` | 桌面端一切组件 |
 | `server-vercel` | Vercel Serverless Rust 入口（`vercel_runtime 2.x` 托管 `api/index.rs`） | `owncore-server-core` | 桌面端一切组件与本地持久化假定 |
-| `crates/owncore-proxy` | 统一异步代理拨号器（Direct / SOCKS5 / HTTP CONNECT / System / SSH 跳板机）、三级继承解析与探活 | `owncore-crypto`, `owncore-protocol` | `axum`, `libsql`, `gpui`, `ironrdp-*` |
-| `crates/owncore-rdp` | `RdpBackend` Trait、纯 Rust `IronRdpBackend`、帧缓冲双缓冲、TOFU 证书校验、剪贴板与协议层群控广播器 | `owncore-crypto`, `owncore-protocol`, `owncore-proxy` | `axum`, `libsql`, `gpui`（仅输出帧快照与事件） |
-| `crates/owncore-vault` | 桌面端双模式保险库（云端 E2EE / 本地 `.ocdb` / 访客零落地）、剪贴板正则/CSV/`.rdp` 导入、`.ocbackup` 导出与自动快照 | `owncore-crypto`, `owncore-protocol`, `owncore-proxy` | `axum`, `libsql`, `gpui`, `ironrdp-*` |
+| `crates/owncore-proxy` | 统一异步代理拨号器（Direct / SOCKS5 / HTTP CONNECT / System / SSH 跳板机）、三级继承解析与探活 | `owncore-crypto`, `owncore-protocol` | `axum`, `libsql`, `gpui`, `owncore-rdp` |
+| `crates/owncore-rdp` | `RdpBackend` Trait、纯 Rust Win32 COM `mstscax.dll` ActiveX 宿主、一次性 `127.0.0.1:0` 代理回环隧道、独立原生 Win32 会话窗与多屏排列、窗口层群控广播器 | `owncore-crypto`, `owncore-protocol`, `owncore-proxy` | `axum`, `libsql`, `gpui`、第三方重型 RDP 协议/COM 依赖 |
+| `crates/owncore-vault` | 桌面端双模式保险库（云端 E2EE / 本地 `.ocdb` / 访客零落地）、剪贴板正则/CSV/`.rdp` 导入、`.ocbackup` 导出与自动快照 | `owncore-crypto`, `owncore-protocol`, `owncore-proxy` | `axum`, `libsql`, `gpui`, `owncore-rdp` |
 | `crates/owncore-skin` | GPUI 声明式主题 `ResolvedTheme`、4 套零位图内置皮肤、壁纸模糊管线、ClashTest `.zip` 兼容导入与目录热重载 | 无（可选轻量依赖 `owncore-protocol`） | 服务端、网络请求、密码学密钥管理 |
 | `crates/owncore-desktop` | Windows GPUI 主程序、Win11 DWM 材质、单实例互斥、系统托盘、12 个精简 UI 原语与全部业务视图 | `owncore-crypto`, `owncore-protocol`, `owncore-proxy`, `owncore-rdp`, `owncore-vault`, `owncore-skin` | `axum`, `libsql`, `vercel_runtime`, `webauthn-rs`, `totp-rs`, `clap`，以及直接依赖 `rust-embed`（注：`gpui 0.2.2` 经 `gpui_util` 存在受控传递依赖 `rust-embed`，属已知可接受项） |
 | `web/` | 手机端与管理端静态 Web UI（零外部 CDN、零 Emoji、原生 WebCrypto + IndexedDB） | 仅通过 HTTP JSON 与服务端交互 | 外部 CDN 脚本/字体、前端重型打包框架 |
@@ -70,11 +70,12 @@
    ```
 2. **默认禁用冗余特性**：向工作区新增或修改任何第三方 Crate 时，必须优先配置 `default-features = false`，仅显式启用实际用到的最小特性子集。
 3. **单一纯 Rust TLS 与底层加密栈**：
-   - 全工作区客户端路径统一锁定 `rustls`（`0.23`）+ `ring` 后端（`reqwest` 使用 `rustls-no-provider` 配合进程启动安装 `ring` 默认提供器；`ironrdp-tls` 使用 `rustls-ring`；`tokio-rustls` 使用 `ring`；`russh` 使用 `ring`）。
+   - 全工作区客户端路径统一锁定 `rustls`（`0.23`）+ `ring` 后端（`reqwest` 使用 `rustls-no-provider` 配合进程启动安装 `ring` 默认提供器；`tokio-rustls` 使用 `ring`；`russh` 使用 `ring`）；RDP 会话则直接复用 Windows 系统内置 `mstscax.dll` 的原生 CredSSP/TLS 栈，彻底剥离第三方 RDP 协议栈及其传递依赖（`sspi`、`picky`、`cryptoki` 等）。
    - **严禁引入 `openssl` / `openssl-sys` / `native-tls` / `aws-lc-rs` 造成双 TLS 栈或外部 CMake/NASM 构建依赖**。
    - 新增网络依赖后必须运行 `cargo tree -p owncore-desktop -i openssl-sys`、`cargo tree -p owncore-desktop -i native-tls`、`cargo tree -p owncore-desktop -i aws-lc-rs` 确认全部为空。
-4. **轻量原生 GPUI 路线与禁止重型组件**：
+4. **轻量原生 GPUI + 零外部 Crate Win32 COM 宿主**：
    - 桌面端直接使用官方轻量 `gpui = "0.2.2"`（`default-features = false, features = ["windows-manifest"]`），在 `owncore-desktop/src/ui/primitives.rs` 中自建 12 个 ClashTest 风格精简 UI 原语。
+   - RDP 引擎通过纯 Rust `extern "system"` Win32 COM/OLE FFI（直链系统 `ole32`、`oleaut32`、`user32`、`gdi32`、`dwmapi`、`kernel32`）零外部 Crate 接入 `mstscax.dll`，进一步瘦身客户端二进制体积。
    - **严禁引入 `gpui-component` 等携带 `tree-sitter` / Markdown / 代码编辑器 / 图表膨胀依赖的整套重型组件库**。
    - **严禁引入 WebView2、Electron、WASM 运行时、无头浏览器、重型图表库或视频转码库**。
 5. **零内嵌大字体与按需资源**：
@@ -86,8 +87,8 @@
    - `zip` 仅允许启用 `default-features = false, features = ["deflate-flate2-zlib-rs"]`（严禁引入 `bzip2`、`lzma`、`zstd`、`xz`、`ppmd`）。
    - `qrcode` 仅允许启用 `default-features = false, features = ["std", "svg"]`。
 7. **Release 体积监控红线**：
-   - 目标产物为 Windows 单文件免安装 `owncore-desktop.exe`，不附带冗余外部运行时 DLL。
-   - 桌面端 Release 体积目标基线 `<= 18 MB`，硬警戒红线 `25 MB`；任意单次功能迭代若导致 `.exe` 体积增长超过 `1.5 MB`，必须提交 `cargo bloat` / `cargo tree` 分析说明并经 `@verifier` 复核。
+   - 目标产物为 Windows 单文件免安装 `owncore-desktop.exe`，不附带冗余外部运行时 DLL（Windows 系统内置 `mstscax.dll` 在运行时通过 COM 动态加载）。
+   - 切换为纯 Rust Win32 COM 零外部 Crate 接入 `mstscax.dll` 并剥离第三方 RDP 协议依赖后，桌面端 Release 体积目标基线收紧至 `<= 12 MB`，硬警戒红线收紧至 `18 MB`；任意单次功能迭代若导致 `.exe` 体积增长超过 `1.5 MB`，必须提交 `cargo bloat` / `cargo tree` 分析说明并经 `@verifier` 复核。
 
 ---
 
@@ -98,8 +99,8 @@
 | 领域 | Crate 名称 | 锁定版本 | 关键特性配置与选型依据 |
 | --- | --- | --- | --- |
 | 桌面 UI 框架 | `gpui` | `0.2.2` | `default-features = false, features = ["windows-manifest"]`；仅拉入轻量原生 GPU 渲染管线，规避重型组件库与 `tree-sitter` 膨胀 |
-| RDP 协议引擎 | `ironrdp-pdu` / `connector` / `session` / `graphics` / `tokio` / `tls` / `cliprdr` / `displaycontrol` | `0.11.0` / `0.12.0` / `0.13.0` / `0.11.0` / `0.12.0` / `0.3.0` / `0.9.0` / `0.10.0` | `ironrdp-tls` 锁定 `rustls-ring`，纯 Rust 零 native-tls |
-| SSH 跳板机 | `russh` | `0.65.1` | `default-features = false, features = ["ring", "flate2", "rsa"]`；实测 `russh 0.66` 与 `ironrdp-connector 0.12` 的 `picky -> pkcs1 = "=0.8.0-rc.4"` 存在版本冲突，锁定 `0.65.x` 完美共存且禁用 `aws-lc-rs` |
+| RDP 协议引擎 | 零外部 Crate（系统 `mstscax.dll`） | Windows 原生 COM | 通过纯 Rust Win32 COM/OLE FFI（`ole32`/`oleaut32`/`user32`/`gdi32`/`dwmapi`/`kernel32`）直接宿主化 `MsRdpClient10NotSafeForScripting`，零第三方 RDP 协议 Crate 依赖，进一步瘦身客户端体积 |
+| SSH 跳板机 | `russh` | `0.65.1` | `default-features = false, features = ["ring", "flate2", "rsa"]`；锁定 `0.65.x` 稳定版本并禁用 `aws-lc-rs`，与全工作区 `rustls + ring` 栈一致 |
 | HTTP 与 TLS | `reqwest` / `rustls` / `tokio-rustls` / `ring` | `0.13.5` / `0.23.48` / `0.26.6` / `0.17.14` | 客户端全链路单一 `rustls 0.23` + `ring`，`reqwest` 采用 `rustls-no-provider` |
 | 服务端路由 | `axum` / `tower-http` | `0.8.9` / `0.7.1` | 精简启用 `http1`、`json`、`query`、`tokio`、`limit`、`set-header`、`trace` |
 | Serverless 入口 | `vercel_runtime` | `2.4.1` | `default-features = false, features = ["axum"]`，原生对接 Fluid Compute 与 Axum Router；`server-vercel` 作为 Workspace 成员统一锁定 `Cargo.lock` |
@@ -140,7 +141,7 @@
 ## 6. 安全红线（零容忍约束）
 
 1. **强制内存清零与防泄漏**：
-   - 所有主口令、VMK、会话令牌、私钥、TOTP 密钥、RDP 凭据均须封装为 `owncore_crypto::SecretString` / `SecretBytes`（底层 `Zeroizing`），严禁明文 `Debug`、严禁打印至 `tracing` 日志、严禁拼入 `Error` 文案。
+   - 所有主口令、VMK、会话令牌、私钥、TOTP 密钥、RDP 凭据均须封装为 `owncore_crypto::SecretString` / `SecretBytes`（底层 `Zeroizing`），严禁明文 `Debug`、严禁打印至 `tracing` 日志、严禁拼入 `Error` 文案；向 `mstscax.dll` 注入的 UTF-16 `BSTR` 密码须在调用返回后立即原地清零再 `SysFreeString`，并在 `OnLoginComplete` 与会话关闭时二次写入空串擦除。
    - 桌面端公共机零落地访客模式（`VaultRuntimeMode::GuestZeroDisk`）下，严禁任何磁盘写入（含缓存、日志、历史记录、快照与配置文件）。
 2. **云端零知识与端到端信封**：
    - 云端密文库条目加密必须使用随机 12 字节 Nonce 与 `AES-256-GCM`，并严格绑定 AAD `owncore-vault-v1:{user_id}:{record_id}:{version}`。
