@@ -1,0 +1,353 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选指定发布标签（例如 v0.1.1；留空则自动读取 Cargo.toml 生成 vX.Y.Z）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build-windows:
+    name: Windows Release 构建与门禁校验
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      desktop_size_mib: ${{ steps.package.outputs.desktop_size_mib }}
+      server_win_size_mib: ${{ steps.package.outputs.server_win_size_mib }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 校验发布标签与 Cargo.toml 版本一致
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $lines = Get-Content -LiteralPath 'Cargo.toml' -Encoding UTF8
+          $inWorkspacePkg = $false
+          $cargoVersion = ''
+          foreach ($line in $lines) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^\[(.+)\]$') {
+              $inWorkspacePkg = ($Matches[1].Trim() -eq 'workspace.package')
+              continue
+            }
+            if ($inWorkspacePkg -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $Matches[1]
+              break
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($cargoVersion)) {
+            throw '未能从根 Cargo.toml [workspace.package] 读取版本号。'
+          }
+
+          $expectedTag = "v$cargoVersion"
+          $resolvedTag = $expectedTag
+
+          if ($env:EVENT_NAME -eq 'push') {
+            $resolvedTag = $env:REF_NAME.Trim()
+            if ($resolvedTag -ne $expectedTag) {
+              throw ("推送标签 '{0}' 与 Cargo.toml 版本 '{1}' 不一致，请先使用 scripts/release.ps1 对齐版本号。" -f $resolvedTag, $expectedTag)
+            }
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $resolvedTag = $env:INPUT_TAG.Trim()
+            if ($resolvedTag -ne $expectedTag) {
+              throw ("手动输入标签 '{0}' 与 Cargo.toml 版本 '{1}' 不一致。" -f $resolvedTag, $expectedTag)
+            }
+          }
+
+          Write-Host ("[OK] 版本校验通过: tag={0}, version={1}" -f $resolvedTag, $cargoVersion)
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("tag=" + $resolvedTag)
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("version=" + $cargoVersion)
+
+      - name: 安装 Rust 稳定版工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 安装 Node.js（用于 WebCrypto 互操作测试）
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 缓存 Cargo 构建与依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查代码格式 (cargo fmt)
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: 执行严格静态审计 (cargo clippy)
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 运行全工作区测试 (cargo test)
+        shell: pwsh
+        run: cargo test --workspace
+
+      - name: 运行 Rust 与 WebCrypto 双向互操作测试
+        shell: pwsh
+        run: node scripts/test-webcrypto-interop.mjs
+
+      - name: 编译瘦身版 Windows 桌面端 Release
+        shell: pwsh
+        run: cargo build --release -p owncore-desktop
+
+      - name: 编译 Windows 自托管服务端 Release
+        shell: pwsh
+        run: cargo build --release -p owncore-server-cli
+
+      - name: 归档 Windows 产物并计算 SHA-256
+        id: package
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $tag = $env:RELEASE_TAG
+          $outDir = 'release-artifacts'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $desktopSrc = 'target\release\owncore-desktop.exe'
+          $serverSrc = 'target\release\owncore-server.exe'
+          $desktopName = "OwnCore.RDP-$tag-windows-x64.exe"
+          $serverName = "owncore-server-$tag-windows-x64.exe"
+          $desktopDst = Join-Path $outDir $desktopName
+          $serverDst = Join-Path $outDir $serverName
+
+          Copy-Item -LiteralPath $desktopSrc -Destination $desktopDst -Force
+          Copy-Item -LiteralPath $serverSrc -Destination $serverDst -Force
+
+          $desktopLen = (Get-Item -LiteralPath $desktopDst).Length
+          $serverLen = (Get-Item -LiteralPath $serverDst).Length
+          $desktopMiB = [Math]::Round($desktopLen / 1MB, 3)
+          $serverMiB = [Math]::Round($serverLen / 1MB, 3)
+
+          Write-Host ("[INFO] {0}: {1:N0} 字节 ({2:F3} MiB)" -f $desktopName, $desktopLen, $desktopMiB)
+          Write-Host ("[INFO] {0}: {1:N0} 字节 ({2:F3} MiB)" -f $serverName, $serverLen, $serverMiB)
+
+          if ($desktopMiB -gt 25.0) {
+            throw ("桌面端 Release 体积 ({0:F3} MiB) 超过 25.000 MiB 硬警戒红线。" -f $desktopMiB)
+          } elseif ($desktopMiB -gt 18.0) {
+            Write-Warning ("桌面端 Release 体积 ({0:F3} MiB) 超过 18.000 MiB 目标基线，请复核依赖增量。" -f $desktopMiB)
+          }
+
+          $desktopHash = (Get-FileHash -LiteralPath $desktopDst -Algorithm SHA256).Hash.ToLowerInvariant()
+          $serverHash = (Get-FileHash -LiteralPath $serverDst -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $sumContent = "$desktopHash  $desktopName`n$serverHash  $serverName`n"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $outDir).Path 'SHA256SUMS-windows.txt'), $sumContent, $utf8NoBom)
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("desktop_size_mib=" + ("{0:F3}" -f $desktopMiB))
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("server_win_size_mib=" + ("{0:F3}" -f $serverMiB))
+
+      - name: 上传 Windows Release 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux 服务端 Release 构建
+    runs-on: ubuntu-latest
+    outputs:
+      server_linux_size_mib: ${{ steps.package.outputs.server_linux_size_mib }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 校验发布标签与 Cargo.toml 版本一致
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          in_ws_pkg = False
+          cargo_version = ""
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              for raw in f:
+                  s = raw.strip()
+                  m_sec = re.match(r"^\[(.+)\]$", s)
+                  if m_sec:
+                      in_ws_pkg = (m_sec.group(1).strip() == "workspace.package")
+                      continue
+                  if in_ws_pkg:
+                      m_ver = re.match(r'^version\s*=\s*"([^"]+)"', s)
+                      if m_ver:
+                          cargo_version = m_ver.group(1)
+                          break
+
+          if not cargo_version:
+              sys.exit("未能从根 Cargo.toml [workspace.package] 读取版本号。")
+
+          expected = f"v{cargo_version}"
+          event_name = os.environ.get("EVENT_NAME", "")
+          ref_name = os.environ.get("REF_NAME", "").strip()
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+
+          if event_name == "push":
+              resolved = ref_name
+              if resolved != expected:
+                  sys.exit(f"推送标签 '{resolved}' 与 Cargo.toml 版本 '{expected}' 不一致。")
+          elif input_tag:
+              resolved = input_tag
+              if resolved != expected:
+                  sys.exit(f"手动输入标签 '{resolved}' 与 Cargo.toml 版本 '{expected}' 不一致。")
+          else:
+              resolved = expected
+
+          print(f"[OK] Linux 版本校验通过: tag={resolved}, version={cargo_version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={resolved}\n")
+              out.write(f"version={cargo_version}\n")
+          PY
+
+      - name: 安装 Rust 稳定版工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo 构建与依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 运行 Linux 服务端与 Vercel 入口测试
+        run: cargo test -p owncore-storage -p owncore-server-core -p owncore-server-cli -p owncore-server-vercel
+
+      - name: 编译 Linux 自托管服务端 Release
+        run: cargo build --release -p owncore-server-cli
+
+      - name: 打包 Linux 服务端并计算 SHA-256
+        id: package
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          chmod +x target/release/owncore-server
+          ARCHIVE_NAME="owncore-server-${RELEASE_TAG}-linux-x64.tar.gz"
+          tar -czf "release-artifacts/${ARCHIVE_NAME}" -C target/release owncore-server
+          cd release-artifacts
+          sha256sum "${ARCHIVE_NAME}" > SHA256SUMS-linux.txt
+          SIZE_BYTES=$(stat -c%s "${ARCHIVE_NAME}")
+          SIZE_MIB=$(python3 -c "print(f'{${SIZE_BYTES} / (1024 * 1024):.3f}')")
+          echo "[INFO] ${ARCHIVE_NAME}: ${SIZE_BYTES} 字节 (${SIZE_MIB} MiB)"
+          echo "server_linux_size_mib=${SIZE_MIB}" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 Linux Release 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  publish-release:
+    name: 汇总校验和并发布 GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-windows
+      - build-linux
+    permissions:
+      contents: write
+    steps:
+      - name: 下载全部平台构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: release-all
+          merge-multiple: true
+
+      - name: 合并并验证 SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-all
+          cat SHA256SUMS-windows.txt SHA256SUMS-linux.txt | tr -d '\r' | sort -k2 > SHA256SUMS.txt
+          rm -f SHA256SUMS-windows.txt SHA256SUMS-linux.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 生成中文发布说明
+        env:
+          RELEASE_TAG: ${{ needs.build-windows.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build-windows.outputs.version }}
+          DESKTOP_MIB: ${{ needs.build-windows.outputs.desktop_size_mib }}
+          SERVER_WIN_MIB: ${{ needs.build-windows.outputs.server_win_size_mib }}
+          SERVER_LINUX_MIB: ${{ needs.build-linux.outputs.server_linux_size_mib }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+
+          tag = os.environ["RELEASE_TAG"]
+          ver = os.environ["RELEASE_VERSION"]
+          desktop_mib = os.environ["DESKTOP_MIB"]
+          server_win_mib = os.environ["SERVER_WIN_MIB"]
+          server_linux_mib = os.environ["SERVER_LINUX_MIB"]
+
+          notes = (
+              f"## OwnCore.RDP {tag}\n\n"
+              f"本次版本（`v{ver}`）由 GitHub Actions 自动完成全工作区格式化检查、Clippy 零告警审计、"
+              "单元与集成测试、Rust 与 WebCrypto 双向互操作验证及跨平台瘦身 Release 构建。\n\n"
+              "### 附件产物清单\n\n"
+              "| 平台与组件 | 文件名 | 产物大小 |\n"
+              "| --- | --- | --- |\n"
+              f"| Windows x64 桌面客户端（免安装单文件） | `OwnCore.RDP-{tag}-windows-x64.exe` | {desktop_mib} MiB |\n"
+              f"| Windows x64 自托管服务端 | `owncore-server-{tag}-windows-x64.exe` | {server_win_mib} MiB |\n"
+              f"| Linux x64 自托管服务端 | `owncore-server-{tag}-linux-x64.tar.gz` | {server_linux_mib} MiB |\n"
+              "| 全部文件 SHA-256 校验清单 | `SHA256SUMS.txt` | - |\n\n"
+              "### 完整性校验\n\n"
+              "Windows PowerShell 5.1：\n\n"
+              "```powershell\n"
+              f"Get-FileHash .\\OwnCore.RDP-{tag}-windows-x64.exe -Algorithm SHA256\n"
+              "```\n\n"
+              "Linux：\n\n"
+              "```bash\n"
+              "sha256sum -c SHA256SUMS.txt\n"
+              "```\n\n"
+              "### Serverless 云端控制面部署\n\n"
+              "如需同步部署或更新 Vercel Serverless + Turso 服务端，请参考仓库内 `docs/DEPLOYMENT_VERCEL.md` "
+              "或运行 `.\\scripts\\deploy-vercel.ps1 -Prod`。\n"
+          )
+
+          with open("release-notes.md", "w", encoding="utf-8", newline="\n") as f:
+              f.write(notes)
+          PY
+
+      - name: 创建并发布 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-windows.outputs.tag }}
+          name: OwnCore.RDP ${{ needs.build-windows.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-all/OwnCore.RDP-${{ needs.build-windows.outputs.tag }}-windows-x64.exe
+            release-all/owncore-server-${{ needs.build-windows.outputs.tag }}-windows-x64.exe
+            release-all/owncore-server-${{ needs.build-windows.outputs.tag }}-linux-x64.tar.gz
+            release-all/SHA256SUMS.txt

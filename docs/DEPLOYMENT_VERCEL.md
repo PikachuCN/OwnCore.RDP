@@ -16,10 +16,10 @@ OwnCore.RDP 服务端核心逻辑完全封装在无状态 Crate `owncore-server-
 
 Vercel 官方 Rust Runtime（`vercel_runtime 2.x`）的标准约定是在 Vercel 项目的 **Root Directory** 下放置 `Cargo.toml`（声明 `[[bin]] name = "index" path = "api/index.rs"`）与 `api/*.rs`。
 
-因此，在 Vercel 控制台导入本仓库时，**强烈推荐将 Project Settings -> General -> Root Directory 设置为 `server-vercel`**，理由如下：
+因此，在 Vercel 控制台导入本仓库时，**强烈推荐将 Project Settings -> General -> Root Directory 设置为 `server-vercel`，并务必开启 `Include files outside the root directory in the Build Step`**，理由如下：
 
 1. Vercel 在 Monorepo 中检出完整仓库后，会在 `server-vercel/` 目录下自动识别 `server-vercel/Cargo.toml`、`server-vercel/api/index.rs` 与 `server-vercel/vercel.json`；
-2. `server-vercel/Cargo.toml` 自动继承根 `Cargo.toml` Workspace 依赖与 `Cargo.lock` 锁定版本；
+2. 开启 `Include files outside the root directory` 后，`server-vercel/Cargo.toml` 可以正常解析相对路径依赖 `../crates/owncore-server-core`，并自动继承根 `Cargo.toml` Workspace 依赖与 `Cargo.lock` 锁定版本；
 3. `owncore-server-core` 在编译期已将仓库根 `web/` 完整内嵌至 Serverless 二进制中，由 `server-vercel/vercel.json` 将 `/(.*)` 全部路由至 `/api/index`，保证所有页面、静态资源与 API 响应头完全一致且不依赖相对输出目录。
 
 > 仓库根目录同时保留了同步更新的 `vercel.json`（含完整 CSP、HSTS、安全头与全部 SPA 路由重写），供需要将 `web/` 交由边缘 CDN 直出或自定义部署流水线的场景参考。注意：当前离线开发环境尚未联网实测 `vercel build`，首次上云时请优先采用 `Root Directory = server-vercel` 并在 Vercel Build Logs 中确认函数路由 `/api/index` 注册成功。
@@ -60,7 +60,13 @@ Vercel Serverless Functions 无本地持久化磁盘，生产环境必须配置�
 | `OWNCORE_TRUST_PROXY` | 建议 | Vercel 边缘代理下设为 `true`（服务端检测到 `VERCEL` 环境变量时亦自动开启） |
 | `OWNCORE_AUDIT_RETENTION_DAYS` | 可选 | 审计日志保留天数（默认 `90`） |
 
-在 Windows PowerShell 5.1 中生成 32 字节高熵随机密钥示例：
+推荐使用内置脚本一键生成高熵 `OWNCORE_SESSION_SECRET`（32 字节 Base64url）与 24 字符 `OWNCORE_INSTALL_CODE`（仅输出至终端，绝不向仓库写入任何明文文件）：
+
+```powershell
+.\scripts\deploy-vercel.ps1 -GenerateSecrets
+```
+
+如需手动在 Windows PowerShell 5.1 中生成 32 字节高熵随机密钥，也可执行：
 
 ```powershell
 $bytes = New-Object byte[] 32
@@ -70,7 +76,53 @@ $bytes = New-Object byte[] 32
 
 ---
 
-## 四、首次部署验收与安全核对清单
+## 四、使用 `scripts/deploy-vercel.ps1` 一键部署与 GitHub 自动发布闭环
+
+### 1. CLI 便捷部署脚本（Windows PowerShell 5.1）
+
+仓库提供 [`scripts/deploy-vercel.ps1`](../scripts/deploy-vercel.ps1)，自动完成 `vercel` CLI 检测、`cargo check -p owncore-server-vercel` 编译预检、Monorepo 关联状态核查、环境变量初始化与部署：
+
+```powershell
+# 1. 离线预演：查看当前环境变量状态、Monorepo 检查项与部署计划（零修改）
+.\scripts\deploy-vercel.ps1 -DryRun
+
+# 2. 生成随机密钥（不落盘）
+.\scripts\deploy-vercel.ps1 -GenerateSecrets
+
+# 3. 交互式检查并写入 Vercel 生产环境变量（也可组合 -GenerateSecrets 自动预填随机密钥）
+.\scripts\deploy-vercel.ps1 -GenerateSecrets -InitEnv -Prod
+
+# 4. 首次关联 Vercel 项目（在仓库根目录执行，关联前请在 Vercel 设置 Root Directory = server-vercel）
+vercel login
+vercel link
+
+# 5. 从仓库根目录执行预览部署（Preview）或生产部署（Production）
+.\scripts\deploy-vercel.ps1
+.\scripts\deploy-vercel.ps1 -Prod
+```
+
+> 说明：由于 `server-vercel` 依赖仓库上层 `crates/` 与根 `Cargo.toml`，使用 Vercel CLI 部署时请**始终在仓库根目录**执行 `vercel` / `vercel --prod`（本脚本已自动切换至仓库根目录执行），并在 Vercel Project Settings 中保持 `Root Directory = server-vercel` 且开启 `Include files outside the root directory`。
+
+### 2. GitHub 推送自动触发 Vercel 与 Release 双闭环
+
+将本仓库推送至 GitHub 并在 Vercel Dashboard 导入关联后（按上述配置 `Root Directory = server-vercel`、开启 `Include files outside the root directory` 并配齐 Turso 与安全环境变量），日常发版可直接使用仓库内置发布脚本 [`scripts/release.ps1`](../scripts/release.ps1)：
+
+```powershell
+# 安全预演版本递进与发布计划
+.\scripts\release.ps1 -DryRun -Bump patch
+
+# 一键递进版本号、跑全量门禁、编译本地包、中文提交打标签并推送至 GitHub
+.\scripts\release.ps1 -Bump patch -Push
+```
+
+推送 `main` 分支与 `vX.Y.Z` 标签后将自动并行触发两条云端流水线：
+
+1. **Vercel 生产自动部署**：检测到 `main` 分支新提交，自动拉取 Monorepo 工作区并编译部署最新的 `server-vercel/api/index.rs`；
+2. **GitHub Actions 自动发版**（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）：检测到 `vX.Y.Z` 标签后，自动在 Windows 与 Linux runner 上完成测试与瘦身 Release 编译，发布包含桌面客户端、双平台服务端与 `SHA256SUMS.txt` 的 GitHub Release。
+
+---
+
+## 五、首次部署验收与安全核对清单
 
 1. **检查健康状态**：访问 `https://<your-domain>/healthz`，应返回 HTTP `200` 与 `{"status":"ok","protocol_version":1}`。
 2. **核对安全响应头**：确认响应头包含：
@@ -86,7 +138,7 @@ $bytes = New-Object byte[] 32
 
 ---
 
-## 五、单二进制自托管部署与 CLI 运维（`owncore-server-cli`）
+## 六、单二进制自托管部署与 CLI 运维（`owncore-server-cli`）
 
 若需部署在自有 Linux / Windows 服务器，可编译单二进制 `owncore-server`，默认零外部依赖使用本地 SQLite WAL 文件（`OWNCORE_DATABASE_URL=file:./data/owncore.db`），也可同样配置 `TURSO_DATABASE_URL` 连接远程 Turso。
 

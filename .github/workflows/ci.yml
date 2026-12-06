@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  windows-workspace:
+    name: Windows 全工作区门禁与互操作测试
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 稳定版工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 安装 Node.js（用于 WebCrypto 互操作测试）
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 缓存 Cargo 构建与依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查代码格式 (cargo fmt)
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: 执行严格静态审计 (cargo clippy)
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 运行全工作区单元与集成测试 (cargo test)
+        shell: pwsh
+        run: cargo test --workspace
+
+      - name: 运行 Rust 与 WebCrypto 双向互操作测试
+        shell: pwsh
+        run: node scripts/test-webcrypto-interop.mjs
+
+  linux-server:
+    name: Linux 服务端与 Vercel 入口编译测试
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 稳定版工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: 缓存 Cargo 构建与依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查服务端与 Vercel 入口编译 (cargo check)
+        run: cargo check -p owncore-storage -p owncore-server-core -p owncore-server-cli -p owncore-server-vercel --all-targets
+
+      - name: 审计服务端与 Vercel 入口零告警 (cargo clippy)
+        run: cargo clippy -p owncore-storage -p owncore-server-core -p owncore-server-cli -p owncore-server-vercel --all-targets -- -D warnings
+
+      - name: 运行服务端与存储层测试 (cargo test)
+        run: cargo test -p owncore-storage -p owncore-server-core -p owncore-server-cli -p owncore-server-vercel

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon-512.png" alt="OwnCore.RDP Logo" width="96" height="96">
+</p>
+
 # OwnCore.RDP
 
 **OwnCore.RDP** 是一款面向现代多主机运维与安全远程访问场景打造的**全栈 Rust** 远程桌面平台。项目融合零知识端到端加密（E2EE）、免 App 手机浏览器两步验证（WebAuthn Passkey + TOTP）、纯 Rust 原生 RDP 渲染引擎与协议层群控、多协议内网穿透代理池，以及克制通透的液态玻璃桌面美学，在坚持**客户端小巧紧凑、零 WebView/Electron 负担**的前提下，提供从免费 Serverless 云端控制面到 Windows 原生高帧率工作台的完整闭环。
@@ -32,17 +36,24 @@
 
 ```text
 OwnCore.RDP/
+├── .github/
+│   └── workflows/
+│       ├── ci.yml                     # GitHub Actions 持续集成（Windows 全工作区 + Linux 服务端）
+│       └── release.yml                # GitHub Actions 自动发版（v* 标签触发多平台编译与 Release 发布）
+├── assets/                            # 品牌图标与 Windows EXE 资源清单（icon-512.png / icon.ico / app.rc）
 ├── Cargo.toml                         # Cargo Workspace 统一依赖版本、Lints 与 Release 极致瘦身配置
 ├── Cargo.lock                         # 全栈锁定依赖图谱
 ├── vercel.json                        # 根级 Vercel 配置备份参考（CDN 静态直出场景）
 ├── .env.example                       # Vercel / Turso / 自托管环境变量模板
-├── README.md                          # 项目说明、轻量化策略、开发与部署指南
+├── README.md                          # 项目说明、轻量化策略、开发、发布与部署指南
 ├── AGENTS.md                          # 面向开发与多智能体协作的硬性工程规范
 ├── docs/                              # 安全规范、皮肤规范与部署运维文档
 │   ├── SECURITY.md                    # 密码学、零知识 E2EE、服务端防线与安全边界
 │   ├── SKIN_SPEC.md                   # 声明式 skin.json Schema v1 与 ClashTest 兼容规范
 │   └── DEPLOYMENT_VERCEL.md           # Vercel Serverless + Turso 与单二进制自托管指南
 ├── scripts/
+│   ├── release.ps1                    # 一键递增版本、全门禁校验、瘦身编译打包、中文提交打标签与推送
+│   ├── deploy-vercel.ps1              # Vercel 便捷部署、密钥安全生成与环境变量初始化助手
 │   └── test-webcrypto-interop.mjs     # Rust 与浏览器 WebCrypto 双向加解密互操作测试
 ├── web/                               # 手机与 Web 配套端静态前端（零外部 CDN、零 Emoji）
 ├── server-vercel/                     # Vercel Serverless Rust 入口（推荐 Root Directory = server-vercel）
@@ -123,6 +134,49 @@ cargo build --release -p owncore-desktop
 
 ---
 
+## 一键递增版本、自动编译与发布到 Git
+
+仓库内置 Windows PowerShell 5.1 发布脚本 [`scripts/release.ps1`](scripts/release.ps1)，将版本递增、全工作区门禁、`Cargo.lock` 同步、瘦身 Release 编译打包、规范中文提交与附注标签、远端推送整合为单条命令，并与 GitHub Actions 自动编译发布无缝衔接。
+
+### 常用发布命令（Windows PowerShell 5.1）
+
+```powershell
+# 1. 安全预演（零修改磁盘、零提交、零推送，预览即将递增的版本与命令计划）
+.\scripts\release.ps1 -DryRun -Bump patch
+
+# 2. 自动递进修订号（如 0.1.0 -> 0.1.1）、门禁测试、本地编译打包、中文提交打标签并推送远端
+.\scripts\release.ps1 -Bump patch -Push
+
+# 3. 递进次版本号（如 0.1.1 -> 0.2.0），仅在本地完成编译打包与打标签（不推送，结尾输出单行推送命令）
+.\scripts\release.ps1 -Bump minor
+
+# 4. 递进次版本号并附带中文发布说明、同步编译自托管服务端并直接推送
+.\scripts\release.ps1 -Bump minor -BuildServer -Message "优化液态玻璃外观与协议层群控响应" -Push
+
+# 5. 显式指定目标语义化版本（必要时通过 -Remote 配置或 -ForceRemote 更新 origin）
+.\scripts\release.ps1 -Version 1.0.0 -Push
+```
+
+脚本执行细节：
+
+- **零配置环境自举**：自动探测并注入 VS 2022 BuildTools 与 Windows SDK（`link.exe` / `rc.exe`），同步驱动桌面端 `build.rs` 将最新版本号写入 `.exe` 文件属性 `VERSIONINFO`。
+- **精准同步工作区版本**：仅更新根 `Cargo.toml` 中 `[workspace.package]` 的 `version`，自动通过 `cargo metadata` 与 `cargo check --workspace` 同步 `Cargo.lock` 全部工作区包，提交时仅暂存 `Cargo.toml` 与 `Cargo.lock`（绝不误提交 `dist/` 二进制）。
+- **本地产物与体积监控**：Release 产物自动归档至 `dist/OwnCore.RDP-vX.Y.Z-windows-x64.exe` 并生成 `dist/SHA256SUMS.txt`，实时核对 `<= 18 MiB` 轻量化目标基线。
+- **规范中文提交与防乱码**：通过 UTF-8 无 BOM 临时文件执行 `git commit -F` 与 `git tag -a -F` 并在结束后立即清理临时文件。
+
+### GitHub Actions 持续集成与自动发布流水线
+
+- **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)**：在推送 `main` 与提交 Pull Request 时自动并行运行：
+  - `windows-workspace`（`windows-latest`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `node scripts/test-webcrypto-interop.mjs`；
+  - `linux-server`（`ubuntu-latest`）：验证 `owncore-storage`、`owncore-server-core`、`owncore-server-cli` 与 `owncore-server-vercel` 在 Linux 下编译、Clippy 与测试全绿（保障 Vercel 与 Linux VPS 兼容）。
+- **[`.github/workflows/release.yml`](.github/workflows/release.yml)**：当推送 `v*` 标签（或通过 `workflow_dispatch` 手动触发）时自动执行：
+  1. 严格校验标签与根 `Cargo.toml` 版本一致；
+  2. 在 `windows-latest` 上通过全套门禁后编译 `OwnCore.RDP-<tag>-windows-x64.exe` 与 `owncore-server-<tag>-windows-x64.exe`；
+  3. 在 `ubuntu-latest` 上测试并打包 `owncore-server-<tag>-linux-x64.tar.gz`；
+  4. 汇总并校验全平台 `SHA256SUMS.txt`，自动创建并发布含中文说明的 GitHub Release。
+
+---
+
 ## Vercel 部署与自托管指南
 
 OwnCore.RDP 服务端核心（`owncore-server-core`，无状态 `axum 0.8`）在编译期通过 `rust-embed` 内嵌全部 `web/` 静态前端资源，支持 **Vercel（Rust Runtime + Fluid Compute）+ Turso (libSQL)** 免费 Serverless 部署，以及 `owncore-server-cli` 单二进制自托管。完整步骤与运维核对清单请参阅 [`docs/DEPLOYMENT_VERCEL.md`](docs/DEPLOYMENT_VERCEL.md)。
@@ -138,7 +192,7 @@ OwnCore.RDP 服务端核心（`owncore-server-core`，无状态 `axum 0.8`）在
 
 ### 2. 导入项目并设置 `Root Directory = server-vercel`（推荐）
 
-Vercel 官方 Rust Runtime（`vercel_runtime 2.x`）约定在项目的 **Root Directory** 下识别 `Cargo.toml`（声明 `[[bin]] name = "index" path = "api/index.rs"`）与 `api/*.rs`。因此导入本仓库时**强烈推荐将 Project Settings -> General -> Root Directory 设置为 `server-vercel`**：
+Vercel 官方 Rust Runtime（`vercel_runtime 2.x`）约定在项目的 **Root Directory** 下识别 `Cargo.toml`（声明 `[[bin]] name = "index" path = "api/index.rs"`）与 `api/*.rs`。因此导入本仓库时**强烈推荐将 Project Settings -> General -> Root Directory 设置为 `server-vercel`，并开启 `Include files outside the root directory in the Build Step`**（确保 Monorepo 上层 `Cargo.toml`、`Cargo.lock`、`crates/` 与 `web/` 一并参与构建）：
 
 - 自动识别 `server-vercel/Cargo.toml`、`server-vercel/api/index.rs` 与 `server-vercel/vercel.json`（将 `/(.*)` 全部路由至 `/api/index` 并注入全站安全响应头）；
 - 自动复用根 `Cargo.toml` Workspace 依赖与 `Cargo.lock` 锁定版本；
@@ -161,15 +215,28 @@ Vercel 官方 Rust Runtime（`vercel_runtime 2.x`）约定在项目的 **Root Di
 | `OWNCORE_TRUST_PROXY` | 建议设为 `true`（检测到 `VERCEL` 环境变量时亦自动开启） |
 | `OWNCORE_AUDIT_RETENTION_DAYS` | 可选，审计日志保留天数（默认 `90`） |
 
-### 3. 部署与验收
+### 3. 使用便捷脚本或 Git 推送完成部署与验收
 
-在配置好 `Root Directory = server-vercel` 的 Vercel 项目中通过 Git 推送触发自动部署，或在 `server-vercel` 目录下执行：
+仓库内置 [`scripts/deploy-vercel.ps1`](scripts/deploy-vercel.ps1)（Windows PowerShell 5.1），支持一键密码学安全生成密钥、核对/写入环境变量及从仓库根目录执行部署：
 
 ```powershell
-vercel deploy --prod
+# 1. 安全生成高熵 OWNCORE_SESSION_SECRET（32 字节 Base64url）与 24 字符 OWNCORE_INSTALL_CODE（绝不落盘）
+.\scripts\deploy-vercel.ps1 -GenerateSecrets
+
+# 2. 离线预演：检查 Monorepo 入口、项目关联与完整上线核对清单（零修改）
+.\scripts\deploy-vercel.ps1 -DryRun
+
+# 3. 交互式检查并写入 Vercel 环境变量（加 -Prod 写入 production 环境，省略则写入 preview）
+.\scripts\deploy-vercel.ps1 -InitEnv -Prod
+
+# 4. 校验 owncore-server-vercel 编译后从仓库根目录执行 Preview / Production 部署
+.\scripts\deploy-vercel.ps1
+.\scripts\deploy-vercel.ps1 -Prod
 ```
 
-部署完成后访问 `https://<your-domain>/healthz`，返回 HTTP `200` 与 `{"status":"ok","protocol_version":1}` 即表示服务就绪；随后访问 `/install` 完成首位管理员初始化并移除安装码。
+**GitHub 推送自动触发部署闭环**：在 Vercel 项目关联本 GitHub 仓库并完成上述 `Root Directory = server-vercel`（含开启 `Include files outside the root directory`）及环境变量配置后，日常只需执行 `.\scripts\release.ps1 -Bump patch -Push`，推送 `main` 与 `vX.Y.Z` 标签即可**同步触发 GitHub Actions 云端发布二进制 Release 与 Vercel 生产环境自动部署**。
+
+部署完成后访问 `https://<your-domain>/healthz`，返回 HTTP `200` 与 `{"status":"ok","protocol_version":1}` 即表示服务就绪；随后访问 `/install` 完成首位管理员初始化并立即移除 `OWNCORE_INSTALL_CODE`。
 
 ---
 
