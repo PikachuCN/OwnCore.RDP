@@ -3369,12 +3369,15 @@ impl Render for OwnCoreApp {
         });
 
         // 根容器：Layer 0+1 液态玻璃底图 -> Layer 2 透明玻璃外壳（绝不覆盖底图！）-> 浮层与弹窗
+        // 注意：`.track_focus(&self.focus_handle)` 绝不可挂在包裹 `titlebar` 的最外层根容器上，
+        // 否则 GPUI 0.2.2 会在鼠标按下时调用 `window.prevent_default()` 吞掉 `WM_NCLBUTTONDOWN(HTCAPTION)`，
+        // 导致无边框标题栏无法拖动与双击最大化；将其下沉至标题栏下方内容容器后，
+        // 全局 `.on_action` 与 `.on_key_down` 仍会沿祖先链正常冒泡命中。
         div()
             .relative()
             .size_full()
             .font_family(theme.fonts.ui_family.clone())
             .text_color(theme.text_primary)
-            .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_action_open_palette))
             .on_action(cx.listener(Self::on_action_focus_search))
             .on_action(cx.listener(Self::on_action_lock_vault))
@@ -3403,7 +3406,16 @@ impl Render for OwnCoreApp {
                     .flex()
                     .flex_col()
                     .when(!is_fullscreen, |el| el.child(titlebar))
-                    .child(main_view),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .track_focus(&self.focus_handle)
+                            .child(main_view),
+                    ),
             )
             // 下拉二级菜单（高不透明度 >= 0.97 + 投影）
             .when_some(dropdown_overlay, |el, d| el.child(d))

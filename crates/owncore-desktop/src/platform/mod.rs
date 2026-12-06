@@ -177,7 +177,8 @@ pub fn restore_main_window_from_tray() {
     }
 }
 
-/// 切换主窗口的最大化 / 还原状态。
+/// 切换主窗口的最大化 / 还原状态（保留供非标题栏快捷路径调用；标题栏按钮已交由 GPUI 原生 `WindowControlArea::Max`）。
+#[allow(dead_code)]
 pub fn toggle_main_window_maximize() {
     #[cfg(target_os = "windows")]
     {

@@ -6,10 +6,19 @@ use gpui::{App, Div, FontWeight, MouseButton, Window, WindowControlArea, div, pr
 use owncore_protocol::VaultRuntimeMode;
 use owncore_skin::{ResolvedTheme, SemanticTone};
 
-use crate::platform::toggle_main_window_maximize;
 use crate::state::{DesktopState, ToolbarMenu, format_countdown};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::primitives::{ButtonSize, ButtonVariant, badge, button};
+
+/// 根据窗口当前最大化状态返回对应的标题栏按钮图标。
+#[must_use]
+pub(crate) const fn maximize_button_icon(is_maximized: bool) -> IconName {
+    if is_maximized {
+        IconName::Minimize2
+    } else {
+        IconName::Maximize2
+    }
+}
 
 /// 渲染 40px 唯一常驻液态玻璃无边框标题栏。
 #[allow(clippy::too_many_arguments)]
@@ -102,8 +111,10 @@ pub fn render_titlebar(
                     el.child(
                         div()
                             .id("titlebar-bcast-pill")
+                            .occlude()
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
                                 on_open_sessions(w, cx);
                             })
                             .child(badge(
@@ -165,7 +176,7 @@ pub fn render_titlebar(
                         ),
                     ),
                 )
-                // 最小化
+                // 最小化（由 GPUI 原生 WindowControlArea::Min 通过 ShowWindowAsync 安全执行）
                 .child(
                     div()
                         .id("titlebar-btn-min")
@@ -176,12 +187,10 @@ pub fn render_titlebar(
                         .justify_center()
                         .cursor_pointer()
                         .hover(move |s| s.bg(ctrl_hover_bg))
-                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                            window.minimize_window();
-                        })
+                        .window_control_area(WindowControlArea::Min)
                         .child(icon(IconName::Minus, px(13.5), theme.text_secondary)),
                 )
-                // 最大化 / 还原
+                // 最大化 / 还原（由 GPUI 原生 WindowControlArea::Max 通过 ShowWindowAsync 安全执行，并支持 Win11 Snap Layouts）
                 .child(
                     div()
                         .id("titlebar-btn-max")
@@ -192,20 +201,14 @@ pub fn render_titlebar(
                         .justify_center()
                         .cursor_pointer()
                         .hover(move |s| s.bg(ctrl_hover_bg))
-                        .on_mouse_down(MouseButton::Left, |_, _, _| {
-                            toggle_main_window_maximize();
-                        })
+                        .window_control_area(WindowControlArea::Max)
                         .child(icon(
-                            if is_max {
-                                IconName::Minimize2
-                            } else {
-                                IconName::Maximize2
-                            },
+                            maximize_button_icon(is_max),
                             px(12.5),
                             theme.text_secondary,
                         )),
                 )
-                // 关闭
+                // 关闭（保留自定义回调以遵守 CloseBehavior：询问 / 最小化到托盘 / 退出）
                 .child(
                     div()
                         .id("titlebar-btn-close")
@@ -217,9 +220,58 @@ pub fn render_titlebar(
                         .cursor_pointer()
                         .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
                             on_request_close(window, cx);
                         })
                         .child(icon(IconName::X, px(14.0), theme.text_secondary)),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximize_icon_switches_between_maximize_and_restore() {
+        assert_eq!(maximize_button_icon(false), IconName::Maximize2);
+        assert_eq!(maximize_button_icon(true), IconName::Minimize2);
+    }
+
+    #[test]
+    fn titlebar_uses_native_gpui_window_control_areas_without_sync_resize_calls() {
+        let src = include_str!("titlebar.rs");
+        let prod: String = src
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(src)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(prod.contains("WindowControlArea::Drag"));
+        assert!(prod.contains("WindowControlArea::Min"));
+        assert!(prod.contains("WindowControlArea::Max"));
+        assert!(!prod.contains("toggle_main_window_maximize"));
+        assert!(!prod.contains("window.minimize_window()"));
+    }
+
+    #[test]
+    fn main_root_container_does_not_track_focus_above_titlebar() {
+        let app_ui_code: String = include_str!("../app_ui.rs")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let titlebar_pos = app_ui_code
+            .find(".when(!is_fullscreen, |el| el.child(titlebar))")
+            .expect("app_ui.rs must render titlebar");
+        let track_focus_pos = app_ui_code
+            .find(".track_focus(&self.focus_handle)")
+            .expect("app_ui.rs must attach focus handle to content container");
+        assert!(
+            track_focus_pos > titlebar_pos,
+            "track_focus must be attached below titlebar so WM_NCLBUTTONDOWN(HTCAPTION) is not prevented"
+        );
+    }
 }

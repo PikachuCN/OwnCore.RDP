@@ -114,6 +114,7 @@ pub struct PopoutSessionView {
     meta: SessionTabMeta,
     privacy_mode: bool,
     focus_handle: FocusHandle,
+    _bounds_subscription: Subscription,
 }
 
 impl PopoutSessionView {
@@ -127,6 +128,12 @@ impl PopoutSessionView {
     ) -> Self {
         let session_id = meta.session_id;
         let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+
+        // 窗口尺寸或最大化状态变化时立即通知重绘，确保拆出画布实时铺满视口
+        let bounds_subscription = cx.observe_window_bounds(window, |_this, _window, cx| {
+            cx.notify();
+        });
 
         // 后台刷新此拆出窗口的帧缓冲（~30fps）
         let popout_entity_id = cx.entity().entity_id();
@@ -153,6 +160,7 @@ impl PopoutSessionView {
             meta,
             privacy_mode,
             focus_handle,
+            _bounds_subscription: bounds_subscription,
         }
     }
 }
@@ -484,6 +492,11 @@ impl OwnCoreApp {
                 cx.set_global(resolved);
                 cx.notify();
             }
+        }));
+
+        // 监听窗口尺寸与最大化/还原状态变化，确保布局与标题栏 Maximize2/Minimize2 图标实时同步重绘
+        subscriptions.push(cx.observe_window_bounds(window, |_this, _window, cx| {
+            cx.notify();
         }));
 
         // 监听系统窗口关闭请求（支持最小化到托盘 / 询问弹窗 / 直接退出）

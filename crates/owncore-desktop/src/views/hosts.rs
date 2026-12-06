@@ -722,6 +722,7 @@ pub fn render_hosts_view(
         div()
             .flex_1()
             .min_h_0()
+            .w_full()
             .flex()
             .items_center()
             .justify_center()
@@ -1042,6 +1043,7 @@ pub fn render_hosts_view(
             },
         )
         .flex_1()
+        .w_full()
         .track_scroll(list_scroll.clone())
         .into_any_element()
     };

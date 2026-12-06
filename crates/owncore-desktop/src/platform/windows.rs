@@ -76,7 +76,7 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
-    fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+    fn ShowWindowAsync(hwnd: isize, n_cmd_show: i32) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn IsZoomed(hwnd: isize) -> i32;
     fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
@@ -336,35 +336,41 @@ pub fn find_current_process_window(expected_title: &str) -> Option<isize> {
     }
 }
 
-/// 隐藏指定窗口（最小化到托盘）。
+/// 根据当前窗口是否已最大化，计算切换目标对应的 Win32 `SW_*` 指令。
+#[must_use]
+const fn next_maximize_show_cmd(is_zoomed: bool) -> i32 {
+    if is_zoomed { SW_RESTORE } else { SW_MAXIMIZE }
+}
+
+/// 隐藏指定窗口（最小化到托盘，异步投递避免 GPUI 回调中同步重入 `WndProc`）。
 pub fn hide_window(hwnd: isize) {
     if hwnd != 0 {
-        // SAFETY: Win32 `ShowWindow` 对无效 HWND 安全返回 0。
+        // SAFETY: Win32 `ShowWindowAsync` 异步投递窗口状态切换，对无效 HWND 安全返回 0。
         unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindowAsync(hwnd, SW_HIDE);
         }
     }
 }
 
-/// 恢复并激活置前指定窗口。
+/// 恢复并激活置前指定窗口（异步投递避免 GPUI 事件回调同步重入 `WM_SIZE`）。
 pub fn restore_and_focus_window(hwnd: isize) {
     if hwnd != 0 {
-        // SAFETY: 标准 Win32 窗口恢复与激活调用。
+        // SAFETY: 标准 Win32 异步窗口恢复与置前激活调用。
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
         }
     }
 }
 
-/// 切换最大化 / 还原状态。
+/// 切换最大化 / 还原状态（异步投递，杜绝从 GPUI 回调同步重入 `WM_SIZE` 引发借用冲突）。
 pub fn toggle_maximize_window(hwnd: isize) {
     if hwnd != 0 {
-        // SAFETY: 标准 Win32 状态查询与切换调用。
+        // SAFETY: 标准 Win32 状态查询与异步切换调用。
         unsafe {
             let zoomed = IsZoomed(hwnd) != 0;
-            let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+            let _ = ShowWindowAsync(hwnd, next_maximize_show_cmd(zoomed));
         }
     }
 }
@@ -470,4 +476,45 @@ pub fn apply_window_icon(hwnd: isize) -> bool {
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_window_constants_and_maximize_toggle_mapping_are_correct() {
+        assert_eq!(SW_HIDE, 0);
+        assert_eq!(SW_MAXIMIZE, 3);
+        assert_eq!(SW_SHOW, 5);
+        assert_eq!(SW_RESTORE, 9);
+        assert_eq!(next_maximize_show_cmd(false), SW_MAXIMIZE);
+        assert_eq!(next_maximize_show_cmd(true), SW_RESTORE);
+    }
+
+    #[test]
+    fn async_window_state_helpers_ignore_null_hwnd_safely() {
+        hide_window(0);
+        restore_and_focus_window(0);
+        toggle_maximize_window(0);
+        assert!(!apply_window_icon(0));
+    }
+
+    #[test]
+    fn windows_platform_layer_never_calls_synchronous_show_window() {
+        let src = include_str!("windows.rs");
+        let prod: String = src
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(src)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(prod.contains("fn ShowWindowAsync("));
+        assert!(
+            !prod.contains("ShowWindow("),
+            "platform/windows.rs must use ShowWindowAsync instead of synchronous ShowWindow"
+        );
+    }
 }

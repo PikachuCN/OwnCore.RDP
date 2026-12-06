@@ -1452,6 +1452,7 @@ fn render_grid_wall_workspace(
     div()
         .flex_1()
         .min_h_0()
+        .w_full()
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -1573,6 +1574,8 @@ fn render_popout_workspace(
 
     surface_card(theme, SurfacePadding::Md, SurfaceTone::Default)
         .flex_1()
+        .min_h_0()
+        .w_full()
         .gap(px(14.0))
         .child(
             div()
