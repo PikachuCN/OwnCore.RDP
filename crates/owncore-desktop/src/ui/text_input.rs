@@ -58,6 +58,41 @@ const fn should_ignore_control_only_replace(
     !raw.is_empty() && cleaned.is_empty() && !has_range && !has_marked
 }
 
+/// 将指定字节偏移安全向下钳位至 `value` 的合法 UTF-8 字符边界。
+#[inline]
+#[must_use]
+fn clamp_to_char_boundary(value: &str, byte_offset: usize) -> usize {
+    let mut pos = byte_offset.min(value.len());
+    while pos > 0 && !value.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+/// 按光标字节位置将展示文本拆分为 `(before, after)` 两段。
+///
+/// - 先将 `cursor_byte` 安全钳位至合法 UTF-8 字符边界，避免多字节中文切分越界；
+/// - 非掩码态返回光标前后的原文切片拷贝；
+/// - 掩码态（`masked == true`）按光标前后的 Unicode 字符数分别生成等长 `'*'` 串，严禁向 UI 暴露明文。
+#[must_use]
+pub(crate) fn split_text_at_cursor(
+    value: &str,
+    cursor_byte: usize,
+    masked: bool,
+) -> (String, String) {
+    let cursor = clamp_to_char_boundary(value, cursor_byte);
+    let before = &value[..cursor];
+    let after = &value[cursor..];
+    if masked {
+        (
+            "*".repeat(before.chars().count()),
+            "*".repeat(after.chars().count()),
+        )
+    } else {
+        (before.to_string(), after.to_string())
+    }
+}
+
 /// 文本输入框向父视图发出的轻量事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextInputEvent {
@@ -213,10 +248,7 @@ impl TextInput {
     }
 
     fn clamp_cursor(&mut self) {
-        self.cursor_byte = self.cursor_byte.min(self.value.len());
-        while self.cursor_byte > 0 && !self.value.is_char_boundary(self.cursor_byte) {
-            self.cursor_byte -= 1;
-        }
+        self.cursor_byte = clamp_to_char_boundary(&self.value, self.cursor_byte);
     }
 
     fn prev_char_boundary(&self, pos: usize) -> usize {
@@ -411,16 +443,14 @@ impl TextInput {
     }
 
     fn utf8_to_utf16_offset(&self, byte_offset: usize) -> usize {
-        let clamped = byte_offset.min(self.value.len());
+        let clamped = clamp_to_char_boundary(&self.value, byte_offset);
         self.value[..clamped].chars().map(char::len_utf16).sum()
     }
 
-    fn display_text(&self) -> String {
-        if self.masked {
-            "*".repeat(self.value.chars().count())
-        } else {
-            self.value.clone()
-        }
+    /// 按当前 `cursor_byte` 将待渲染正文拆分为 `(before, after)` 两段（支持 UTF-8 与密码掩码）。
+    #[must_use]
+    pub(crate) fn split_display_at_cursor(&self) -> (String, String) {
+        split_text_at_cursor(&self.value, self.cursor_byte, self.masked)
     }
 }
 
@@ -596,21 +626,15 @@ impl Render for TextInput {
             theme.inset_bg
         };
 
-        let display = self.display_text();
-        let show_placeholder = display.is_empty();
-        let display_str: SharedString = if show_placeholder {
-            self.placeholder.clone()
-        } else {
-            SharedString::from(display)
-        };
-
-        let text_color = if show_placeholder {
-            theme.text_muted
-        } else if self.readonly {
+        let text_color = if self.readonly {
             theme.text_secondary
         } else {
             theme.text_primary
         };
+
+        let show_placeholder = self.value.is_empty();
+        let show_caret = is_focused && !self.readonly;
+        let (before, after) = self.split_display_at_cursor();
 
         let (font_family, font_fallbacks) = if self.monospace {
             (
@@ -625,6 +649,180 @@ impl Render for TextInput {
         };
 
         let min_h = if self.multiline { px(84.0) } else { px(32.0) };
+        let content_min_h = if self.multiline { px(70.0) } else { px(18.0) };
+        let caret_color = theme.accent.fg;
+        let make_caret = move || div().w(px(1.5)).h(px(14.0)).bg(caret_color).flex_shrink_0();
+
+        // 内部视口容器：占位提示层绝对定位铺底（不占据光标横向流），正文与光标在上层按 cursor_byte 精确渲染。
+        let mut viewport = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .min_h(content_min_h)
+            .flex()
+            .when(self.multiline, |el| el.flex_col().items_start())
+            .when(!self.multiline, |el| el.items_center().whitespace_nowrap())
+            .overflow_hidden();
+
+        if show_placeholder && !self.placeholder.is_empty() {
+            let placeholder_layer = if self.multiline {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_start()
+                    .overflow_hidden()
+                    .text_color(theme.text_muted.opacity(0.65))
+                    .child(div().w_full().min_w_0().child(self.placeholder.clone()))
+            } else {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(theme.text_muted.opacity(0.65))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .child(self.placeholder.clone()),
+                    )
+            };
+            viewport = viewport.child(placeholder_layer);
+        }
+
+        if self.select_all && !self.value.is_empty() {
+            let mut full_display = before;
+            full_display.push_str(&after);
+
+            if self.multiline {
+                let mut col = div().w_full().min_w_0().flex().flex_col().items_start();
+                let lines: Vec<&str> = full_display.split('\n').collect();
+                let last_idx = lines.len().saturating_sub(1);
+                for (idx, line) in lines.into_iter().enumerate() {
+                    let mut row = div()
+                        .w_full()
+                        .min_w_0()
+                        .min_h(px(18.0))
+                        .flex()
+                        .items_center();
+                    if !line.is_empty() {
+                        row = row.child(
+                            div()
+                                .bg(theme.accent.bg)
+                                .rounded(px(3.0))
+                                .child(SharedString::from(line.to_string())),
+                        );
+                    }
+                    if idx == last_idx && show_caret {
+                        row = row.child(make_caret());
+                    }
+                    col = col.child(row);
+                }
+                viewport = viewport.child(col);
+            } else {
+                let content_row = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .bg(theme.accent.bg)
+                            .rounded(px(3.0))
+                            .whitespace_nowrap()
+                            .child(SharedString::from(full_display)),
+                    )
+                    .when(show_caret, |el| el.child(make_caret()));
+                viewport = viewport.child(content_row);
+            }
+        } else if self.multiline {
+            let before_lines: Vec<&str> = before.split('\n').collect();
+            let after_lines: Vec<&str> = after.split('\n').collect();
+            let cursor_before = before_lines.last().copied().unwrap_or("");
+            let cursor_after = after_lines.first().copied().unwrap_or("");
+
+            let mut col = div().w_full().min_w_0().flex().flex_col().items_start();
+
+            for line in &before_lines[..before_lines.len().saturating_sub(1)] {
+                let mut line_div = div().w_full().min_w_0().min_h(px(18.0));
+                if !line.is_empty() {
+                    line_div = line_div.child(SharedString::from((*line).to_string()));
+                }
+                col = col.child(line_div);
+            }
+
+            let mut cursor_row = div()
+                .w_full()
+                .min_w_0()
+                .min_h(px(18.0))
+                .flex()
+                .items_center()
+                .overflow_hidden();
+            if !cursor_before.is_empty() {
+                cursor_row = cursor_row.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(SharedString::from(cursor_before.to_string())),
+                );
+            }
+            if show_caret {
+                cursor_row = cursor_row.child(make_caret());
+            }
+            if !cursor_after.is_empty() {
+                cursor_row = cursor_row.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(SharedString::from(cursor_after.to_string())),
+                );
+            }
+            col = col.child(cursor_row);
+
+            for line in after_lines.iter().skip(1) {
+                let mut line_div = div().w_full().min_w_0().min_h(px(18.0));
+                if !line.is_empty() {
+                    line_div = line_div.child(SharedString::from((*line).to_string()));
+                }
+                col = col.child(line_div);
+            }
+
+            viewport = viewport.child(col);
+        } else {
+            let mut content_row = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap();
+            if !before.is_empty() {
+                content_row = content_row.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(SharedString::from(before)),
+                );
+            }
+            if show_caret {
+                content_row = content_row.child(make_caret());
+            }
+            if !after.is_empty() {
+                content_row = content_row.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(SharedString::from(after)),
+                );
+            }
+            viewport = viewport.child(content_row);
+        }
 
         div()
             .relative()
@@ -640,9 +838,11 @@ impl Render for TextInput {
             .font_family(font_family)
             .font_fallbacks(font_fallbacks)
             .text_size(px(12.5))
+            .line_height(px(18.0))
             .text_color(text_color)
             .flex()
-            .items_center()
+            .when(self.multiline, |el| el.items_start())
+            .when(!self.multiline, |el| el.items_center())
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .on_mouse_down(
@@ -655,27 +855,7 @@ impl Render for TextInput {
                 }),
             )
             .on_key_down(cx.listener(Self::handle_key_down))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(1.0))
-                    .overflow_hidden()
-                    .when(self.select_all && !show_placeholder, |el| {
-                        el.bg(theme.accent.bg).rounded(px(3.0))
-                    })
-                    .child(display_str)
-                    .when(is_focused && !self.readonly, |el| {
-                        el.child(
-                            div()
-                                .w(px(1.5))
-                                .h(px(14.0))
-                                .bg(theme.accent.fg)
-                                .flex_shrink_0(),
-                        )
-                    }),
-            )
+            .child(viewport)
             // 注册 IME 文本输入处理器
             .child(
                 canvas(
@@ -825,6 +1005,144 @@ mod tests {
         assert!(
             !handle_key_down_src[fallback_pos..].contains("stop_propagation"),
             "未消费按键兜底分支不得调用 stop_propagation"
+        );
+    }
+
+    #[test]
+    fn split_display_at_cursor_handles_empty_ascii_and_bounds() {
+        assert_eq!(split_text_at_cursor("", 0, false), ("".into(), "".into()));
+        assert_eq!(split_text_at_cursor("", 42, false), ("".into(), "".into()));
+        assert_eq!(split_text_at_cursor("", 0, true), ("".into(), "".into()));
+
+        assert_eq!(
+            split_text_at_cursor("10.0.0.8", 0, false),
+            ("".into(), "10.0.0.8".into())
+        );
+        assert_eq!(
+            split_text_at_cursor("10.0.0.8", 3, false),
+            ("10.".into(), "0.0.8".into())
+        );
+        assert_eq!(
+            split_text_at_cursor("10.0.0.8", 8, false),
+            ("10.0.0.8".into(), "".into())
+        );
+        assert_eq!(
+            split_text_at_cursor("10.0.0.8", 999, false),
+            ("10.0.0.8".into(), "".into())
+        );
+    }
+
+    #[test]
+    fn split_display_at_cursor_clamps_multibyte_utf8_boundaries_safely() {
+        // 每个中文字符占 3 字节：'生'(0..3) '产'(3..6) '主'(6..9) '机'(9..12)
+        let zh = "生产主机";
+        assert_eq!(
+            split_text_at_cursor(zh, 0, false),
+            ("".into(), "生产主机".into())
+        );
+        assert_eq!(
+            split_text_at_cursor(zh, 1, false),
+            ("".into(), "生产主机".into())
+        );
+        assert_eq!(
+            split_text_at_cursor(zh, 2, false),
+            ("".into(), "生产主机".into())
+        );
+        assert_eq!(
+            split_text_at_cursor(zh, 3, false),
+            ("生".into(), "产主机".into())
+        );
+        assert_eq!(
+            split_text_at_cursor(zh, 4, false),
+            ("生".into(), "产主机".into())
+        );
+        assert_eq!(
+            split_text_at_cursor(zh, 5, false),
+            ("生".into(), "产主机".into())
+        );
+        assert_eq!(
+            split_text_at_cursor(zh, 6, false),
+            ("生产".into(), "主机".into())
+        );
+        assert_eq!(
+            split_text_at_cursor(zh, 12, false),
+            ("生产主机".into(), "".into())
+        );
+
+        // 中英混排 + 4 字节非 BMP 扩展汉字（\u{20000} 占 4 字节）
+        let mixed = "db-\u{20000}库";
+        assert_eq!(
+            split_text_at_cursor(mixed, 5, false),
+            ("db-".into(), "\u{20000}库".into())
+        );
+        assert_eq!(
+            split_text_at_cursor(mixed, 7, false),
+            ("db-\u{20000}".into(), "库".into())
+        );
+    }
+
+    #[test]
+    fn split_display_at_cursor_masks_passwords_by_char_count_without_plaintext() {
+        let ascii_pwd = "P@ssw0rd!";
+        let (before, after) = split_text_at_cursor(ascii_pwd, 4, true);
+        assert_eq!(before, "****");
+        assert_eq!(after, "*****");
+        assert!(before.chars().all(|c| c == '*'));
+        assert!(after.chars().all(|c| c == '*'));
+        assert!(!before.contains('P') && !after.contains('r'));
+
+        // 中文 + ASCII 混合口令：'密'(0..3) 'a'(3..4) '码'(4..7) '9'(7..8)
+        let mixed_pwd = "密a码9";
+        let (b0, a0) = split_text_at_cursor(mixed_pwd, 0, true);
+        assert_eq!((b0.as_str(), a0.as_str()), ("", "****"));
+
+        // 落在 '码' 内部第 5 字节时应安全钳位至 4（'密','a' 共 2 字符；'码','9' 共 2 字符）
+        let (b_mid, a_mid) = split_text_at_cursor(mixed_pwd, 5, true);
+        assert_eq!((b_mid.as_str(), a_mid.as_str()), ("**", "**"));
+        assert!(b_mid.chars().all(|c| c == '*'));
+        assert!(a_mid.chars().all(|c| c == '*'));
+        assert!(!b_mid.contains('密') && !b_mid.contains('a'));
+        assert!(!a_mid.contains('码') && !a_mid.contains('9'));
+
+        let (b_end, a_end) = split_text_at_cursor(mixed_pwd, mixed_pwd.len(), true);
+        assert_eq!((b_end.as_str(), a_end.as_str()), ("****", ""));
+    }
+
+    #[test]
+    fn source_guard_separates_placeholder_overlay_from_cursor_flow() {
+        let full_src = include_str!("text_input.rs");
+        let prod_src = full_src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("源码应包含测试模块边界");
+
+        let render_start = prod_src
+            .find("impl Render for TextInput")
+            .expect("应存在 Render 实现");
+        let render_src = &prod_src[render_start..];
+
+        // 必须按 cursor_byte 拆分展示文本，严禁再把 placeholder 塞进同一 display_str 推动光标
+        assert!(
+            render_src.contains("self.split_display_at_cursor()"),
+            "Render 必须调用 split_display_at_cursor 按真实光标位置拆分正文"
+        );
+        assert!(
+            !render_src.contains("display_str"),
+            "Render 严禁复用旧的 display_str 将 placeholder 与正文混排在同一光标流中"
+        );
+        assert!(
+            render_src.contains(".absolute()")
+                && render_src.contains(".inset_0()")
+                && render_src.contains("theme.text_muted.opacity(0.65)"),
+            "placeholder 必须渲染为独立的绝对定位底层提示（.absolute().inset_0() + text_muted.opacity(0.65)）"
+        );
+        assert!(
+            render_src.contains("show_placeholder = self.value.is_empty()"),
+            "placeholder 仅允许在 self.value.is_empty() 时展示"
+        );
+        assert!(
+            render_src.contains(".whitespace_nowrap()") && render_src.contains(".items_start()"),
+            "单行模式必须启用 whitespace_nowrap 防止 32px 内折行，多行模式必须使用 items_start 顶左对齐"
         );
     }
 }
