@@ -166,33 +166,33 @@ cargo build --release -p owncore-desktop
 
 ## 一键递增版本与极速发布到 Git
 
-仓库内置 Windows PowerShell 5.1 发布脚本 [`scripts/release.ps1`](scripts/release.ps1)，默认定位为**极速云端发版触发器**：自动递增版本号、零编译同步 `Cargo.lock`、规范中文提交与打附注标签 `vX.Y.Z` 并可选推送远端，由 GitHub Actions 云端统一完成全套门禁测试与跨平台瘦身 Release 构建发布，避免本地重复验证与长耗时编译拖慢发版速度。
+仓库内置 Windows PowerShell 5.1 发布脚本 [`scripts/release.ps1`](scripts/release.ps1)，默认定位为**极速云端发版触发器**：自动递增版本号、零编译同步 `Cargo.lock`、规范中文提交与打附注标签 `vX.Y.Z` 并**默认自动推送远端**，由 GitHub Actions 云端统一完成全套门禁测试与跨平台瘦身 Release 构建发布，避免本地重复验证与长耗时编译拖慢发版速度。
 
 ### 常用发布命令（Windows PowerShell 5.1）
 
 ```powershell
 # 1. 安全预演（零修改磁盘、零提交、零推送，预览即将递增的版本与命令计划）
-.\scripts\release.ps1 -DryRun -Bump patch
+.\scripts\release.ps1 -DryRun
 
-# 2. 极速发版：自动递进修订号（如 0.1.2 -> 0.1.3）、同步 Cargo.lock、中文提交打标签并推送触发云端 Release
-.\scripts\release.ps1 -Bump patch -Push
+# 2. 极速一键发版：自动递进修订号（如 0.1.2 -> 0.1.3）、同步 Cargo.lock、中文提交打标签并自动推送触发云端 Release
+.\scripts\release.ps1
 
-# 3. 递进次版本号（如 0.1.2 -> 0.2.0），仅在本地完成版本同步与打标签（不推送，结尾输出单行推送命令）
-.\scripts\release.ps1 -Bump minor
+# 3. 递进次版本号（如 0.1.2 -> 0.2.0）并附带中文发布说明，自动推送触发发版
+.\scripts\release.ps1 -Bump minor -Message "优化液态玻璃外观与原生 RDP 群控响应"
 
-# 4. 递进次版本号并附带中文发布说明后直接推送
-.\scripts\release.ps1 -Bump minor -Message "优化液态玻璃外观与原生 RDP 群控响应" -Push
+# 4. 仅在本地完成版本同步、提交与打标签（不推送远端，结尾输出单行推送命令）
+.\scripts\release.ps1 -Bump minor -NoPush
 
 # 5. 显式指定目标语义化版本（必要时通过 -Remote 配置或 -ForceRemote 更新 origin）
-.\scripts\release.ps1 -Version 1.0.0 -Push
+.\scripts\release.ps1 -Version 1.0.0
 
 # 6. 如确需本地额外执行门禁测试或本地打包归档至 dist/，可按需附加 -Verify / -LocalBuild / -BuildServer
-.\scripts\release.ps1 -Bump patch -Verify -LocalBuild -BuildServer -Push
+.\scripts\release.ps1 -Bump patch -Verify -LocalBuild -BuildServer
 ```
 
 脚本执行细节：
 
-- **默认极速零编译发版**：跳过本地 MSVC/SDK 探测、本地门禁检查与本地 Release 编译，仅通过 `cargo metadata --format-version 1 --offline` 零编译同步 `Cargo.lock` 全部工作区包版本，数秒内完成提交、打标签与推送；若需本地复核或本地归档至 `dist/`，再显式传入 `-Verify` / `-LocalBuild` / `-BuildServer`（并保留旧参数 `-SkipTests` / `-SkipBuild` 兼容）。
+- **默认极速零编译并自动推送**：跳过本地 MSVC/SDK 探测、本地门禁检查与本地 Release 编译，仅通过 `cargo metadata --format-version 1 --offline` 零编译同步 `Cargo.lock` 全部工作区包版本，提交打标签后**默认自动推送分支与标签**触发云端 Release；仅需本地保留时传入 `-NoPush`，确需本地复核或本地归档至 `dist/` 时再显式传入 `-Verify` / `-LocalBuild` / `-BuildServer`（并保留旧参数 `-Push` / `-SkipTests` / `-SkipBuild` 兼容）。
 - **精准同步工作区版本**：仅更新根 `Cargo.toml` 中 `[workspace.package]` 的 `version` 并同步 `Cargo.lock`，提交时仅暂存 `Cargo.toml` 与 `Cargo.lock`（绝不误提交 `dist/` 二进制），提交前若任何阶段失败会自动回滚版本文件。
 - **可选本地产物与体积监控**：显式传入 `-LocalBuild` 时自动探测并注入 VS 2022 BuildTools 与 Windows SDK，归档至 `dist/OwnCore.RDP-vX.Y.Z-windows-x64.exe` 与 `dist/SHA256SUMS.txt` 并对照 `<= 12 MB` 目标基线与 `18 MB` 硬警戒红线提示。
 - **规范中文提交与防乱码**：通过 UTF-8 无 BOM 临时文件执行 `git commit -F` 与 `git tag -a -F` 并在结束后立即清理临时文件。
@@ -267,7 +267,7 @@ Vercel 官方 Rust Runtime（`vercel_runtime 2.x`）约定在项目的 **Root Di
 .\scripts\deploy-vercel.ps1 -Prod
 ```
 
-**GitHub 推送自动触发部署闭环**：在 Vercel 项目关联本 GitHub 仓库并完成上述 `Root Directory = server-vercel`（含开启 `Include files outside the root directory`）及环境变量配置后，日常只需执行 `.\scripts\release.ps1 -Bump patch -Push`，推送 `main` 与 `vX.Y.Z` 标签即可**同步触发 GitHub Actions 云端发布二进制 Release 与 Vercel 生产环境自动部署**。
+**GitHub 推送自动触发部署闭环**：在 Vercel 项目关联本 GitHub 仓库并完成上述 `Root Directory = server-vercel`（含开启 `Include files outside the root directory`）及环境变量配置后，日常只需执行 `.\scripts\release.ps1`，默认自动推送 `main` 与 `vX.Y.Z` 标签即可**同步触发 GitHub Actions 云端发布二进制 Release 与 Vercel 生产环境自动部署**。
 
 部署完成后访问 `https://<your-domain>/healthz`，返回 HTTP `200` 与 `{"status":"ok","protocol_version":1}` 即表示服务就绪；随后访问 `/install` 完成首位管理员初始化并立即移除 `OWNCORE_INSTALL_CODE`。
 

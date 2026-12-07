@@ -193,7 +193,7 @@
 
 1. **每次完成操作必提交（硬性流程约束）**：
    - 每次完成一次独立操作（包括功能实现、缺陷修复、重构优化、脚本调整、配置变更或文档更新等）并确认改动有效后，**必须立即执行本地 `git commit`**，保持工作区干净且每次操作对应清晰可追溯的提交记录，严禁将未提交改动跨任务堆积。
-   - **本地提交边界**：默认仅执行本地 `git commit`，除非用户明确要求或通过发布脚本显式传入 `-Push`，否则严禁擅自执行 `git push`。
+   - **本地提交边界**：日常开发中默认仅执行本地 `git commit`，除非用户明确要求或执行发布脚本 `scripts/release.ps1`（默认自动推送），否则严禁擅自执行 `git push`。
 2. **全程中文**：每次 Git 版本提交信息必须全程使用中文（包括类型前缀、范围、标题与正文），严禁使用英文前缀（如 `feat:`、`fix:`、`docs:`、`chore:`）或纯英文提交信息，严禁包含任何 Emoji；仅在必要时于中文描述中保留关键技术术语、代码标识符或文件名。
 3. **统一格式与白名单类型**：
    - 格式：`<中文类型>(<中文范围>): <中文描述>` 或 `<中文类型>: <中文描述>`。
@@ -215,8 +215,8 @@
 4. **Windows UTF-8 防乱码提交方式**：
    - 在 Windows PowerShell 5.1 中提交中文日志时，优先将 UTF-8（无 BOM）提交说明写入临时文件，通过 `git commit -F <临时文件>` 完成提交，并立即删除临时文件，确认 `git log -n 1` 中文显示正常且 `git status` 干净。
 5. **发布脚本定位（极速云端 Release 模式）**：
-   - `scripts/release.ps1` 仅作为轻量 Release 发布触发脚本使用：默认仅执行版本号递进、`cargo metadata --offline` 零编译同步 `Cargo.lock`、规范中文提交与附注标签 `vX.Y.Z` 及可选远端推送，**默认不在本地重复执行门禁验证与 Release 编译**，由 GitHub Actions（`.github/workflows/release.yml`）云端统一完成门禁校验与多平台瘦身 Release 构建发布，保证秒级发版速度。
-   - 确需在本地额外复核门禁或本地打包归档至 `dist/` 时，可按需显式传入 `-Verify`、`-LocalBuild` 或 `-BuildServer`；旧参数 `-SkipTests` 与 `-SkipBuild` 保留兼容。
+   - `scripts/release.ps1` 仅作为轻量 Release 发布触发脚本使用：默认仅执行版本号递进、`cargo metadata --offline` 零编译同步 `Cargo.lock`、规范中文提交与附注标签 `vX.Y.Z`，并**默认自动推送分支与标签至远端**触发 GitHub Actions（`.github/workflows/release.yml`）云端统一完成门禁校验与多平台瘦身 Release 构建发布，保证秒级发版速度。
+   - 若仅需在本地打标签暂不推送，可传入 `-NoPush`；确需在本地额外复核门禁或本地打包归档至 `dist/` 时，可按需显式传入 `-Verify`、`-LocalBuild` 或 `-BuildServer`；旧参数 `-Push`、`-SkipTests` 与 `-SkipBuild` 均保留兼容。
 
 ---
 

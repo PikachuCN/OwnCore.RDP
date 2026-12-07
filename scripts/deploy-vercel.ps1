@@ -504,7 +504,7 @@ try {
         Write-Host "  3. 已配置 OWNCORE_ORIGIN、OWNCORE_RP_ID、OWNCORE_SESSION_SECRET、OWNCORE_INSTALL_CODE、OWNCORE_COOKIE_SECURE=true、OWNCORE_TRUST_PROXY=true。" -ForegroundColor Gray
         Write-Host "  4. 部署完成后访问 https://<your-domain>/healthz 确认返回 HTTP 200 与 {""status"":""ok"",""protocol_version"":1}。" -ForegroundColor Gray
         Write-Host "  5. 访问 https://<your-domain>/install 完成首位管理员初始化并绑定 Passkey / TOTP，随后立即删除 OWNCORE_INSTALL_CODE 并重新部署。" -ForegroundColor Gray
-        Write-Host "  6. 后续通过 GitHub 推送自动部署：执行 .\scripts\release.ps1 -Bump patch -Push 即可同步触发 Vercel 生产构建与 GitHub Release。" -ForegroundColor Gray
+        Write-Host "  6. 后续通过 GitHub 推送自动部署：直接执行 .\scripts\release.ps1 即可默认递增版本、打标签并自动推送，同步触发 Vercel 生产构建与 GitHub Release。" -ForegroundColor Gray
         Write-Host ""
         Write-Ok "DRY-RUN 检查完成，未对本地仓库或远程 Vercel 项目产生任何修改。"
         return

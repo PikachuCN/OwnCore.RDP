@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    OwnCore.RDP 极速发布脚本：一键递增版本号、同步 Cargo.lock、规范中文提交打标签并推送触发云端 Release。
+    OwnCore.RDP 极速发布脚本：一键递增版本号、同步 Cargo.lock、规范中文提交打标签并自动推送触发云端 Release。
 
 .DESCRIPTION
     严格兼容 Windows PowerShell 5.1，默认定位为轻量化发版触发器（不重复执行本地全量门禁与本地 Release 编译，
@@ -10,24 +10,27 @@
       2. 校验 Git 工作区状态、当前分支、远端仓库与目标标签 vX.Y.Z；
       3. 自动递增根 Cargo.toml 中 [workspace.package] 版本号，并通过 cargo metadata --offline 快速同步 Cargo.lock（零编译）；
       4. 使用 UTF-8 无 BOM 临时文件完成中文规范提交与附注标签，并自动清理临时文件；
-      5. 可选推送分支与标签到远端，自动触发 GitHub Actions Release 构建发布与 Vercel 生产部署。
+      5. 默认自动推送分支与标签到远端，触发 GitHub Actions Release 构建发布与 Vercel 生产部署（传入 -NoPush 可仅留本地）。
 
     如确需在本地额外执行门禁校验或本地构建归档至 dist/，可按需显式传入 -Verify、-LocalBuild 或 -BuildServer。
 
 .EXAMPLE
-    .\scripts\release.ps1 -DryRun -Bump patch
+    .\scripts\release.ps1 -DryRun
 
 .EXAMPLE
-    .\scripts\release.ps1 -Bump patch -Push
+    .\scripts\release.ps1
 
 .EXAMPLE
-    .\scripts\release.ps1 -Bump minor -Message "新增多机群控优化与桌面端体验改进" -Push
+    .\scripts\release.ps1 -Bump minor -Message "新增多机群控优化与桌面端体验改进"
 
 .EXAMPLE
-    .\scripts\release.ps1 -Version 1.0.0 -Remote https://github.com/owner/OwnCore.RDP.git -Push
+    .\scripts\release.ps1 -Bump minor -NoPush
 
 .EXAMPLE
-    .\scripts\release.ps1 -Bump patch -Verify -LocalBuild -BuildServer -Push
+    .\scripts\release.ps1 -Version 1.0.0 -Remote https://github.com/owner/OwnCore.RDP.git
+
+.EXAMPLE
+    .\scripts\release.ps1 -Bump patch -Verify -LocalBuild -BuildServer
 #>
 [CmdletBinding()]
 param(
@@ -51,6 +54,8 @@ param(
     [switch]$BuildServer,
 
     [switch]$Push,
+
+    [switch]$NoPush,
 
     [switch]$SkipTests,
 
@@ -423,6 +428,11 @@ $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $cargoTomlPath = Join-Path $repoRoot 'Cargo.toml'
 $cargoLockPath = Join-Path $repoRoot 'Cargo.lock'
 
+if ($Push -and $NoPush) {
+    throw "参数 -Push 与 -NoPush 互斥，请仅指定其中一个（默认已开启自动推送）。"
+}
+
+$shouldPush = -not [bool]$NoPush
 $runLocalVerify = [bool]$Verify -and (-not [bool]$SkipTests)
 $runLocalBuild = ([bool]$LocalBuild -or [bool]$BuildServer) -and (-not [bool]$SkipBuild)
 $totalSteps = 5
@@ -446,13 +456,18 @@ try {
     } else {
         Write-Host "  运行模式: 正式发布执行" -ForegroundColor Green
     }
+    $pushPolicyText = if ($shouldPush) {
+        "自动推送分支与标签触发云端 Release"
+    } else {
+        "已指定 -NoPush（仅本地提交与打标签，不推送远端）"
+    }
     if (-not $runLocalVerify -and -not $runLocalBuild) {
-        Write-Host "  发布策略: 极速云端发布（默认跳过本地门禁与本地编译，交由 GitHub Actions 统一校验与发版）" -ForegroundColor Gray
+        Write-Host ("  发布策略: 极速云端发布（默认跳过本地门禁与本地编译；" + $pushPolicyText + "）") -ForegroundColor Gray
     } else {
         $enabledStages = @()
         if ($runLocalVerify) { $enabledStages += "本地门禁(-Verify)" }
         if ($runLocalBuild) { $enabledStages += "本地编译(-LocalBuild)" }
-        Write-Host ("  发布策略: 附加本地阶段 -> " + ($enabledStages -join " + ")) -ForegroundColor Yellow
+        Write-Host ("  发布策略: 附加本地阶段 -> " + ($enabledStages -join " + ") + "；" + $pushPolicyText) -ForegroundColor Yellow
     }
     Write-Host "==============================================================================" -ForegroundColor Cyan
 
@@ -607,14 +622,14 @@ try {
     } elseif ($hasOrigin) {
         Write-Ok ("当前远端 origin: " + $effectiveRemoteUrl)
     } else {
-        if ($Push) {
+        if ($shouldPush) {
             if ($DryRun) {
-                Write-WarnLine "未配置远端 origin 且未传入 -Remote；正式执行 -Push 时将中止。"
+                Write-WarnLine "未配置远端 origin 且未传入 -Remote；默认自动推送模式在正式执行时将中止（如需仅本地打标签可附加 -NoPush）。"
             } else {
-                throw "已指定 -Push 但尚未配置 Git 远端 origin；请传入 -Remote <仓库地址> 或先执行 git remote add origin <地址>。"
+                throw "默认自动推送需要配置 Git 远端 origin；请传入 -Remote <仓库地址>、先执行 git remote add origin <地址>，或附加 -NoPush 仅留在本地。"
             }
         } else {
-            Write-WarnLine "尚未配置远端 origin（本地递进、编译与打标签不受影响；推送前需配置 origin）。"
+            Write-WarnLine "尚未配置远端 origin（已传入 -NoPush，本地递进与打标签不受影响；后续推送前需配置 origin）。"
         }
     }
 
@@ -869,10 +884,10 @@ try {
 
     $pushCommandLine = ("git push -u origin {0}; git push origin {1}" -f $targetBranch, $targetTag)
 
-    if ($Push) {
+    if ($shouldPush) {
         if ($DryRun) {
-            Write-DryPlan ("将推送分支: git push -u origin " + $targetBranch)
-            Write-DryPlan ("将推送标签: git push origin " + $targetTag)
+            Write-DryPlan ("将自动推送分支: git push -u origin " + $targetBranch)
+            Write-DryPlan ("将自动推送标签: git push origin " + $targetTag)
             Write-DryPlan "推送后将自动触发 GitHub Actions Release 云端构建与（已关联仓库时的）Vercel 生产部署。"
         } else {
             Invoke-NativeChecked -FilePath 'git' -Arguments @('push', '-u', 'origin', $targetBranch) -Description ("推送分支 " + $targetBranch)
@@ -886,15 +901,15 @@ try {
         }
     } else {
         if ($DryRun) {
-            Write-DryPlan "未传入 -Push；正式执行完成后将停留在本地提交与标签状态。"
+            Write-DryPlan "已传入 -NoPush；正式执行完成后将停留在本地提交与标签状态。"
         } else {
-            Write-Ok ("本地发布 " + $targetTag + " 已准备就绪（尚未推送至远端）。")
+            Write-Ok ("本地发布 " + $targetTag + " 已准备就绪（按 -NoPush 跳过推送至远端）。")
         }
         Write-Host ""
         Write-Info "复制以下单行命令即可推送至远端并触发 GitHub Release 与 Vercel 自动部署："
         Write-Host ("  " + $pushCommandLine) -ForegroundColor Yellow
-        Write-Info "下次也可直接附加 -Push 一键完成全流程："
-        Write-Host ("  .\scripts\release.ps1 -Bump " + $Bump + " -Push") -ForegroundColor Gray
+        Write-Info "下次直接运行脚本即可默认自动推送并触发云端 Release："
+        Write-Host ("  .\scripts\release.ps1 -Bump " + $Bump) -ForegroundColor Gray
     }
 
     Write-Host ""

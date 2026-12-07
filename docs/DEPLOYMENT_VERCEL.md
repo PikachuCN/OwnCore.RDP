@@ -109,10 +109,10 @@ vercel link
 
 ```powershell
 # 安全预演版本递进与发布计划
-.\scripts\release.ps1 -DryRun -Bump patch
+.\scripts\release.ps1 -DryRun
 
-# 极速发版：递进版本号、零编译同步 Cargo.lock、中文提交打标签并推送至 GitHub（由云端统一门禁测试与编译发布）
-.\scripts\release.ps1 -Bump patch -Push
+# 极速一键发版：递进版本号、零编译同步 Cargo.lock、中文提交打标签并默认自动推送至 GitHub（由云端统一门禁测试与编译发布）
+.\scripts\release.ps1
 ```
 
 推送 `main` 分支与 `vX.Y.Z` 标签后将自动并行触发两条云端流水线：
