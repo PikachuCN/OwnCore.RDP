@@ -199,7 +199,7 @@ cargo build --release -p owncore-desktop
 
 ### GitHub Actions 持续集成与自动发布流水线
 
-- **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)**：在推送 `main` 与提交 Pull Request 时自动并行运行：
+- **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)**：在提交 Pull Request 或手动触发（`workflow_dispatch`）时自动并行运行（避免向 `main` 推送或执行 `release.ps1` 发版时与 `release.yml` 重复触发）：
   - `windows-workspace`（`windows-latest`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `node scripts/test-webcrypto-interop.mjs`；
   - `linux-server`（`ubuntu-latest`）：验证 `owncore-storage`、`owncore-server-core`、`owncore-server-cli` 与 `owncore-server-vercel` 在 Linux 下编译、Clippy 与测试全绿（保障 Vercel 与 Linux VPS 兼容）。
 - **[`.github/workflows/release.yml`](.github/workflows/release.yml)**：当推送 `v*` 标签（或通过 `workflow_dispatch` 手动触发）时自动执行：
