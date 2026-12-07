@@ -1,17 +1,18 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    OwnCore.RDP 一键版本号自动递进、门禁测试、瘦身编译打包、中文提交打标签与推送脚本。
+    OwnCore.RDP 极速发布脚本：一键递增版本号、同步 Cargo.lock、规范中文提交打标签并推送触发云端 Release。
 
 .DESCRIPTION
-    严格兼容 Windows PowerShell 5.1，执行以下完整发布闭环：
-      1. 自动探测并注入 VS 2022 BuildTools / Windows SDK 编译环境（若 PATH 缺少 link.exe 或 rc.exe）；
+    严格兼容 Windows PowerShell 5.1，默认定位为轻量化发版触发器（不重复执行本地全量门禁与本地 Release 编译，
+    将全工作区 fmt / clippy / test / 互操作校验与 Windows/Linux 多平台瘦身构建交由 GitHub Actions 云端统一完成）：
+      1. 检查基础发布工具（git / cargo；仅在显式启用 -Verify 或 -LocalBuild 时才探测 rustc / node / MSVC / SDK）；
       2. 校验 Git 工作区状态、当前分支、远端仓库与目标标签 vX.Y.Z；
-      3. 自动递增根 Cargo.toml 中 [workspace.package] 版本号并同步 Cargo.lock 全部工作区包；
-      4. 运行全套质量门禁（fmt / clippy / test / WebCrypto 互操作测试）；
-      5. 执行极致瘦身 Release 编译，归档至 dist/ 并生成 SHA256SUMS.txt 与体积基线提示；
-      6. 使用 UTF-8 无 BOM 临时文件完成中文规范提交与附注标签，并自动清理临时文件；
-      7. 可选推送分支与标签到远端，自动触发 GitHub Actions Release 与 Vercel 部署。
+      3. 自动递增根 Cargo.toml 中 [workspace.package] 版本号，并通过 cargo metadata --offline 快速同步 Cargo.lock（零编译）；
+      4. 使用 UTF-8 无 BOM 临时文件完成中文规范提交与附注标签，并自动清理临时文件；
+      5. 可选推送分支与标签到远端，自动触发 GitHub Actions Release 构建发布与 Vercel 生产部署。
+
+    如确需在本地额外执行门禁校验或本地构建归档至 dist/，可按需显式传入 -Verify、-LocalBuild 或 -BuildServer。
 
 .EXAMPLE
     .\scripts\release.ps1 -DryRun -Bump patch
@@ -20,10 +21,13 @@
     .\scripts\release.ps1 -Bump patch -Push
 
 .EXAMPLE
-    .\scripts\release.ps1 -Bump minor -BuildServer -Message "新增多机群控优化与桌面端体验改进" -Push
+    .\scripts\release.ps1 -Bump minor -Message "新增多机群控优化与桌面端体验改进" -Push
 
 .EXAMPLE
     .\scripts\release.ps1 -Version 1.0.0 -Remote https://github.com/owner/OwnCore.RDP.git -Push
+
+.EXAMPLE
+    .\scripts\release.ps1 -Bump patch -Verify -LocalBuild -BuildServer -Push
 #>
 [CmdletBinding()]
 param(
@@ -39,6 +43,10 @@ param(
     [switch]$ForceRemote,
 
     [string]$Branch = '',
+
+    [switch]$Verify,
+
+    [switch]$LocalBuild,
 
     [switch]$BuildServer,
 
@@ -414,7 +422,13 @@ function Get-WorkspaceMemberCount {
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $cargoTomlPath = Join-Path $repoRoot 'Cargo.toml'
 $cargoLockPath = Join-Path $repoRoot 'Cargo.lock'
-$totalSteps = 7
+
+$runLocalVerify = [bool]$Verify -and (-not [bool]$SkipTests)
+$runLocalBuild = ([bool]$LocalBuild -or [bool]$BuildServer) -and (-not [bool]$SkipBuild)
+$totalSteps = 5
+if ($runLocalVerify) { $totalSteps++ }
+if ($runLocalBuild) { $totalSteps++ }
+$stepIndex = 0
 
 $versionFilesMutated = $false
 $versionFilesStaged = $false
@@ -432,40 +446,69 @@ try {
     } else {
         Write-Host "  运行模式: 正式发布执行" -ForegroundColor Green
     }
+    if (-not $runLocalVerify -and -not $runLocalBuild) {
+        Write-Host "  发布策略: 极速云端发布（默认跳过本地门禁与本地编译，交由 GitHub Actions 统一校验与发版）" -ForegroundColor Gray
+    } else {
+        $enabledStages = @()
+        if ($runLocalVerify) { $enabledStages += "本地门禁(-Verify)" }
+        if ($runLocalBuild) { $enabledStages += "本地编译(-LocalBuild)" }
+        Write-Host ("  发布策略: 附加本地阶段 -> " + ($enabledStages -join " + ")) -ForegroundColor Yellow
+    }
     Write-Host "==============================================================================" -ForegroundColor Cyan
 
     # --------------------------------------------------------------------------
-    # 步骤 1: 工具与编译环境检查
+    # 步骤 1: 基础工具探测（仅在显式启用本地验证/本地构建时才探测编译工具链）
     # --------------------------------------------------------------------------
-    Write-StepHeader -Index 1 -Total $totalSteps -Title "环境与 MSVC / Windows SDK 工具链探测"
+    $stepIndex++
+    $step1Title = if ($runLocalVerify -or $runLocalBuild) {
+        "基础工具与 MSVC / Windows SDK 编译环境探测"
+    } else {
+        "基础发布工具探测（极速模式，不触发本地编译）"
+    }
+    Write-StepHeader -Index $stepIndex -Total $totalSteps -Title $step1Title
 
-    foreach ($tool in @('git', 'cargo', 'rustc')) {
+    $requiredTools = @('git', 'cargo')
+    if ($runLocalVerify -or $runLocalBuild) {
+        $requiredTools += 'rustc'
+    }
+    foreach ($tool in $requiredTools) {
         if (-not (Test-CommandExists -Name $tool)) {
             throw ("缺少必要命令行工具: " + $tool + "，请先安装并确保已加入 PATH。")
         }
     }
-    $rustcVer = (& rustc --version)
-    Write-Ok ("基础工具链就绪: " + $rustcVer)
 
-    if (-not $SkipTests) {
+    $cargoVer = (& cargo --version)
+    Write-Ok ("发布基础工具就绪: " + $cargoVer)
+
+    if ($runLocalVerify -or $runLocalBuild) {
+        $rustcVer = (& rustc --version)
+        Write-Ok ("本地编译工具就绪: " + $rustcVer)
+    }
+
+    if ($runLocalVerify) {
         if (Test-CommandExists -Name 'node') {
             $nodeVer = (& node --version)
             Write-Ok ("已检测到 Node.js: " + $nodeVer + "（用于 WebCrypto 双向互操作测试）")
         } else {
             if ($DryRun) {
-                Write-WarnLine "未检测到 node；正式执行（未传 -SkipTests）时将因无法运行 WebCrypto 互操作测试而中断。"
+                Write-WarnLine "未检测到 node；正式执行 -Verify 时将因无法运行 WebCrypto 互操作测试而中断。"
             } else {
-                throw "未检测到 node，无法执行 scripts/test-webcrypto-interop.mjs；请安装 Node.js 或显式传入 -SkipTests。"
+                throw "未检测到 node，无法执行 scripts/test-webcrypto-interop.mjs；请安装 Node.js 或移除 -Verify。"
             }
         }
     }
 
-    Initialize-MsvcAndSdkEnvironment -RepoRoot $repoRoot -IsDryRun ([bool]$DryRun)
+    if ($runLocalVerify -or $runLocalBuild) {
+        Initialize-MsvcAndSdkEnvironment -RepoRoot $repoRoot -IsDryRun ([bool]$DryRun)
+    } else {
+        Write-Info "当前为极速发布模式，已跳过 MSVC/SDK 探测、本地门禁验证与本地 Release 编译。"
+    }
 
     # --------------------------------------------------------------------------
     # 步骤 2: 解析版本、校验 Git 工作区/分支/远端/标签
     # --------------------------------------------------------------------------
-    Write-StepHeader -Index 2 -Total $totalSteps -Title "版本号计算与 Git 仓库状态校验"
+    $stepIndex++
+    Write-StepHeader -Index $stepIndex -Total $totalSteps -Title "版本号计算与 Git 仓库状态校验"
 
     $currentVersion = Get-WorkspaceVersionFromCargoToml -CargoTomlPath $cargoTomlPath
     $targetVersion = Resolve-TargetVersion -CurrentVersion $currentVersion -BumpMode $Bump -ExplicitVersion $Version
@@ -576,15 +619,15 @@ try {
     }
 
     # --------------------------------------------------------------------------
-    # 步骤 3: 更新 Cargo.toml 版本并同步 Cargo.lock
+    # 步骤 3: 更新 Cargo.toml 版本并快速同步 Cargo.lock（零编译）
     # --------------------------------------------------------------------------
-    Write-StepHeader -Index 3 -Total $totalSteps -Title "更新 Cargo.toml 工作区版本并同步 Cargo.lock"
+    $stepIndex++
+    Write-StepHeader -Index $stepIndex -Total $totalSteps -Title "更新 Cargo.toml 工作区版本并快速同步 Cargo.lock"
 
     if ($versionChanged) {
         if ($DryRun) {
             Write-DryPlan ("将更新文件: Cargo.toml ([workspace.package] version: """ + $currentVersion + """ -> """ + $targetVersion + """)，保持 UTF-8 无 BOM 与 LF 行尾")
-            Write-DryPlan '将运行: cargo metadata --format-version 1 > $null'
-            Write-DryPlan ("将运行: cargo check --workspace（同步 Cargo.lock 中全部 " + $memberCount + " 个工作区包版本）")
+            Write-DryPlan ("将运行: cargo metadata --format-version 1 --offline（零编译快速同步 Cargo.lock 中全部 " + $memberCount + " 个工作区包版本）")
         } else {
             $origCargoTomlBytes = [System.IO.File]::ReadAllBytes($cargoTomlPath)
             $hadCargoLock = Test-Path -LiteralPath $cargoLockPath
@@ -600,13 +643,19 @@ try {
             }
             Write-Ok ("已更新根 Cargo.toml 版本为 " + $targetVersion)
 
-            Write-Info "运行 cargo metadata 刷新工作区元数据..."
+            Write-Info "运行 cargo metadata --offline 快速同步 Cargo.lock（不触发本地编译）..."
             $prevAction = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             try {
                 $global:LASTEXITCODE = 0
-                $metaOutput = & cargo metadata --format-version 1
+                $metaOutput = & cargo metadata --format-version 1 --offline
                 $metaExitCode = $LASTEXITCODE
+                if ($metaExitCode -ne 0) {
+                    Write-WarnLine "离线同步 Cargo.lock 未成功，回退为在线 cargo metadata 重新同步..."
+                    $global:LASTEXITCODE = 0
+                    $metaOutput = & cargo metadata --format-version 1
+                    $metaExitCode = $LASTEXITCODE
+                }
             } finally {
                 $ErrorActionPreference = $prevAction
             }
@@ -615,11 +664,12 @@ try {
             }
             $null = $metaOutput
 
-            Invoke-NativeChecked -FilePath 'cargo' -Arguments @('check', '--workspace') -Description "校验全工作区并同步 Cargo.lock"
-
             if (Test-Path -LiteralPath $cargoLockPath) {
                 $lockText = [System.IO.File]::ReadAllText($cargoLockPath, [System.Text.Encoding]::UTF8)
                 $owncoreMatches = [regex]::Matches($lockText, 'name = "owncore-[^"]+"\r?\nversion = "([^"]+)"')
+                if ($owncoreMatches.Count -lt $memberCount) {
+                    throw ("Cargo.lock 中识别到的工作区包数量异常（预期至少 {0} 个，实际 {1} 个）。" -f $memberCount, $owncoreMatches.Count)
+                }
                 $mismatched = @()
                 foreach ($m in $owncoreMatches) {
                     if ($m.Groups[1].Value -ne $targetVersion) {
@@ -630,6 +680,8 @@ try {
                     throw ("Cargo.lock 中仍有工作区包版本未同步至 {0}。" -f $targetVersion)
                 }
                 Write-Ok ("Cargo.lock 已同步完成（校验 {0} 个内部包均已对齐至 {1}）。" -f $owncoreMatches.Count, $targetVersion)
+            } else {
+                throw ("未找到预期生成的 Cargo.lock: " + $cargoLockPath)
             }
         }
     } else {
@@ -641,105 +693,108 @@ try {
     }
 
     # --------------------------------------------------------------------------
-    # 步骤 4: 全工作区质量门禁与互操作测试
+    # 可选阶段: 本地质量门禁与自动化测试（默认关闭，需显式传入 -Verify 开启）
     # --------------------------------------------------------------------------
-    Write-StepHeader -Index 4 -Total $totalSteps -Title "质量门禁与自动化测试"
+    if ($runLocalVerify) {
+        $stepIndex++
+        Write-StepHeader -Index $stepIndex -Total $totalSteps -Title "本地质量门禁与自动化测试（-Verify）"
 
-    if ($SkipTests) {
-        Write-WarnLine "已传入 -SkipTests，跳过 fmt / clippy / test / WebCrypto 互操作测试。"
-    } elseif ($DryRun) {
-        Write-DryPlan "将依次执行以下门禁命令："
-        Write-DryPlan "  1. cargo fmt --all -- --check"
-        Write-DryPlan "  2. cargo clippy --workspace --all-targets -- -D warnings"
-        Write-DryPlan "  3. cargo test --workspace"
-        Write-DryPlan "  4. node scripts/test-webcrypto-interop.mjs"
-    } else {
-        Invoke-NativeChecked -FilePath 'cargo' -Arguments @('fmt', '--all', '--', '--check') -Description "代码格式检查"
-        Invoke-NativeChecked -FilePath 'cargo' -Arguments @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings') -Description "Clippy 零告警审计"
-        Invoke-NativeChecked -FilePath 'cargo' -Arguments @('test', '--workspace') -Description "全工作区单元与集成测试"
-        Invoke-NativeChecked -FilePath 'node' -Arguments @('scripts/test-webcrypto-interop.mjs') -Description "Rust 与 WebCrypto 双向互操作测试"
-        Write-Ok "全部质量门禁与互操作测试通过。"
-    }
-
-    # --------------------------------------------------------------------------
-    # 步骤 5: Release 瘦身编译、归档至 dist/ 与 SHA256SUMS.txt
-    # --------------------------------------------------------------------------
-    Write-StepHeader -Index 5 -Total $totalSteps -Title "极致瘦身 Release 编译与产物校验和归档"
-
-    $distDir = Join-Path $repoRoot 'dist'
-    $desktopArchiveName = "OwnCore.RDP-" + $targetTag + "-windows-x64.exe"
-    $serverArchiveName = "owncore-server-" + $targetTag + "-windows-x64.exe"
-    $checksumsPath = Join-Path $distDir 'SHA256SUMS.txt'
-
-    if ($SkipBuild) {
-        Write-WarnLine "已传入 -SkipBuild，跳过本地 Release 编译与 dist 归档。"
-    } elseif ($DryRun) {
-        Write-DryPlan "将执行: cargo build -p owncore-desktop --release"
-        Write-DryPlan ("将归档桌面端至: dist\" + $desktopArchiveName + "（对照 <= 12 MiB 目标基线与 18 MiB 硬红线）")
-        if ($BuildServer) {
-            Write-DryPlan "将执行: cargo build -p owncore-server-cli --release"
-            Write-DryPlan ("将归档服务端至: dist\" + $serverArchiveName)
-        }
-        Write-DryPlan "将生成校验文件: dist\SHA256SUMS.txt（标准 GNU sha256sum 格式）"
-    } else {
-        Invoke-NativeChecked -FilePath 'cargo' -Arguments @('build', '-p', 'owncore-desktop', '--release') -Description "构建瘦身版桌面客户端 Release"
-
-        $desktopBuilt = Join-Path $repoRoot 'target\release\owncore-desktop.exe'
-        if (-not (Test-Path -LiteralPath $desktopBuilt)) {
-            throw ("未找到桌面端编译产物: " + $desktopBuilt)
-        }
-
-        if (-not (Test-Path -LiteralPath $distDir)) {
-            New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-        }
-
-        $desktopDest = Join-Path $distDir $desktopArchiveName
-        Copy-Item -LiteralPath $desktopBuilt -Destination $desktopDest -Force
-
-        $desktopItem = Get-Item -LiteralPath $desktopDest
-        $desktopMiB = [Math]::Round($desktopItem.Length / 1MB, 3)
-        Write-Info ("桌面端 Release 体积: {0:N0} 字节 ({1:F3} MiB)" -f $desktopItem.Length, $desktopMiB)
-        if ($desktopMiB -le 12.0) {
-            Write-Ok ("桌面端体积符合轻量化目标基线 (<= 12.000 MiB)。")
-        } elseif ($desktopMiB -le 18.0) {
-            Write-WarnLine ("桌面端体积 ({0:F3} MiB) 超出 12.000 MiB 目标基线，请运行 cargo bloat / cargo tree 检查依赖增量。" -f $desktopMiB)
+        if ($DryRun) {
+            Write-DryPlan "将依次执行以下本地门禁命令："
+            Write-DryPlan "  1. cargo fmt --all -- --check"
+            Write-DryPlan "  2. cargo clippy --workspace --all-targets -- -D warnings"
+            Write-DryPlan "  3. cargo test --workspace"
+            Write-DryPlan "  4. node scripts/test-webcrypto-interop.mjs"
         } else {
-            Write-WarnLine ("桌面端体积 ({0:F3} MiB) 已超过 18.000 MiB 硬警戒红线，请立即排查依赖膨胀。" -f $desktopMiB)
-        }
-
-        $archivedFiles = @($desktopDest)
-
-        if ($BuildServer) {
-            Invoke-NativeChecked -FilePath 'cargo' -Arguments @('build', '-p', 'owncore-server-cli', '--release') -Description "构建自托管服务端 Release"
-            $serverBuilt = Join-Path $repoRoot 'target\release\owncore-server.exe'
-            if (-not (Test-Path -LiteralPath $serverBuilt)) {
-                throw ("未找到服务端编译产物: " + $serverBuilt)
-            }
-            $serverDest = Join-Path $distDir $serverArchiveName
-            Copy-Item -LiteralPath $serverBuilt -Destination $serverDest -Force
-            $serverItem = Get-Item -LiteralPath $serverDest
-            $serverMiB = [Math]::Round($serverItem.Length / 1MB, 3)
-            Write-Ok ("服务端 Release 体积: {0:N0} 字节 ({1:F3} MiB) -> dist\{2}" -f $serverItem.Length, $serverMiB, $serverArchiveName)
-            $archivedFiles += $serverDest
-        }
-
-        $sumLines = @()
-        foreach ($filePath in $archivedFiles) {
-            $hashHex = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
-            $fileName = Split-Path -Leaf $filePath
-            $sumLines += ($hashHex + "  " + $fileName)
-        }
-        Write-Utf8NoBomLf -Path $checksumsPath -Content (($sumLines -join "`n") + "`n")
-        Write-Ok ("已生成校验和文件: dist\SHA256SUMS.txt")
-        foreach ($line in $sumLines) {
-            Write-Host ("  " + $line) -ForegroundColor Gray
+            Invoke-NativeChecked -FilePath 'cargo' -Arguments @('fmt', '--all', '--', '--check') -Description "代码格式检查"
+            Invoke-NativeChecked -FilePath 'cargo' -Arguments @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings') -Description "Clippy 零告警审计"
+            Invoke-NativeChecked -FilePath 'cargo' -Arguments @('test', '--workspace') -Description "全工作区单元与集成测试"
+            Invoke-NativeChecked -FilePath 'node' -Arguments @('scripts/test-webcrypto-interop.mjs') -Description "Rust 与 WebCrypto 双向互操作测试"
+            Write-Ok "全部本地质量门禁与互操作测试通过。"
         }
     }
 
     # --------------------------------------------------------------------------
-    # 步骤 6: 规范中文提交与附注标签（UTF-8 无 BOM 临时文件 + 自动清理）
+    # 可选阶段: 本地 Release 瘦身编译与归档（默认关闭，需显式传入 -LocalBuild / -BuildServer 开启）
     # --------------------------------------------------------------------------
-    Write-StepHeader -Index 6 -Total $totalSteps -Title "中文规范提交与创建附注标签"
+    if ($runLocalBuild) {
+        $stepIndex++
+        Write-StepHeader -Index $stepIndex -Total $totalSteps -Title "本地极致瘦身 Release 编译与产物归档（-LocalBuild）"
+
+        $distDir = Join-Path $repoRoot 'dist'
+        $desktopArchiveName = "OwnCore.RDP-" + $targetTag + "-windows-x64.exe"
+        $serverArchiveName = "owncore-server-" + $targetTag + "-windows-x64.exe"
+        $checksumsPath = Join-Path $distDir 'SHA256SUMS.txt'
+
+        if ($DryRun) {
+            Write-DryPlan "将执行: cargo build -p owncore-desktop --release"
+            Write-DryPlan ("将归档桌面端至: dist\" + $desktopArchiveName + "（对照 <= 12 MiB 目标基线与 18 MiB 硬红线）")
+            if ($BuildServer) {
+                Write-DryPlan "将执行: cargo build -p owncore-server-cli --release"
+                Write-DryPlan ("将归档服务端至: dist\" + $serverArchiveName)
+            }
+            Write-DryPlan "将生成校验文件: dist\SHA256SUMS.txt（标准 GNU sha256sum 格式）"
+        } else {
+            Invoke-NativeChecked -FilePath 'cargo' -Arguments @('build', '-p', 'owncore-desktop', '--release') -Description "构建瘦身版桌面客户端 Release"
+
+            $desktopBuilt = Join-Path $repoRoot 'target\release\owncore-desktop.exe'
+            if (-not (Test-Path -LiteralPath $desktopBuilt)) {
+                throw ("未找到桌面端编译产物: " + $desktopBuilt)
+            }
+
+            if (-not (Test-Path -LiteralPath $distDir)) {
+                New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+            }
+
+            $desktopDest = Join-Path $distDir $desktopArchiveName
+            Copy-Item -LiteralPath $desktopBuilt -Destination $desktopDest -Force
+
+            $desktopItem = Get-Item -LiteralPath $desktopDest
+            $desktopMiB = [Math]::Round($desktopItem.Length / 1MB, 3)
+            Write-Info ("桌面端 Release 体积: {0:N0} 字节 ({1:F3} MiB)" -f $desktopItem.Length, $desktopMiB)
+            if ($desktopMiB -le 12.0) {
+                Write-Ok ("桌面端体积符合轻量化目标基线 (<= 12.000 MiB)。")
+            } elseif ($desktopMiB -le 18.0) {
+                Write-WarnLine ("桌面端体积 ({0:F3} MiB) 超出 12.000 MiB 目标基线，请运行 cargo bloat / cargo tree 检查依赖增量。" -f $desktopMiB)
+            } else {
+                Write-WarnLine ("桌面端体积 ({0:F3} MiB) 已超过 18.000 MiB 硬警戒红线，请立即排查依赖膨胀。" -f $desktopMiB)
+            }
+
+            $archivedFiles = @($desktopDest)
+
+            if ($BuildServer) {
+                Invoke-NativeChecked -FilePath 'cargo' -Arguments @('build', '-p', 'owncore-server-cli', '--release') -Description "构建自托管服务端 Release"
+                $serverBuilt = Join-Path $repoRoot 'target\release\owncore-server.exe'
+                if (-not (Test-Path -LiteralPath $serverBuilt)) {
+                    throw ("未找到服务端编译产物: " + $serverBuilt)
+                }
+                $serverDest = Join-Path $distDir $serverArchiveName
+                Copy-Item -LiteralPath $serverBuilt -Destination $serverDest -Force
+                $serverItem = Get-Item -LiteralPath $serverDest
+                $serverMiB = [Math]::Round($serverItem.Length / 1MB, 3)
+                Write-Ok ("服务端 Release 体积: {0:N0} 字节 ({1:F3} MiB) -> dist\{2}" -f $serverItem.Length, $serverMiB, $serverArchiveName)
+                $archivedFiles += $serverDest
+            }
+
+            $sumLines = @()
+            foreach ($filePath in $archivedFiles) {
+                $hashHex = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $fileName = Split-Path -Leaf $filePath
+                $sumLines += ($hashHex + "  " + $fileName)
+            }
+            Write-Utf8NoBomLf -Path $checksumsPath -Content (($sumLines -join "`n") + "`n")
+            Write-Ok ("已生成校验和文件: dist\SHA256SUMS.txt")
+            foreach ($line in $sumLines) {
+                Write-Host ("  " + $line) -ForegroundColor Gray
+            }
+        }
+    }
+
+    # --------------------------------------------------------------------------
+    # 提交与打标签: 规范中文提交与附注标签（UTF-8 无 BOM 临时文件 + 自动清理）
+    # --------------------------------------------------------------------------
+    $stepIndex++
+    Write-StepHeader -Index $stepIndex -Total $totalSteps -Title "中文规范提交与创建附注标签"
 
     $commitTitle = "构建(发布): 发布 " + $targetTag
     $commitBodyLines = @($commitTitle)
@@ -807,9 +862,10 @@ try {
     }
 
     # --------------------------------------------------------------------------
-    # 步骤 7: 远端推送与 CI / Vercel 后续指引
+    # 远端推送与 CI / Vercel 后续指引
     # --------------------------------------------------------------------------
-    Write-StepHeader -Index 7 -Total $totalSteps -Title "远端推送与自动化发布指引"
+    $stepIndex++
+    Write-StepHeader -Index $stepIndex -Total $totalSteps -Title "远端推送与自动化发布指引"
 
     $pushCommandLine = ("git push -u origin {0}; git push origin {1}" -f $targetBranch, $targetTag)
 

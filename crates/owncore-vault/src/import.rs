@@ -1096,29 +1096,25 @@ fn finalize_import_outcome(
 
 fn decode_rdp_text(bytes: &[u8]) -> VaultResult<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        if rest.len() % 2 != 0 {
+        let (chunks, remainder) = rest.as_chunks::<2>();
+        if !remainder.is_empty() {
             return Err(VaultError::InvalidFormat(
                 "UTF-16LE .rdp 文件字节长度无效".to_string(),
             ));
         }
-        let words: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect();
+        let words: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
         return String::from_utf16(&words)
             .map_err(|_| VaultError::InvalidFormat("UTF-16LE .rdp 文件解码失败".to_string()));
     }
 
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        if rest.len() % 2 != 0 {
+        let (chunks, remainder) = rest.as_chunks::<2>();
+        if !remainder.is_empty() {
             return Err(VaultError::InvalidFormat(
                 "UTF-16BE .rdp 文件字节长度无效".to_string(),
             ));
         }
-        let words: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
-            .collect();
+        let words: Vec<u16> = chunks.iter().copied().map(u16::from_be_bytes).collect();
         return String::from_utf16(&words)
             .map_err(|_| VaultError::InvalidFormat("UTF-16BE .rdp 文件解码失败".to_string()));
     }

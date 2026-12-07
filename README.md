@@ -81,7 +81,7 @@ OwnCore.RDP/
 │   ├── SKIN_SPEC.md                   # 声明式 skin.json Schema v1 与 ClashTest 兼容规范
 │   └── DEPLOYMENT_VERCEL.md           # Vercel Serverless + Turso 与单二进制自托管指南
 ├── scripts/
-│   ├── release.ps1                    # 一键递增版本、全门禁校验、瘦身编译打包、中文提交打标签与推送
+│   ├── release.ps1                    # 极速发布脚本：一键递增版本、同步 Cargo.lock、中文提交打标签并推送触发云端 Release
 │   ├── deploy-vercel.ps1              # Vercel 便捷部署、密钥安全生成与环境变量初始化助手
 │   └── test-webcrypto-interop.mjs     # Rust 与浏览器 WebCrypto 双向加解密互操作测试
 ├── web/                               # 手机与 Web 配套端静态前端（零外部 CDN、零 Emoji）
@@ -164,9 +164,9 @@ cargo build --release -p owncore-desktop
 
 ---
 
-## 一键递增版本、自动编译与发布到 Git
+## 一键递增版本与极速发布到 Git
 
-仓库内置 Windows PowerShell 5.1 发布脚本 [`scripts/release.ps1`](scripts/release.ps1)，将版本递增、全工作区门禁、`Cargo.lock` 同步、瘦身 Release 编译打包、规范中文提交与附注标签、远端推送整合为单条命令，并与 GitHub Actions 自动编译发布无缝衔接。
+仓库内置 Windows PowerShell 5.1 发布脚本 [`scripts/release.ps1`](scripts/release.ps1)，默认定位为**极速云端发版触发器**：自动递增版本号、零编译同步 `Cargo.lock`、规范中文提交与打附注标签 `vX.Y.Z` 并可选推送远端，由 GitHub Actions 云端统一完成全套门禁测试与跨平台瘦身 Release 构建发布，避免本地重复验证与长耗时编译拖慢发版速度。
 
 ### 常用发布命令（Windows PowerShell 5.1）
 
@@ -174,24 +174,27 @@ cargo build --release -p owncore-desktop
 # 1. 安全预演（零修改磁盘、零提交、零推送，预览即将递增的版本与命令计划）
 .\scripts\release.ps1 -DryRun -Bump patch
 
-# 2. 自动递进修订号（如 0.1.0 -> 0.1.1）、门禁测试、本地编译打包、中文提交打标签并推送远端
+# 2. 极速发版：自动递进修订号（如 0.1.2 -> 0.1.3）、同步 Cargo.lock、中文提交打标签并推送触发云端 Release
 .\scripts\release.ps1 -Bump patch -Push
 
-# 3. 递进次版本号（如 0.1.1 -> 0.2.0），仅在本地完成编译打包与打标签（不推送，结尾输出单行推送命令）
+# 3. 递进次版本号（如 0.1.2 -> 0.2.0），仅在本地完成版本同步与打标签（不推送，结尾输出单行推送命令）
 .\scripts\release.ps1 -Bump minor
 
-# 4. 递进次版本号并附带中文发布说明、同步编译自托管服务端并直接推送
-.\scripts\release.ps1 -Bump minor -BuildServer -Message "优化液态玻璃外观与原生 RDP 群控响应" -Push
+# 4. 递进次版本号并附带中文发布说明后直接推送
+.\scripts\release.ps1 -Bump minor -Message "优化液态玻璃外观与原生 RDP 群控响应" -Push
 
 # 5. 显式指定目标语义化版本（必要时通过 -Remote 配置或 -ForceRemote 更新 origin）
 .\scripts\release.ps1 -Version 1.0.0 -Push
+
+# 6. 如确需本地额外执行门禁测试或本地打包归档至 dist/，可按需附加 -Verify / -LocalBuild / -BuildServer
+.\scripts\release.ps1 -Bump patch -Verify -LocalBuild -BuildServer -Push
 ```
 
 脚本执行细节：
 
-- **零配置环境自举**：自动探测并注入 VS 2022 BuildTools 与 Windows SDK（`link.exe` / `rc.exe`），同步驱动桌面端 `build.rs` 将最新版本号写入 `.exe` 文件属性 `VERSIONINFO`。
-- **精准同步工作区版本**：仅更新根 `Cargo.toml` 中 `[workspace.package]` 的 `version`，自动通过 `cargo metadata` 与 `cargo check --workspace` 同步 `Cargo.lock` 全部工作区包，提交时仅暂存 `Cargo.toml` 与 `Cargo.lock`（绝不误提交 `dist/` 二进制）。
-- **本地产物与体积监控**：Release 产物自动归档至 `dist/OwnCore.RDP-vX.Y.Z-windows-x64.exe`，生成 `dist/SHA256SUMS.txt` 并实时输出体积监控结果（切换 `mstscax.dll` 后工程目标基线已收紧至 `<= 12 MB`、硬警戒红线 `18 MB`）。
+- **默认极速零编译发版**：跳过本地 MSVC/SDK 探测、本地门禁检查与本地 Release 编译，仅通过 `cargo metadata --format-version 1 --offline` 零编译同步 `Cargo.lock` 全部工作区包版本，数秒内完成提交、打标签与推送；若需本地复核或本地归档至 `dist/`，再显式传入 `-Verify` / `-LocalBuild` / `-BuildServer`（并保留旧参数 `-SkipTests` / `-SkipBuild` 兼容）。
+- **精准同步工作区版本**：仅更新根 `Cargo.toml` 中 `[workspace.package]` 的 `version` 并同步 `Cargo.lock`，提交时仅暂存 `Cargo.toml` 与 `Cargo.lock`（绝不误提交 `dist/` 二进制），提交前若任何阶段失败会自动回滚版本文件。
+- **可选本地产物与体积监控**：显式传入 `-LocalBuild` 时自动探测并注入 VS 2022 BuildTools 与 Windows SDK，归档至 `dist/OwnCore.RDP-vX.Y.Z-windows-x64.exe` 与 `dist/SHA256SUMS.txt` 并对照 `<= 12 MB` 目标基线与 `18 MB` 硬警戒红线提示。
 - **规范中文提交与防乱码**：通过 UTF-8 无 BOM 临时文件执行 `git commit -F` 与 `git tag -a -F` 并在结束后立即清理临时文件。
 
 ### GitHub Actions 持续集成与自动发布流水线

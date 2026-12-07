@@ -111,7 +111,7 @@ vercel link
 # 安全预演版本递进与发布计划
 .\scripts\release.ps1 -DryRun -Bump patch
 
-# 一键递进版本号、跑全量门禁、编译本地包、中文提交打标签并推送至 GitHub
+# 极速发版：递进版本号、零编译同步 Cargo.lock、中文提交打标签并推送至 GitHub（由云端统一门禁测试与编译发布）
 .\scripts\release.ps1 -Bump patch -Push
 ```
 
